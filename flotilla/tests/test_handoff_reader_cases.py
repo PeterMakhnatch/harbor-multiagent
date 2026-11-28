@@ -189,7 +189,6 @@ CASES = [
 ]
 KNOWN_MISSES = {
     ('opus-low-team-implicit-all-i303', 1): "conditional exclusions ('if B29 ok, not L20/26/...') mix lot markers; the reader flags mixed markers instead of the B19 pointer",
-    ('h-heavy2-impl-i404-sol', 1): "'L (2-digit IDs):04 09 ...' declares the prefix inside parentheses; the bare run is in its own clause and is not read",
 }
 
 

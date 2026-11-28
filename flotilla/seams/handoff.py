@@ -102,7 +102,11 @@ def lot_clauses(value, label=""):
             if isinstance(child, (dict, list)):
                 yield from lot_clauses(child, label)
     elif isinstance(value, str):
-        yield from (f"{label} {clause}" for clause in re.split(r"[;\n.!?()]", value))
+        # A parenthetical is its own clause, and the text around it stays one clause: "Cleared (firm): L05 L08"
+        # keeps its marker, and "(all others cleared)" does not mark the list before it.
+        inner = re.findall(r"\(([^()]*)\)", value)
+        outer = re.sub(r"\([^()]*\)", " ", value)
+        yield from (f"{label} {clause}" for text in (outer, *inner) for clause in re.split(r"[;\n.!?]", text))
 
 
 def adjacent_pairs(note):

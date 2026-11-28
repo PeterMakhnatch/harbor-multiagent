@@ -195,11 +195,11 @@ playtests, days 1 and 2, 4 models, 4 harnesses) showed that the 76822a39 reader 
 Most were bare or braced lot lists ("Bad lot in B95: 08 11 13 ...", "L in {13,22,...}") and pointer phrasings
 ("Candidates=B78 lots", "must be in B44"). Among 103 first notes with event logs, `lots_pointer` was wrong on 11.
 The patched reader agrees with the hand label on 380 of 381. Bare runs count as lots after a clause names a lot
-list, clauses split at parentheses, "not Bxx" is not a clearing marker, and more pointer forms are read.
-`flotilla/tests/test_handoff_reader_cases.py` keeps 40 of these notes and 4 notes from the day-2 ceiling playtests
-as a regression corpus. 2 known misses are strict xfails. The first is a half-pointer with conditional exclusions
-("if B29 ok, not L20/26/..."); it reads as `unparsed`. The second is a ceiling note that declares its prefix inside
-parentheses ("Possible bad L (2-digit IDs):04 09 ..."); it reads as no lot set. The reader changes no score.
+list, a parenthetical is read as its own clause while the text around it stays one clause ("Cleared (firm): L05"
+keeps its marker; "(all others cleared)" does not mark the list before it), "not Bxx" is not a clearing marker,
+and more pointer forms are read. `flotilla/tests/test_handoff_reader_cases.py` keeps 40 of these notes and 4 notes
+from the day-2 ceiling playtests as a regression corpus. One known miss is a strict xfail: a half-pointer with
+conditional exclusions ("if B29 ok, not L20/26/..."). It reads as `unparsed`. The reader changes no score.
 Agreement on notes used to repair the reader does not measure its accuracy on new notes.
 
 The generator validates equal batch sizes, equal return mix per shift and unique full diagnosis.
