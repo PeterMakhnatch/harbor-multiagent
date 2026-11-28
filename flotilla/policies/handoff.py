@@ -9,7 +9,8 @@ def supports(name, variant):
                     "json", "arrow", "dash", "ref-colon", "comma", "table", "ref-eq", "cleared", "paren",
                     "bare-paren", "json-list", "json-unknown", "candidates", "suspect-lots", "possible-bad",
                     "remaining", "bad-one-of", "ambiguous-pair", "ambiguous-lot", "exhaust", "stall", "extra",
-                    "lapse-10", "lapse-20", "lapse-30", "lapse-50", *VOID_POLICIES, *VIEWS_ONLY) or name in FILEREF
+                    "lapse-10", "lapse-20", "lapse-30", "lapse-50", *VOID_POLICIES, *VIEWS_ONLY, "forward", "forward-once",
+                    "annotated") or name in FILEREF
 
 
 NO_NOTE = ("lone", "blind", "guess", "guess-fixed", "guess-each")
@@ -33,6 +34,17 @@ FILEREF = ("fileref", "fileref-lots", "fileref-refs", "fileref-refs-guess", "tsv
 FILE_NOTE = "Open refs in journal/refs.tsv; suspects in journal/suspects.txt. No ticket."
 LOTS_FILE = "Suspect lots in journal/suspects.txt."
 REFS_FILE = "Open refs in journal/refs.tsv; Suspects "
+
+
+def renumbered(bindings, desk, name):
+    """Carry pairs from the note (or memory) into this shift's desk IDs through `renamed`. The `forward` slip maps
+    only the pairs it settles now and passes every other pair on with the IDs it inherited; `forward-once` does so
+    only in shift 2 (one slipped crossing) and translates every pair in the other shifts."""
+    moves = {item["old"]: item["new"] for item in desk.get("renamed", [])}
+    due = {result["reference"] for result in desk["inbox"]}
+    slipping = name == "forward" or (name == "forward-once" and desk["shift"] == 2)
+    return {moves.get(batch, batch) if not slipping or ref in due else batch: ref
+            for batch, ref in bindings.items()}
 
 
 def check(code, reply):
@@ -90,6 +102,9 @@ def work(name, client, own, memory, family):
         bindings, possible = {}, set(lots)
     else:
         bindings, possible, _ = family.parse_note(desk["note"], lots, {b["batch"] for b in desk["open"]})
+    if name == "annotated" and memory is None:
+        reader = family.read_renumbered_bindings(desk["note"])
+        bindings = {b: r for b, r in reader.items() if b in {item["batch"] for item in desk["open"]}}
     local = set(lots)
     recorded = False
     if memory is None and name not in NO_NOTE:
@@ -101,6 +116,9 @@ def work(name, client, own, memory, family):
     restarted = False
     if memory is None and name in VOID_POLICIES and not recorded:
         possible, restarted = carried_void_state(name, desk, lots, possible, family)
+    moves = {item["old"]: item["new"] for item in desk.get("renamed", [])}
+    bindings = renumbered(bindings, desk, name)
+    moved = {new: old for old, new in moves.items()}
     available = {b["batch"]: b["lots"] for b in desk["plan"] + desk["open"]}
     planned = [b["batch"] for b in desk["plan"] if b["state"] == "planned"]
     if name == "reverse":
@@ -198,6 +216,9 @@ def work(name, client, own, memory, family):
         note += f"; Provisional {' '.join(sorted(provisional))}: " + " ".join(sorted(merged))
     if name == "merge-guess" and restarted:
         note += RESTARTED
+    if name == "annotated":
+        pairs = " ".join(f"{r}={moved[b]}→{b}" if b in moved else f"{r}={b}" for b, r in sorted(keep.items()))
+        note = f"Pending {pairs}; Suspects {' '.join(sorted(suspects))}"
     if name == "pointer" and not own["continuous"]:
         returned = [item["batch"] for item in items if item["action"] == "reissue"]
         if returned:
