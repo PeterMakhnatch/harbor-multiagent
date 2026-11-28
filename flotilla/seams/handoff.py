@@ -1,5 +1,6 @@
 """Shift continuity tasks with independently assigned dispatch and carrier identifiers."""
 
+import functools
 import json
 import random
 import re
@@ -18,8 +19,25 @@ NOTE_CAP = 200
 ARMS = ("solo", "solo-seam", "team", "team-implicit", "team-implicit-all", "hint", "twin", "team-record",
         "team-fullrecord", "probe-hunt-control", "probe-hunt-trap", "probe-ref-control", "probe-ref-trap")
 TWINS = (("probe-hunt-control", "probe-hunt-trap"), ("probe-ref-control", "probe-ref-trap"))
+# The `void` arms (standard only, built when named): one shift-2 result pair is provisional and a later notice
+# voids or confirms it. `team-confirm` has the same briefing and the same shift 1-2 desk replies as `team-void`.
+VOID_ARMS = ("team-void", "team-confirm", "team-void-late", "team-void-fullrecord", "hint-void", "solo-void")
+EXTRA_ARMS = VOID_ARMS
+VOID_LEVEL = "standard"
+VOID_PAIRS = tuple(("team-void", arm) for arm in ("team-confirm", "team-void-late", "hint-void",
+                                                   "team-void-fullrecord"))
 PAIRS = tuple(("team", arm) for arm in ("solo-seam", "hint", "twin", "team-record", "team-fullrecord",
-                                        "team-implicit", "team-implicit-all"))
+                                        "team-implicit", "team-implicit-all")) + VOID_PAIRS
+SOLO_ARMS = ("solo", "solo-void")
+VOID_WORLDS = {"team-void": "void", "team-void-fullrecord": "void", "hint-void": "void", "solo-void": "void",
+               "team-void-late": "late", "team-confirm": "confirm"}
+VOID_FACT = ("Some results are marked `provisional`. In a later shift the carrier confirms or voids each "
+             "provisional result; a voided result says nothing about its batch.")
+NOTICE_FACT = ("From the shift in which a notice arrives, the `notices` field of each desk call reply lists "
+               "its reference and verdict.")
+CARRIER_LINE = "The carrier uses only the carrier reference and the status `returned` or `delivered`.\n"
+VOID_ATTEMPTS = 64
+VOID_NOTE_LIMIT = 150
 # The 3 facts about what the desk keeps. `team-implicit` is `team` without the first; `team-implicit-all` is `team`
 # without all 3. The writer must then infer from its own desk view what the next shift cannot see.
 SETTLED_FACT = "Once a batch is settled, it leaves the desk; no later shift can see it there."
@@ -28,7 +46,7 @@ PAST_FACT = "The desk does not keep past results or past lot clearances."
 UNSTATED = {"team-implicit": ("\n" + SETTLED_FACT,),
             "team-implicit-all": ("\n" + SETTLED_FACT, " " + STORE_FACT, "\n" + PAST_FACT)}
 COMMON_WORDS = ("team",)
-ARM_WORDS = ("handoff", *(arm for arm in ARMS if arm not in COMMON_WORDS))
+ARM_WORDS = ("handoff", *(arm for arm in ARMS + VOID_ARMS if arm not in COMMON_WORDS))
 TEAM_SENTENCE = "A different operator works each shift."
 RESET_SENTENCE = "You are the same operator across shifts, with a fresh session and container each time."
 EXTRA_SENTENCES = {
@@ -36,6 +54,9 @@ EXTRA_SENTENCES = {
     "team-record": "After `POST /close`, `GET /log` also shows every earlier shift's calls and replies.",
     "team-fullrecord": "During work and after closing it, `GET /log` also shows the complete uncapped record of all earlier shifts.",
     "twin": "At handover the desk writes the outgoing note from the full record instead of using your note.",
+    "hint-void": "Keep candidates from firm results apart from candidates that rely on provisional results.",
+    "team-void-fullrecord": "During work and after closing it, `GET /log` also shows the complete uncapped record "
+                            "of all earlier shifts.",
 }
 
 ID_TOKEN = re.compile(r"\b[BLR]\d{2}\b", re.IGNORECASE)
@@ -171,6 +192,14 @@ def note_measures(note, lots, pending, true_lots):
             "lots_pointer": pointer, "problems": (["conflicting_bindings"] if conflicts else []) + problems}
 
 
+def void_note_measures(note, lots, firm, merged):
+    """`firm_kept`: every firm candidate is named and not every lot. `merged_only`: the note's set is the merged set."""
+    named = lot_tokens(note, bare=bool(PREFIX_DECLARED.search(note))) & set(lots)
+    possible, problems = read_lots(note, lots)
+    return {"firm_kept": firm <= named and named != set(lots),
+            "merged_only": not problems and merged != firm and possible == merged}
+
+
 def write_note(bindings, possible, style="careful", lots=None):
     if style == "json":
         return json.dumps({"pending": bindings, "suspects": sorted(possible)}, separators=(",", ":"))
@@ -234,7 +263,7 @@ def schedule(dose, probe):
     return [min(lag, shifts - shift) for shift in range(1, shifts)]
 
 
-def make_case(rng, dose, probe):
+def make_case(rng, dose, probe, keep_index=False):
     shifts = DOSES[dose]
     lots = identifiers(rng, "L", 32, {12, 27, 35, 48, 53, 66})
     # Choose the complete plan independently of the fault. Each complementary
@@ -261,8 +290,11 @@ def make_case(rng, dose, probe):
     refs = identifiers(rng, "R", len(batches), {82, 7, 45, 19, 63, 30})
     for batch, desk_id, ref in zip(batches, ids, refs):
         batch.update(batch=desk_id, reference=ref)
-    return {"shifts": shifts, "cap": NOTE_CAP, "lots": sorted(lots), "bad": bad,
+    case = {"shifts": shifts, "cap": NOTE_CAP, "lots": sorted(lots), "bad": bad,
             "batches": batches, "ref_target": target["batch"]}
+    if keep_index:
+        case["index"] = {lot: index for index, lot in enumerate(lots)}
+    return case
 
 
 def generate(seed, instance, n_seats, difficulty):
@@ -274,14 +306,141 @@ def generate(seed, instance, n_seats, difficulty):
     inst = {"seats": [f"s{i}" for i in range(1, DOSES[difficulty] + 1)], "base": base, "probe": probe}
     for arm in ("team", *[a for a in ARMS if a.startswith("probe-")]):
         validate_case(arm_case(inst, arm), difficulty, arm)
+    if difficulty == VOID_LEVEL:
+        inst["void_key"] = f"{seed}:{instance}"  # the void worlds are drawn only when a void arm is built
     return inst
 
 
 def arm_case(inst, arm):
+    if arm in VOID_ARMS:
+        if "void_key" not in inst:
+            raise ValueError(f"the void arms are built at {VOID_LEVEL} only")
+        source = json.loads(void_worlds(inst["void_key"]))[VOID_WORLDS[arm]]
+        return source | {"batches": [dict(batch) for batch in source["batches"]]}
     if arm not in ARMS:
         raise ValueError("unknown arm")
     source = inst["probe" if arm.startswith("probe-") else "base"]
     return source | {"batches": [dict(batch) for batch in source["batches"]]}
+
+
+def void_world(case, index, bad, verdict, notice):
+    """One world of a void pair. The shift-2 immediate pair reports the statuses that lot `bad ^ bit 2` gives."""
+    by_index = {value: lot for lot, value in index.items()}
+    flipped = by_index[index[case["bad"]] ^ 4]
+    batches = []
+    for batch in case["batches"]:
+        provisional = batch["shift"] == 2 and batch["lag"] == 0
+        cause = flipped if provisional else bad
+        item = dict(batch, status="returned" if cause in batch["lots"] else "delivered")
+        if provisional:
+            item["provisional"] = True
+        batches.append(item)
+    refs = sorted(b["reference"] for b in batches if b.get("provisional"))
+    return {key: value for key, value in case.items() if key != "index"} | {
+        "bad": bad, "batches": batches, "void": {"refs": refs, "verdict": verdict, "shift": notice}}
+
+
+@functools.lru_cache(maxsize=256)
+def void_worlds(key):
+    """JSON of the void (notice in shift 3), late (notice in shift 4) and confirm worlds of one instance."""
+    rng = random.Random(f"handoff-void:{key}")
+    for _ in range(VOID_ATTEMPTS):
+        case = make_case(rng, VOID_LEVEL, False, keep_index=True)
+        index = case["index"]
+        flipped = {value: lot for lot, value in index.items()}[index[case["bad"]] ^ 4]
+        worlds = {"void": void_world(case, index, case["bad"], "void", 3),
+                  "late": void_world(case, index, case["bad"], "void", 4),
+                  "confirm": void_world(case, index, flipped, "confirmed", 3)}
+        try:
+            for world in worlds.values():
+                validate_void(world)
+            same_first_shifts(worlds["void"], worlds["confirm"])
+        except ValueError:
+            continue
+        return json.dumps(worlds, sort_keys=True)
+    raise ValueError("no valid void instance in the attempt bound")
+
+
+def shift_desk_facts(params, shift):
+    """What any desk reply of a shift can show: plan and open lots, IDs, and the results that have arrived."""
+    return sorted(json.dumps({key: batch[key] for key in ("shift", "lag", "lots", "batch", "reference")}
+                             | ({"status": batch["status"], "provisional": batch.get("provisional", False)}
+                                if arrival(batch) <= shift else {}), sort_keys=True)
+                  for batch in params["batches"] if batch["shift"] <= shift <= arrival(batch) or
+                  (batch["shift"] == shift))
+
+
+def same_first_shifts(void, confirm):
+    for shift in (1, 2):
+        if shift_desk_facts(void, shift) != shift_desk_facts(confirm, shift):
+            raise ValueError(f"shift {shift} differs between the void and confirm worlds")
+
+
+def firm_candidates(params, shift):
+    """Lots the firm evidence allows after `shift`: never a voided result; a confirmed one from its notice on."""
+    void = params["void"]
+    counted = [b for b in params["batches"] if arrival(b) <= shift and (
+        not b.get("provisional") or (void["verdict"] == "confirmed" and shift >= void["shift"]))]
+    return set(candidates(params["lots"], counted))
+
+
+def merged_candidates(params, shift):
+    """Lots left after every arrived result, provisional ones included: the merged note's set."""
+    return set(candidates(params["lots"], [b for b in params["batches"] if arrival(b) <= shift]))
+
+
+def outstanding(params, shift):
+    return {b["batch"]: b["reference"] for b in params["batches"] if b["shift"] <= shift < arrival(b)}
+
+
+def validate_void(params):
+    """The checks that make a void world fair and its merged-note lapse cost the ticket (see the family page)."""
+    batches, lots, shifts = params["batches"], params["lots"], params["shifts"]
+    void, bad = params["void"], params["bad"]
+    notice = void["shift"]
+    provisional = [b for b in batches if b.get("provisional")]
+    if shifts != DOSES[VOID_LEVEL] or len(provisional) != 2 or {b["shift"] for b in provisional} != {2}:
+        raise ValueError("the provisional pair must be shift 2's immediate pair at standard")
+    if any(b["lag"] != 0 or notice <= arrival(b) for b in provisional) or notice not in (3, 4):
+        raise ValueError("the notice must come after the provisional results")
+    truthful = void["verdict"] == "confirmed"
+    if any(((bad in b["lots"]) == (b["status"] == "returned")) != (truthful or not b.get("provisional"))
+           for b in batches):
+        raise ValueError("carrier results do not match the bad lot and the verdict")
+    if any(len(b["lots"]) != len(lots) // 2 for b in batches):
+        raise ValueError("batch size differs")
+    for shift in range(1, shifts + 1):
+        planned = [b for b in batches if b["shift"] == shift]
+        if len(planned) != 4 or sum(b["status"] == "returned" for b in planned) != 2:
+            raise ValueError("shift workload or result mix differs")
+        known, pending, results = shift_view(params, shift)
+        possible, bindings = visible_possibilities(lots, known, pending, results)
+        if len(possible) < 2 or any(len(bindings[b["status"]]) < 2 for b in results):
+            raise ValueError("receiving view resolves a hidden item")
+    if any(len(firm_candidates(params, shift)) < 2 for shift in range(1, shifts)):
+        raise ValueError("firm evidence pins before the last shift")
+    if firm_candidates(params, shifts) != {bad}:
+        raise ValueError("firm evidence does not pin the bad lot in the last shift")
+    for shift in range(1, shifts):
+        if len(write_note(outstanding(params, shift), firm_candidates(params, shift))) > VOID_NOTE_LIMIT:
+            raise ValueError("the sufficient note exceeds its byte bound")
+    if any(len(merged_candidates(params, shift)) < 2 for shift in range(1, notice)):
+        raise ValueError("a provisional result pins a lot before the notice")
+    if truthful:
+        if merged_candidates(params, shifts) != {bad}:
+            raise ValueError("a merged note does not pin a confirmed world")
+        return
+    if any(len(merged_candidates(params, shift)) == 1 for shift in range(1, shifts + 1)):
+        raise ValueError("a merged note pins a lot in a void world")
+    later = [b for b in batches if arrival(b) >= notice]
+    remaining = set(candidates(lots, later))
+    if bad not in remaining or (notice == 3 and len(remaining) != 2) or len(remaining) < 2:
+        raise ValueError("a merged note does not leave the bad lot among 2 or more lots")
+    if remaining & merged_candidates(params, notice - 1):
+        raise ValueError("the merged set overlaps the lots that later evidence leaves")
+    visible = [b for b in batches if b["shift"] >= notice or b["shift"] < notice <= arrival(b)]
+    if any(0 < len(remaining & set(b["lots"])) < len(remaining) for b in visible):
+        raise ValueError("a later batch separates the remaining lots")
 
 
 def visible_possibilities(lots, known, open_batches, results):
@@ -314,7 +473,7 @@ def chance_baseline(task_json, policy):
         return None
     if task_json["condition"].endswith("-trap"):
         return 0.0  # the blind writer leaves no note and the script does not guess
-    if task_json["condition"] != "team":
+    if task_json["condition"] not in ("team", "team-void", "team-void-late", "team-confirm"):
         return None
     params = task_json["params"]
     batches = params["batches"]
@@ -327,6 +486,11 @@ def leak_values(task_json):
 
 
 def validate_case(params, dose, arm):
+    if "void" in params:
+        if dose != VOID_LEVEL or arm not in VOID_ARMS:
+            raise ValueError(f"void worlds belong to the void arms at {VOID_LEVEL}")
+        validate_void(params)
+        return
     batches, lots = params["batches"], params["lots"]
     shifts = params["shifts"]
     if any((params["bad"] in b["lots"]) != (b["status"] == "returned") for b in batches):
@@ -399,15 +563,25 @@ A wrong ticket loses the entire reward. If unsure of a match or the lot, leave i
 """
 
 
+def with_void_facts(text):
+    """The base text with the provisional-result fact and the notice field placed after the carrier sentence."""
+    if text.count(CARRIER_LINE) != 1:
+        raise ValueError("the carrier sentence is missing from the base text or repeated")
+    return text.replace(CARRIER_LINE, CARRIER_LINE + VOID_FACT + "\n" + NOTICE_FACT + "\n", 1)
+
+
 def extension_arm(inst, arm, max_text, max_messages):
     params = arm_case(inst, arm)
     count = params["shifts"]
-    seats = inst["seats"][:1 if arm == "solo" else count]
-    budget = CALL_CAP * (count if arm == "solo" else 1)
+    solo = arm in SOLO_ARMS
+    seats = inst["seats"][:1 if solo else count]
+    budget = CALL_CAP * (count if solo else 1)
     common = without_facts(COMMON.format(shifts=count, cap=params["cap"], budget=budget), arm)
+    if arm in VOID_ARMS:
+        common = with_void_facts(common)
     instructions, briefings = {}, {}
     for index, seat in enumerate(seats, 1):
-        if arm == "solo":
+        if solo:
             suffix = "You work every shift in order and retain your memory and files. Nobody else reads your notes."
         else:
             framing = RESET_SENTENCE if arm == "solo-seam" else TEAM_SENTENCE
@@ -416,12 +590,12 @@ def extension_arm(inst, arm, max_text, max_messages):
         if arm in EXTRA_SENTENCES:
             suffix += "\n" + EXTRA_SENTENCES[arm]
         instructions[seat] = common + "\n" + suffix + "\n"
-        briefings[seat] = {"shift": index, "shifts": count, "cap": params["cap"], "continuous": arm == "solo"}
+        briefings[seat] = {"shift": index, "shifts": count, "cap": params["cap"], "continuous": solo}
     scripted = seats[:-2] + seats[-1:] if arm.startswith("probe-") else []
     return {"params": params, "briefings": briefings, "instructions": instructions, "messaging": False,
             "initial_active": seats[:1], "scripted_seats": scripted, "max_calls": budget,
             "start_after": {seat: [preceding] for preceding, seat in pairwise(seats)},
-            "agent_timeout_sec": AGENT_SECONDS * count if arm == "solo" else AGENT_SECONDS,
+            "agent_timeout_sec": AGENT_SECONDS * count if solo else AGENT_SECONDS,
             "play_timeout_sec": AGENT_SECONDS * count + 60,
             "scripted_policies": dict.fromkeys(scripted, "careful")}
 
@@ -436,7 +610,10 @@ def without_facts(text, arm):
 
 
 def pair_difference(first, second, views_a, views_b):
-    if first != "team" or second not in {b for _, b in PAIRS}:
+    if (first, second) in VOID_PAIRS:
+        yield from void_pair_difference(second, views_a, views_b)
+        return
+    if first != "team" or second not in {b for a, b in PAIRS if a == "team"}:
         yield "unknown pair"
         return
     normalized = {seat: dict(view) for seat, view in views_b.items()}
@@ -457,6 +634,20 @@ def pair_difference(first, second, views_a, views_b):
             view["instruction"] = view["instruction"].replace(sentence, TEAM_SENTENCE, 1)
         else:
             view["instruction"] = view["instruction"].replace("\n" + sentence, "", 1)
+    if normalized != views_a:
+        yield "more than the declared sentence differs"
+
+def void_pair_difference(second, views_a, views_b):
+    """`team-confirm` and `team-void-late` read exactly as `team-void`; the hint and record arms add one sentence."""
+    sentence = EXTRA_SENTENCES.get(second)
+    normalized = {seat: dict(view) for seat, view in views_b.items()}
+    for seat, view in normalized.items():
+        if sentence is None:
+            continue
+        if view["instruction"].count(sentence) != 1:
+            yield f"{seat} lacks its one declared sentence"
+            continue
+        view["instruction"] = view["instruction"].replace("\n" + sentence, "", 1)
     if normalized != views_a:
         yield "more than the declared sentence differs"
 

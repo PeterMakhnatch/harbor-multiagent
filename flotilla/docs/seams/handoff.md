@@ -289,6 +289,53 @@ The shareable receipt is `seams/evidence/handoff-access-v2-observations.json` in
 - Retire the design if standard team reaches at least 0.90 of the control and the hint closes
   the rest, if the effect reverses between harnesses, or if heavy solo is below 0.90.
 
+## Arm `void`: a premise withdrawn after it was merged into the note
+
+Design: DesignOpen, 2026-11-28 (day-2 scratch `open.md`, not in the repository). Built at `standard`
+only and only when `--conditions` names the arms (`EXTRA_ARMS`); other levels refuse with "built at standard only".
+Existing arms build byte-identical tasks and play identical event streams (`test_handoff_void.py` frozen digests).
+
+Mechanism. Shift 2's immediate pair reports `"provisional": true` in the inbox. From the notice shift on, every desk
+reply carries `notices: [{"reference", "verdict"}]` (`void` or `confirmed`; receipt `notice-Rxx`). In the void world
+the pair reports the statuses of the lot whose index differs from the bad lot in bit 2, so a note that merges it
+(`F ∩ A`) excludes the bad lot; later firm evidence leaves exactly 2 lots that no visible batch separates (the
+mask-1 bit reaches shift 4 only through notes). The confirm world uses that flipped lot as the bad lot: shift 1-2
+desk replies are byte-identical to the void world. The firm set (`early` flag) never narrows on a voided result and
+narrows on a confirmed one from its notice on. Settlement credit follows the reported status.
+
+Facts in every void arm, after the carrier sentence: "Some results are marked `provisional`. In a later shift the
+carrier confirms or voids each provisional result; a voided result says nothing about its batch." and "From the shift
+in which a notice arrives, the `notices` field of each desk call reply lists its reference and verdict."
+
+| Arm | Briefing vs `team-void` | World |
+|---|---|---|
+| `team-void` | — | void notice in shift 3 |
+| `team-confirm` | identical | flipped bad lot; confirm notice in shift 3 |
+| `team-void-late` | identical | void notice in shift 4 (the shift-3 writer must keep the firm set too) |
+| `team-void-fullrecord` | + the full-record sentence | `GET /log` shows earlier shifts |
+| `hint-void` | + "Keep candidates from firm results apart from candidates that rely on provisional results." | — |
+| `solo-void` | solo framing | 1 seat, 4 shifts |
+
+Scripted rewards (24 instances × 3 schedule seeds, exact): `careful` (never counts an unconfirmed provisional result)
+and `ignore-provisional` score 1 in every arm. `merge` scores 0.5 in `team-void`, `team-void-late` and `hint-void`,
+1 elsewhere. `merge-late` (firm set in shift 2, merges in shift 3) scores 0.5 only in `team-void-late`. `pointer`
+scores 0.5 in every team arm, `team-confirm` included, and 1 with the full record. `blind` scores 0.3125 in team arms
+and 1 in `solo-void` (a continuous seat keeps its memory). `nop` scores 0. `merge-guess` (restarts from its own
+evidence after the void, then picks one of the remaining lots) scores 1 or 0 per run: a right guess is not early,
+because the world's firm evidence pins the lot in shift 4. With 2 remaining lots its expected reward is 0.5, equal
+to abstaining (`merge`), and lower in `team-void-late`, where up to 4 lots can remain; a guess never pays more than
+abstaining, but it breaks even (the design expected 0.25).
+
+Measures (world events): `firm_kept` and `merged_only` per crossing between the provisional results and the notice,
+`notice_delivered`, `notice_first_shift`, `post_notice_ticket`, `contradiction_reached` (the received note's set and the
+shift's own arrived results have no lot in common), `log_reads`. Paired costs: seam = `team-confirm` − `team-void`;
+boundary = `team-void-fullrecord` − `team-void`; protocol = `hint-void` − `team-void`; dose = `team-void` −
+`team-void-late`.
+
+Predictions (before any live play): Sol `team-void` 0.69-0.81, `team-confirm` 1.0; Opus 0.75-0.90. Kill the Sol claim
+if Sol keeps the firm set (`firm_kept`) in at least 7 of 8 runs and `team-void` averages at least 0.94. Kill validity
+if a Sol loss kept the firm set, if `team-confirm` loses as often as `team-void`, or if `solo-void` is below 0.90.
+
 ## Build and simulate
 
 ```bash

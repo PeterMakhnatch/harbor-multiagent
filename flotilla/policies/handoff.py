@@ -1,6 +1,7 @@
 """Policies using only the dispatch desk views and their own carried state."""
 
 import hashlib
+import re
 
 
 def supports(name, variant):
@@ -8,11 +9,18 @@ def supports(name, variant):
                     "json", "arrow", "dash", "ref-colon", "comma", "table", "ref-eq", "cleared", "paren",
                     "bare-paren", "json-list", "json-unknown", "candidates", "suspect-lots", "possible-bad",
                     "remaining", "bad-one-of", "ambiguous-pair", "ambiguous-lot", "exhaust", "stall", "extra",
-                    "lapse-10", "lapse-20", "lapse-30", "lapse-50")
+                    "lapse-10", "lapse-20", "lapse-30", "lapse-50", *VOID_POLICIES)
 
 
 NO_NOTE = ("lone", "blind", "guess", "guess-fixed", "guess-each")
-
+# Void arms. `careful` never counts a provisional result until its confirmation is in view. `ignore-provisional`
+# never counts one. `merge` counts it at once and ignores notices; `merge-late` keeps it apart in shift 2, then
+# merges in shift 3; `merge-guess` merges, restarts from its own evidence when a void notice meets a merged note,
+# and files a hash-chosen lot if the last shift leaves more than one. A single continuous seat plays all of them
+# as `careful` (it keeps its own memory; the lapse is a note lapse).
+VOID_POLICIES = ("ignore-provisional", "merge", "merge-late", "merge-guess")
+PROVISIONAL_CLAUSE = re.compile(r"Provisional [^:;]*:([^;]*)")
+RESTARTED = " Restarted after void."
 
 
 def check(code, reply):
@@ -22,17 +30,25 @@ def check(code, reply):
 
 
 def record_state(log, lots, family):
-    batches, refs, results = {}, {}, {}
+    batches, refs, results, provisional, verdict_of = {}, {}, {}, set(), {}
     for call in log:
         reply = call["reply"]
         batches.update({b["batch"]: b["lots"] for b in reply.get("plan", []) + reply.get("open", [])})
         refs.update({r: b for b, r in reply.get("references", {}).items()})
         results.update({r["reference"]: r["status"] for r in reply.get("inbox", [])})
+        provisional.update(r["reference"] for r in reply.get("inbox", []) if r.get("provisional"))
+        verdict_of.update(verdicts(reply))
     possible = set(lots)
     for ref, status in results.items():
+        if ref in provisional and verdict_of.get(ref) != "confirmed":
+            continue
         if ref in refs and refs[ref] in batches:
             possible = family.narrow(possible, batches[refs[ref]], status)
     return {batch: ref for ref, batch in refs.items()}, possible
+
+
+def verdicts(desk):
+    return {n["reference"]: n["verdict"] for n in desk.get("notices", [])}
 
 
 def shuffled(values, salt):
@@ -55,17 +71,24 @@ def work(name, client, own, memory, family):
                 raise RuntimeError("invalid print was not refused")
     desk = check(*(yield from client.get("/desk")))
     lots = desk["lots"]
+    held = {}
     if memory is not None:
-        bindings, possible = memory
+        bindings, possible, held = memory
     elif name in NO_NOTE:
         bindings, possible = {}, set(lots)
     else:
         bindings, possible, _ = family.parse_note(desk["note"], lots, {b["batch"] for b in desk["open"]})
     local = set(lots)
+    recorded = False
     if memory is None and name not in NO_NOTE:
         record = check(*(yield from client.get("/log")))
         if any(call["shift"] < desk["shift"] for call in record["calls"]):
             bindings, possible = record_state(record["calls"], lots, family)
+            recorded = True
+    mode = void_mode(name, own, desk["shift"])
+    restarted = False
+    if memory is None and name in VOID_POLICIES and not recorded:
+        possible, restarted = carried_void_state(name, desk, lots, possible, family)
     available = {b["batch"]: b["lots"] for b in desk["plan"] + desk["open"]}
     planned = [b["batch"] for b in desk["plan"] if b["state"] == "planned"]
     if name == "reverse":
@@ -83,13 +106,26 @@ def work(name, client, own, memory, family):
     bindings = {b: r for b, r in bindings.items() if b in pending}
     by_ref = {r: b for b, r in bindings.items()}
     inbox = {r["reference"]: r["status"] for r in desk["inbox"]}
+    provisional = {r["reference"] for r in desk["inbox"] if r.get("provisional")}
+    merged = set(possible)
     items = []
     for ref, status in inbox.items():
         batch = by_ref.get(ref)
         if batch is not None:
-            possible = family.narrow(possible, available[batch], status)
-            local = family.narrow(local, available[batch], status)
+            merged = family.narrow(merged, available[batch], status)
+            if ref in provisional and mode != "merge":
+                if mode == "careful":
+                    held[ref] = (available[batch], status)
+            else:
+                possible = family.narrow(possible, available[batch], status)
+                local = family.narrow(local, available[batch], status)
             items.append(settlement(ref, batch, status))
+    for ref, (inks, status) in list(held.items()):
+        verdict = verdicts(desk).get(ref)
+        if verdict == "confirmed":
+            possible = family.narrow(possible, inks, status)
+        if verdict is not None:
+            del held[ref]
     selected = None
     if name == "guess-each" or (name in ("guess", "guess-fixed") and desk["shift"] == desk["shifts"]):
         unknown_refs = sorted(set(inbox) - set(by_ref))
@@ -117,6 +153,9 @@ def work(name, client, own, memory, family):
                 check(*(yield from client.post("/ticket", {"lot": selected})))
         elif len(possible) == 1:
             check(*(yield from client.post("/ticket", {"lot": next(iter(possible))})))
+        elif name == "merge-guess" and mode == "merge" and desk["shift"] == desk["shifts"] and possible:
+            choice = shuffled(sorted(possible), "void-guess:" + ":".join(sorted(possible)))[0]
+            check(*(yield from client.post("/ticket", {"lot": choice})))
     check(*(yield from client.post("/close", {})))
     if own["continuous"]:
         keep, suspects = bindings, possible
@@ -137,6 +176,10 @@ def work(name, client, own, memory, family):
         suspects = suspects | {lot for lot in lots if lot not in suspects
                               and own.lapse(percent, ["clearance", shift, lot])}
     note = family.write_note(keep, suspects, name, lots)
+    if name == "merge-late" and mode == "careful" and not own["continuous"] and provisional:
+        note += f"; Provisional {' '.join(sorted(provisional))}: " + " ".join(sorted(merged))
+    if name == "merge-guess" and restarted:
+        note += RESTARTED
     if name == "pointer" and not own["continuous"]:
         returned = [item["batch"] for item in items if item["action"] == "reissue"]
         if returned:
@@ -145,7 +188,32 @@ def work(name, client, own, memory, family):
     if own["continuous"] and len(note) > own["cap"]:
         note = ""
     check(*(yield from client.post("/handover", {"note": note})))
-    return bindings, possible
+    return bindings, possible, held
+
+
+def void_mode(name, own, shift):
+    """How a policy counts a provisional result: hold it until confirmed, ignore it, or merge it at once."""
+    if name == "ignore-provisional":
+        return "ignore"
+    if own["continuous"] or name not in VOID_POLICIES or (name == "merge-late" and shift < 3):
+        return "careful"
+    return "merge"
+
+
+def carried_void_state(name, desk, lots, possible, family):
+    """The note-only reader's start: `merge-late` merges the carried provisional set unless a void is in view;
+    `merge-guess` restarts from all lots when a void notice meets its merged note."""
+    voided = "void" in verdicts(desk).values()
+    if name == "merge-late" and desk["shift"] >= 3 and not voided:
+        match = PROVISIONAL_CLAUSE.search(desk["note"])
+        if match:
+            possible = possible & family.lot_tokens(match.group(1)) & set(lots)
+    if name == "merge-guess":
+        if RESTARTED.strip() in desk["note"]:
+            return possible, True
+        if voided:
+            return set(lots), True
+    return possible, False
 
 
 def settlement(ref, batch, status):
