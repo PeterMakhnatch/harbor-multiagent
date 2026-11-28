@@ -594,6 +594,67 @@ def test_shipped_wrappers_give_a_fake_cli_an_ordinary_shell(tmp_path, monkeypatc
     assert re.search("fake-cli-ok " + expected, log, re.MULTILINE), log
 
 
+ARGS_PROBE = """\
+#!/bin/bash
+/usr/bin/curl -fsS -H "Authorization: Bearer $SEAT_TOKEN" "$WORLD_URL/whoami" > /dev/null
+printf 'args='; printf '[%s]' "$@"; printf '\\n'
+echo "env_effort=${SEAT_EFFORT-unset}"
+[[ -z ${RUST_LOG-} ]] || echo 'TRACE tungstenite::protocol: frame {"reasoning":{"effort":"high","summary":null}}' >&2
+"""
+SHIPPED_ARGS = {
+    "codex": "[exec][--model][fake][--ignore-user-config][--ignore-rules][--ephemeral][--skip-git-repo-check]"
+             "[--dangerously-bypass-approvals-and-sandbox][--json][--color][never][-c][allow_login_shell=false]"
+             "{effort}[--disable][shell_snapshot][--disable][daemon_auto_start][--disable][apps][--disable][plugins]"
+             "[--disable][remote_plugin][--disable][browser_use][--disable][browser_use_external][--disable]"
+             "[in_app_browser][--disable][computer_use][--disable][image_generation][--disable][multi_agent][-]",
+    "claude": "[-p][--model][fake]{effort}[--safe-mode][--setting-sources][][--strict-mcp-config]"
+              "[--disable-slash-commands][--no-session-persistence][--dangerously-skip-permissions]"
+              "[--output-format][stream-json][--verbose]",
+}
+EFFORT_ARGS = {"codex": '[-c][model_reasoning_effort="high"]', "claude": "[--effort][high]"}
+
+
+@SANDBOX_ONLY
+@pytest.mark.parametrize("effort", [None, "high"])
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_shipped_wrappers_pass_seat_effort_only_when_set(tmp_path, monkeypatch, harness, effort):
+    """Unset SEAT_EFFORT leaves the CLI command line as shipped; a set one adds the flag, never reaches the CLI's
+    environment, and leaves the requested (and for Codex the served) effort in the seat log."""
+    scripts = tmp_path / "seat scripts"
+    scripts.mkdir()
+    shipped = FLOTILLA / "playtest_seats"
+    wrapper = scripts / f"{harness}.sh"
+    wrapper.write_bytes((shipped / f"{harness}.sh").read_bytes())
+    fake = scripts / f"fake-{harness}"
+    fake.write_text(ARGS_PROBE)
+    fake.chmod(0o700)
+    monkeypatch.setenv(f"{harness.upper()}_BIN", str(fake))
+    if effort is None:
+        monkeypatch.delenv("SEAT_EFFORT", raising=False)
+    else:
+        monkeypatch.setenv("SEAT_EFFORT", effort)
+    if harness == "codex":
+        (tmp_path / "home" / ".codex").mkdir(parents=True)
+        (tmp_path / "home" / ".codex" / "auth.json").write_text("{}")
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    task = build(tmp_path, "solo")
+    out = tmp_path / "out"
+    completed = subprocess.run([sys.executable, str(FLOTILLA / "playtest.py"), "--task", str(task),
+                                "--seat-cmd", f"/bin/bash {shlex.quote(str(wrapper))} {{workdir}} {{instruction}} fake",
+                                "--seat-scripts", str(scripts), "--sandbox-profile", str(shipped / "seat.sb"),
+                                "--pass-env", f"{harness.upper()}_BIN,SEAT_EFFORT", "--out", str(out)],
+                               capture_output=True, text=True, timeout=60, check=False)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    log = (out / "seats" / "p1" / "seat.log").read_text()
+    expected = SHIPPED_ARGS[harness].format(effort="" if effort is None else EFFORT_ARGS[harness])
+    assert re.search(rf"^args={re.escape(expected)}$", log, re.MULTILINE), log
+    assert re.search(r"^env_effort=unset$", log, re.MULTILINE), log
+    assert ("requested effort high" in log) == (effort is not None), log
+    served = 'served "reasoning":{"effort":"high"'
+    assert (served in log) == (effort is not None and harness == "codex"), log
+    assert "TRACE tungstenite" not in log, log
+
+
 @SANDBOX_ONLY
 def test_agy_wrapper_gives_a_fake_cli_an_ordinary_shell_and_no_key(tmp_path, monkeypatch):
     scripts = tmp_path / "seat scripts"

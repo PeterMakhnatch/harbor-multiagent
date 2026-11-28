@@ -179,6 +179,15 @@ with `--pair` the matched instances of two arms with an exact McNemar test, n al
 31. Fix the reasoning effort and the harness of every live seat, and report both. Evidence: the `handoff` pointer
     loss appeared under Claude Code's default and under omp with thinking `low` (Opus 6 of 8 first notes, all
     lost). It almost vanished with thinking `high` (1 of 8, p = 0.041).
+    The shipped seat scripts take the effort from the environment. Pass it with `playtest.py --pass-env NAME`,
+    because the seat environment is otherwise cleared. Each script removes the variable before it starts the CLI,
+    so the model cannot read it.
+
+    | Seat script | Variable | Values | Flag passed to the CLI | Unset | Recorded in `seat.log` |
+    |---|---|---|---|---|---|
+    | `codex.sh` | `SEAT_EFFORT` | low, medium, high, xhigh, max | `-c model_reasoning_effort="..."` | No flag; the command is unchanged. The server serves `low`, the model default for gpt-6.2-sol; `minimal` is refused | `requested effort ...`, and the server's echo as `served "reasoning":{"effort":"..."` lines. With an effort set, the rest of the CLI's stderr is dropped |
+    | `claude.sh` | `SEAT_EFFORT` | low, medium, high, xhigh, max | `--effort ...` (Claude Code 2.1.328 `--help`) | No flag; the command is unchanged; Claude Code's own default | `requested effort ...` only. No server echo was checked: the CLI login was revoked on 2026-11-28 |
+    | `omp.sh` | `OMP_SEAT_THINKING` | omp `--thinking` levels | `--thinking ...` | `high` | The command line in `command.log` |
 32. A stated fact that names a category the writer should keep acts as a hint. Evidence: in `void`, Sol labelled
     "Firm" sets from shift 1; in `toolfile`, the stated "no journal" named what to keep. State what the other
     seat will see (rule 27), and check the wording against `hint` before you call the arm implicit.
