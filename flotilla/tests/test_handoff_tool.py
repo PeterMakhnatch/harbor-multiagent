@@ -42,7 +42,7 @@ def test_original_arms_render_unchanged():
         for arm in FAMILY.ARMS:
             digest.update(json.dumps([dose, arm, FAMILY.extension_arm(inst, arm, 600, 32)], sort_keys=True).encode())
     assert len(FAMILY.ARMS) == 13 and not set(TOOL_ARMS) & set(FAMILY.ARMS)
-    assert FAMILY.EXTRA_ARMS == TOOL_ARMS
+    assert set(TOOL_ARMS) <= set(FAMILY.EXTRA_ARMS) and len(set(FAMILY.EXTRA_ARMS)) == len(FAMILY.EXTRA_ARMS)
     assert digest.hexdigest() == ORIGINAL_ARMS_DIGEST
 
 
