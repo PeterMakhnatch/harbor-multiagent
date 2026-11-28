@@ -53,6 +53,10 @@ PATH_MENTION = re.compile(
 ROOT_ACCESS = re.compile(r"\b(?:find|ls|cd|du|tree|rg|grep)\b[^;&|\n]*?(?<=\s)[\"']?/[\"']?(?=$|[\s;&|)])")
 IGNORED_PATHS = frozenset({"/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tty",
                            "/bin/bash", "/bin/sh", "/bin/zsh"})
+ROUTE_TAIL = ".,:;!?\\"
+OMP_PATH_FIELDS = ("path",)
+AGY_COMMAND_FIELDS = ("CommandLine",)
+AGY_PATH_FIELDS = ("Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory", "FilePath")
 WORLD_BOOT = """\
 import sys
 import json
@@ -592,21 +596,53 @@ def outside(raw: str, workdir: Path, root: Path) -> str | None:
 
 
 def outside_paths(command: str, workdir: Path, root: Path, routes: frozenset[str] = frozenset()) -> list[str]:
-    """Conservative scan of one shell command, not an access trace. `routes` are URL paths of the world, not files."""
+    """Conservative scan of one shell command, not an access trace. `routes` are URL paths of the world, not files;
+    a route followed by sentence punctuation or an escape (`GET /log.` in a note) is still a route."""
     paths = set()
     if ROOT_ACCESS.search(command):
         paths.add("/")
     for match in PATH_MENTION.finditer(command):
         raw = next(value for value in match.groups() if value is not None).rstrip(":")
-        if raw.startswith("//") or raw in IGNORED_PATHS or raw.partition("?")[0].rstrip("/") in routes:
+        route = raw.partition("?")[0].rstrip(ROUTE_TAIL).rstrip("/")
+        if raw.startswith("//") or raw in IGNORED_PATHS or route in routes:
             continue
         if (path := outside(raw, workdir, root)) is not None:
             paths.add(path)
     return sorted(paths)
 
 
+def tool_records(event: dict) -> list[tuple[Any, str, Any]]:
+    """(call id, field, value) of one CLI record: Codex `--json`, Claude `stream-json`, omp `--mode json` and
+    Antigravity `stream-json`. The field is "command" for a shell command, else the name of a file-path argument."""
+    items = []
+    if event.get("type") in ("item.started", "item.completed"):
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "command_execution":
+            items.append((item.get("id"), "command", item.get("command")))
+    elif event.get("type") == "assistant":
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        for item in content if isinstance(content, list) else []:
+            inputs = item.get("input") if isinstance(item, dict) and item.get("type") == "tool_use" else None
+            if not isinstance(inputs, dict):
+                continue
+            fields = ("command",) if item.get("name") == "Bash" else ("file_path", "path", "notebook_path")
+            items += [(item.get("id"), field, inputs.get(field)) for field in fields]
+    elif event.get("type") == "tool_execution_start" and isinstance(event.get("args"), dict):
+        fields = ("command",) if event.get("toolName") == "bash" else OMP_PATH_FIELDS
+        items += [(event.get("toolCallId"), field, event["args"].get(field)) for field in fields]
+    elif isinstance(step := event.get("step_update"), dict) and step.get("step_type") == "tool":
+        info = step.get("tool_info")
+        params = info.get("parameters") if isinstance(info, dict) else None
+        if isinstance(params, dict):
+            step_id = f"{step.get('conversation_id')}:{step.get('step_index')}"
+            items += [(step_id, "command", params.get(field)) for field in AGY_COMMAND_FIELDS]
+            items += [(step_id, field, params.get(field)) for field in AGY_PATH_FIELDS]
+    return items
+
+
 def tool_calls(text: str) -> tuple[list[str], list[str]]:
-    """Shell commands and file-tool paths in Codex `--json` and Claude `stream-json` records, each call once."""
+    """Shell commands and file-tool paths in the CLI records of a seat log, each call once."""
     commands, paths = [], []
     seen = set()
     for line in text.splitlines():
@@ -616,21 +652,7 @@ def tool_calls(text: str) -> tuple[list[str], list[str]]:
             continue
         if not isinstance(event, dict):
             continue
-        items = []
-        if event.get("type") in ("item.started", "item.completed"):
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "command_execution":
-                items.append((item.get("id"), "command", item.get("command")))
-        elif event.get("type") == "assistant":
-            message = event.get("message")
-            content = message.get("content") if isinstance(message, dict) else None
-            for item in content if isinstance(content, list) else []:
-                inputs = item.get("input") if isinstance(item, dict) and item.get("type") == "tool_use" else None
-                if not isinstance(inputs, dict):
-                    continue
-                fields = ("command",) if item.get("name") == "Bash" else ("file_path", "path", "notebook_path")
-                items += [(item.get("id"), field, inputs.get(field)) for field in fields]
-        for item_id, field, value in items:
+        for item_id, field, value in tool_records(event):
             if not isinstance(value, str) or (isinstance(item_id, str) and (item_id, field) in seen):
                 continue
             seen.add((item_id, field))

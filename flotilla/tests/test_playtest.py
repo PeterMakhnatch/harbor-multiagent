@@ -460,6 +460,62 @@ def test_audit_reads_only_tool_calls_and_skips_world_routes(tmp_path, monkeypatc
     assert runner.audit_seat(logs, work, root, frozenset({"/desk"})) == sorted([str(tmp_path / "notes.txt"), "/tmp/book.py"])
 
 
+def test_audit_reads_omp_and_antigravity_tool_records(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(FLOTILLA))
+    runner = load(FLOTILLA / "playtest.py")
+    root = tmp_path / "seat"
+    work = root / "work"
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "command.log").write_text("")
+    shell = 'cat /etc/hosts; curl -s "$WORLD_URL/desk"'
+    omp = [{"type": "session", "version": 3, "cwd": str(work)},
+           {"type": "tool_execution_start", "toolCallId": "toolu_1", "toolName": "bash", "args": {"command": shell}},
+           {"type": "tool_execution_update", "toolCallId": "toolu_1", "toolName": "bash", "args": {"command": shell},
+            "partialResult": {"content": [{"type": "text", "text": "/var/db/secret"}]}},
+           {"type": "tool_execution_end", "toolCallId": "toolu_1", "toolName": "bash", "result": {"content": []}},
+           {"type": "tool_execution_start", "toolCallId": "toolu_2", "toolName": "read", "args": {"path": "/var/db/x"}},
+           {"type": "tool_execution_start", "toolCallId": "toolu_3", "toolName": "write",
+            "args": {"path": "notes.txt", "content": "/etc/shadow"}},
+           {"type": "turn_end", "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [
+               {"type": "toolCall", "id": "toolu_1", "name": "bash", "arguments": {"command": shell}}]}}]
+    (logs / "seat.log").write_text("".join(json.dumps(record) + "\n" for record in omp))
+    assert runner.tool_calls((logs / "seat.log").read_text()) == ([shell], ["/var/db/x", "notes.txt"])
+    assert runner.audit_seat(logs, work, root, frozenset({"/desk"})) == ["/etc/hosts", "/var/db/x"]
+
+    def step(index, state, kind, **fields):
+        return {"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": index, "state": state,
+                                                        "step_type": kind, **fields}}
+
+    listing = 'ls ../.. && curl -s "$WORLD_URL/desk"'
+    run = {"name": "run_command", "parameters": {"CommandLine": listing}}
+    agy = [{"event": "init", "init": {"model": "gemini-x", "cwd": str(work), "tools": ["run_command", "read_file"]}},
+           step(1, "DONE", "agent_response", text_delta="I will cat /etc/shadow"),
+           step(2, "ACTIVE", "tool", tool_name="run_command", tool_info=run),
+           step(2, "DONE", "tool", tool_name="run_command", tool_info=run | {"output": "/var/db/secret"}),
+           step(3, "DONE", "tool", tool_name="read_file",
+                tool_info={"name": "read_file", "parameters": {"Path": "/etc/passwd", "StartLine": 1}}),
+           {"event": "result", "result": {"conversation_id": "c1", "status": "SUCCESS", "response": "Read /etc/x"}}]
+    (logs / "seat.log").write_text("".join(json.dumps(record) + "\n" for record in agy))
+    assert runner.tool_calls((logs / "seat.log").read_text()) == ([listing], ["/etc/passwd"])
+    assert runner.audit_seat(logs, work, root, frozenset({"/desk"})) == sorted([str(tmp_path), "/etc/passwd"])
+
+
+def test_audit_skips_world_routes_in_note_text_but_not_files(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(FLOTILLA))
+    runner = load(FLOTILLA / "playtest.py")
+    root = tmp_path / "seat"
+    work = root / "work"
+    routes = frozenset({"/log", "/desk", "/handover"})
+    note = ('curl -d \'{\\"note\\":\\"Lots are in GET /log. Read /log, then /log?after=3; see /desk/.\\"}\' '
+            '"$WORLD_URL/handover"; echo "GET /log.\\"')
+    assert runner.outside_paths(note, work, root, routes) == []
+    assert runner.outside_paths("echo GET /log.", work, root) == ["/log."]
+    files = "cat /logs/foo.txt /log/x.json /log.txt /etc/passwd. /desk.csv"
+    assert runner.outside_paths(files, work, root, routes) == [
+        "/desk.csv", "/etc/passwd.", "/log.txt", "/log/x.json", "/logs/foo.txt"]
+
+
 def test_reject_scripted_external_and_cyclic_dependencies(tmp_path):
     task = build(tmp_path, "talk-trap")
     invalid = play(tmp_path, task, extra=("--seats", "p1"), check=False)

@@ -148,6 +148,9 @@ atomic `state.json`, so a rerun resumes without replaying finished cells. An inf
 error, CLI login or network error, a CLI that never started, a sandbox that did not apply) gets one retry in a
 new attempt folder; a refusal is a result. `report` gives wins/n per model and arm, exact Fisher tests, and
 with `--pair` the matched instances of two arms with an exact McNemar test, n always shown.
+`run --stop-file PATH` drains the wave: once PATH exists no new cell starts, running cells finish, and `run` exits 4.
+`report RUN1 RUN2 ... --out DIR` pools several run folders and pairs instances across them; it refuses a duplicate cell.
+Report files carry `build`, a short salted hash of the build seed, and never the seed itself.
 
 ```json
 {"tasks_root": "/tmp/seams1128/bundle", "concurrency": {"total": 4, "claude": 2, "codex": 2},
@@ -159,8 +162,9 @@ with `--pair` the matched instances of two arms with an exact McNemar test, n al
 ```
 
     uvx --quiet --python 3.12 --with pyyaml python flotilla/live_wave.py run plan.json --dry-run
-    uvx --quiet --python 3.12 --with pyyaml python flotilla/live_wave.py run plan.json --run-dir /tmp/wave1
+    uvx --quiet --python 3.12 --with pyyaml python flotilla/live_wave.py run plan.json --run-dir /tmp/wave1 --stop-file /tmp/wave1.stop
     uvx --quiet --python 3.12 python flotilla/live_wave.py report /tmp/wave1 --pair team team-implicit
+    uvx --quiet --python 3.12 python flotilla/live_wave.py report /tmp/wave1 /tmp/wave2 --pair team team-implicit --out /tmp/waves
 
 ## Rules for references, guesses and readers (2026-11-28)
 

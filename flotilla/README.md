@@ -335,6 +335,8 @@ Use unquoted placeholders `{instruction}`, `{seat}`, `{workdir}` and `{log}` in 
 The runner quotes their values. Without `--seats`, every subject uses the external command.
 Unselected subjects use careful; scripted seats use their built policies.
 The output has the verifier result, per-seat logs, and a world event timeline in `summary.md`.
+The outside-path audit parses the tool records of Claude, Codex, omp (`--mode json`) and Antigravity (`stream-json`) seats.
+It does not list world routes, also with trailing punctuation (`GET /log.` in a note), but it lists real files such as `/log.txt`.
 Playtest itself makes no model requests. The external command can incur costs.
 Use Playtest for instruction and interaction design, not benchmark evidence.
 
