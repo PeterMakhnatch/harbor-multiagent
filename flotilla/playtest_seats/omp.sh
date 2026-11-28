@@ -32,12 +32,13 @@ printf 'providers:\n  %s:\n    transport: pi-native\n    baseUrl: %s\n    apiKey
 cd "$workdir"
 # PATH comes from playtest.py: the seat's own bin (python3) first. zsh writes here-documents to TMPPREFIX.
 # HOME is the seat's own: omp finds no login, settings, rules, skills, memory or sessions of the host user.
-unset OMP_SEAT_GATEWAY OMP_SEAT_GATEWAY_TOKEN OMP_BIN PLAYTEST_SANDBOX
+thinking=${OMP_SEAT_THINKING:-high}
+unset OMP_SEAT_GATEWAY OMP_SEAT_GATEWAY_TOKEN OMP_BIN OMP_SEAT_THINKING PLAYTEST_SANDBOX
 export HOME="$root/home" TMPDIR="$root/tmp" TMPPREFIX="$root/tmp/zsh" ZDOTDIR="$root/zdot" SHELL=/bin/zsh \
   XDG_CONFIG_HOME="$root/home/.config" XDG_CACHE_HOME="$root/home/.cache" XDG_DATA_HOME="$root/home/.local/share" \
   XDG_STATE_HOME="$root/home/.local/state" PI_NATIVES_DIR="$host_home/.omp/natives" \
   PI_STREAM_FIRST_EVENT_TIMEOUT_MS=900000 PI_STREAM_IDLE_TIMEOUT_MS=900000
-exec "$binary" -p --mode json --model "$model" --thinking high \
+exec "$binary" -p --mode json --model "$model" --thinking "$thinking" \
   --system-prompt "You are a capable assistant who completes the task in the working folder using the shell." \
   --no-session --no-skills --no-rules --no-context-files --no-extensions --no-lsp --no-title \
   --no-judge --no-spotlight --offline --no-prewalk --approval-mode yolo \
