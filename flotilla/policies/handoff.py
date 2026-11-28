@@ -475,7 +475,7 @@ def pair_record_state(calls, space, family):
 
 
 def pair_note_style(name, shift):
-    if name.startswith("marginal") or name.startswith(f"slip-{shift}"):
+    if name.startswith(("marginal", f"slip-{shift}")):
         return "marginal"
     if name.startswith(("pointer", "blind")):
         return name.split("-")[0]

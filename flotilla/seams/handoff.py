@@ -1527,8 +1527,8 @@ PAIR_CAP_SENTENCE = (f"The note can contain up to {PAIR_CAP} bytes of printable 
 PAIR_EDITS = (
     ("Settle all carrier results that arrive.", "Settle all carrier results that arrive. " + PAIR_CREDIT),
     ("Exactly one ink lot is bad. A batch returns if and only if it uses the bad lot.",
-     "The shop uses 16 cyan and 16 magenta ink lots. Exactly one cyan lot and exactly one magenta lot are bad. "
-     "Each batch uses 8 cyan and 8 magenta lots. A batch returns if and only if it uses at least one bad lot."),
+     ("The shop uses 16 cyan and 16 magenta ink lots. Exactly one cyan lot and exactly one magenta lot are bad. "
+      "Each batch uses 8 cyan and 8 magenta lots. A batch returns if and only if it uses at least one bad lot.")),
     ("Once the evidence leaves only one possible bad lot, file its ID.",
      "Once the evidence pins both bad lots, file both IDs."),
     ("`GET /desk`: your shift, the ink lots, your plan,",
@@ -1536,8 +1536,8 @@ PAIR_EDITS = (
     ("The plan shows each batch's ID, lots and state.",
      "The plan shows each batch's ID, its cyan and magenta lots, and its state."),
     ('`POST /ticket {"lot":"Lxx"}`: file the bad-lot ticket. You cannot change it.',
-     '`POST /ticket {"cyan":"Lxx","magenta":"Lxx"}`: file the ticket with both bad lots. You cannot change it. '
-     "A refused ticket is not filed."),
+     ('`POST /ticket {"cyan":"Lxx","magenta":"Lxx"}`: file the ticket with both bad lots. You cannot change it. '
+      "A refused ticket is not filed.")),
     (f"The note can contain up to {PAIR_CAP} characters. A longer note is refused.", PAIR_CAP_SENTENCE),
     ("The desk does not keep past results or past lot clearances.", "The desk does not keep past results."),
     ("file the ticket if the evidence pins the lot.", "file the ticket if the evidence pins both lots."),
@@ -1900,8 +1900,8 @@ def pair_two_sided(clause, cyan, magenta, bare):
     if xor:
         return lambda pair: ((pair[0] in a) != not_a) != ((pair[1] in b) != not_b)
     if cyan_first:
-        return lambda pair: not ((pair[0] in a) != not_a) or ((pair[1] in b) != not_b)
-    return lambda pair: not ((pair[1] in b) != not_b) or ((pair[0] in a) != not_a)
+        return lambda pair: ((pair[0] in a) == not_a) or ((pair[1] in b) != not_b)
+    return lambda pair: ((pair[1] in b) == not_b) or ((pair[0] in a) != not_a)
 
 
 def pair_list(tokens, cyan):
