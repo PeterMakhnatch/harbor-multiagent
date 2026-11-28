@@ -595,6 +595,42 @@ def test_shipped_wrappers_give_a_fake_cli_an_ordinary_shell(tmp_path, monkeypatc
 
 
 @SANDBOX_ONLY
+def test_agy_wrapper_gives_a_fake_cli_an_ordinary_shell_and_no_key(tmp_path, monkeypatch):
+    scripts = tmp_path / "seat scripts"
+    scripts.mkdir()
+    shipped = FLOTILLA / "playtest_seats"
+    for name in ("agy.sh", "agy-settings.json"):
+        (scripts / name).write_bytes((shipped / name).read_bytes())
+    fake = scripts / "fake-agy"
+    fake.write_text(SHELL_PROBE + 'echo "key=${GEMINI_API_KEY-unset} args=$*"\n')
+    fake.chmod(0o700)
+    monkeypatch.setenv("AGY_BIN", str(fake))
+    monkeypatch.setenv("GEMINI_API_KEY", "not-for-seats")
+    monkeypatch.setenv("USER", "fake-login")
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    task = build(tmp_path, "solo")
+    out = tmp_path / "out"
+    completed = subprocess.run([sys.executable, str(FLOTILLA / "playtest.py"), "--task", str(task),
+                                "--seat-cmd", f"/bin/bash {shlex.quote(str(scripts / 'agy.sh'))} {{workdir}} {{instruction}} fake",
+                                "--seat-scripts", str(scripts), "--sandbox-profile", str(shipped / "seat-xmodel.sb"),
+                                "--pass-env", "AGY_BIN,GEMINI_API_KEY", "--out", str(out)],
+                               capture_output=True, text=True, timeout=60, check=False)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    result = json.loads((out / "result.json").read_text())
+    assert result["seats"]["p1"]["world_calls"] == 1
+    log = (out / "seats" / "p1" / "seat.log").read_text()
+    assert "bad PATH" not in log and "bad shell env" not in log, log
+    for shell in ("/bin/zsh -lc", "/bin/zsh -c", "/bin/bash -lc"):
+        assert re.search(rf"^\[{shell}\] \S+/\.playtest-seat-[^/]+/bin/python3 -> 42$", log, re.MULTILINE), log
+    assert "here-document ok\n" in log
+    assert re.search(r"fake-cli-ok USER=fake-login SHELL=/bin/bash HOME=\S+/\.playtest-seat-[^/]+/home$", log,
+                     re.MULTILINE), log
+    assert re.search(r"^key=unset args=--model fake --dangerously-skip-permissions ", log, re.MULTILINE), log
+    assert "not-for-seats" not in log
+
+
+@SANDBOX_ONLY
 def test_check_seat_passes_under_the_shipped_profile_and_fails_without_isolation(tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text("classified")
