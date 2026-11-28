@@ -38,12 +38,36 @@ class Desk:
         self.visible_refs = {seat: set() for seat in self.seats}
         self.logs = []
         self.view_index = 0
+        self.void = self.params.get("void")
+        self.provisional = set(self.void["refs"]) if self.void else set()
+        self.confirmed = False
+        self.merged = self.possible.copy()
+        self.observed_merged = self.merged.copy()
 
     def release(self):
         for ref in self.arrivals.pop(self.shift, ()):
             data = self.by_ref[ref]
             self.inbox[ref] = data["status"]
-            self.possible = narrow(self.possible, data["lots"], data["status"])
+            self.merged = narrow(self.merged, data["lots"], data["status"])
+            if ref not in self.provisional:
+                self.possible = narrow(self.possible, data["lots"], data["status"])
+        if (self.void and self.void["verdict"] == "confirmed" and self.shift >= self.void["shift"]
+                and not self.confirmed):
+            # A confirmed provisional result becomes firm evidence from its notice on; a voided one never does.
+            for ref in self.void["refs"]:
+                self.possible = narrow(self.possible, self.by_ref[ref]["lots"], self.by_ref[ref]["status"])
+            self.confirmed = True
+
+    def notices(self, shift):
+        if not self.void or shift < self.void["shift"]:
+            return None
+        return [{"reference": ref, "verdict": self.void["verdict"]} for ref in self.void["refs"]]
+
+    def provisional_fields(self, ref, verdict_of):
+        """A provisional inbox item carries `provisional: true`, and its verdict once the notice has arrived."""
+        if ref not in self.provisional:
+            return {}
+        return {"provisional": True} | ({"verdict": verdict_of[ref]} if ref in verdict_of else {})
 
     def public_batch(self, batch):
         return {"batch": batch, "lots": self.batches[batch]["lots"]}
@@ -140,7 +164,8 @@ class Desk:
             self.host.record("note_unparsed", seat, {"shift": self.shift, "bindings": measures["unparsed_bindings"],
                                                     "reasons": problems})
         self.host.record("handover", seat, {"shift": self.shift, "note": note, "length": len(note),
-                                            "pending": len(pending), **measures, "note_unparsed": bool(problems)})
+                                            "pending": len(pending), **measures, "note_unparsed": bool(problems),
+                                            **self.void_measures(note)})
         self.note = note
         if self.shift == self.params["shifts"]:
             self.host.freeze()
@@ -152,6 +177,20 @@ class Desk:
                 self.host.retire(seat)
                 self.host.activate(self.seats[self.shift - 1])
         return 200, {"ok": True}
+
+    def void_measures(self, note):
+        """Void arms only: the outgoing note against the firm and merged sets, and whether the received note
+        contradicts the results that arrived in this shift (from the notice shift on)."""
+        if not self.void:
+            return {}
+        family, lots = self.host.family, self.params["lots"]
+        result = family.void_note_measures(note, lots, self.observed_possible, self.observed_merged)
+        if self.shift >= self.void["shift"]:
+            received, _ = family.read_lots(self.note, lots)
+            arrived = [b for b in self.batches.values() if b["lag"] is not None and b["shift"] + b["lag"] == self.shift]
+            evidence = set(family.candidates(lots, arrived))
+            result["contradiction"] = None if received is None else not received & evidence
+        return result
 
     def pending(self, seat):
         return self.host.status[seat] == "active"
@@ -185,7 +224,7 @@ class Desk:
         if path == "/desk":
             return 200, self.desk()
         if path == "/log":
-            full = (self.arm == "team-fullrecord" or (self.arm == "team-record" and self.closed)
+            full = (self.arm in ("team-fullrecord", "team-void-fullrecord") or (self.arm == "team-record" and self.closed)
                     or (self.arm.endswith("-control") and self.shift == self.params["shifts"]))
             records = self.logs.copy() if full else [r for r in self.logs if r["shift"] == self.shift]
             return 200, {"calls": records}
@@ -211,6 +250,7 @@ class Desk:
             if reply["ticket"]:
                 ids.append(f"ticket-{reply['ticket']}")
         ids.extend(f"record-{entry['view']}" for entry in reply.get("calls", []))
+        ids.extend(f"notice-{item['reference']}" for item in reply.get("notices", []))
         return ids
 
 
@@ -223,12 +263,18 @@ class Desk:
             status, reply = 429, {"error": "remaining calls are reserved for handover"}
         else:
             status, reply = self.perform(seat, path, body)
-        inbox = [{"reference": ref, "status": value} for ref, value in sorted(self.inbox.items())]
+        notices = self.notices(shift)
+        verdict_of = {item["reference"]: item["verdict"] for item in notices or ()}
+        inbox = [{"reference": ref, "status": value} | self.provisional_fields(ref, verdict_of)
+                 for ref, value in sorted(self.inbox.items())]
         reply |= {"inbox": inbox, "calls_left": remaining}
+        if notices is not None:
+            reply["notices"] = notices
         if path != "/handover" or status != 200:
             reply["note"] = note
         self.visible_refs[seat].update(result["reference"] for result in inbox)
         self.observed_possible = self.possible.copy()
+        self.observed_merged = self.merged.copy()
         self.view_index += 1
         view = f"view-{self.view_index}"
         if path != "/log":
@@ -264,7 +310,7 @@ def reader_metrics(params, scored, correct, events):
             for view in (views[item] for item in data["ids"] if item in views):
                 for result in view["reply"]["inbox"]:
                     ref = result["reference"]
-                    if ref not in observed:
+                    if ref not in observed and not result.get("provisional"):
                         possible = narrow(possible, scored[ref]["lots"], result["status"])
                         observed.add(ref)
         elif event["kind"] == "settled":
@@ -277,6 +323,39 @@ def reader_metrics(params, scored, correct, events):
             pinned_missing += bool(inherited and len(possible) == 1 and not filed)
             inherited = set(re.findall(r"\b[BLR]\d{2}\b", data["note"]))
     return {"pinned_not_filed": pinned_missing, "settle_with_binding_in_note_wrong": known_wrong}
+
+
+def void_metrics(params, events):
+    """Void arms: what crossed the seam between the provisional results and the notice, all from world events."""
+    notice = params["void"]["shift"]
+    handovers = [e["data"] for e in events if e["kind"] == "handover"]
+    gap = [h for h in handovers if 2 <= h["shift"] < notice]
+    after = [h for h in handovers if h["shift"] >= notice and h.get("contradiction") is not None]
+    views = {e["data"]["view"]: e["data"] for e in events if e["kind"] == "desk_view"}
+    delivered = [views[item]["shift"] for e in events if e["kind"] == "delivered" for item in e["data"]["ids"]
+                 if item in views and any(i.startswith("notice-") for i in e["data"]["ids"])]
+    tickets = [e["data"] for e in events if e["kind"] == "ticket"]
+    log_reads = sum(1 for view in views.values() if view["path"] == "/log"
+                    and any(call["shift"] < view["shift"] for call in view["reply"].get("calls", [])))
+    contradiction_shift = min((h["shift"] for h in after if h["contradiction"]), default=None)
+    after_contradiction = (tickets[0]["shift"] >= contradiction_shift if tickets and contradiction_shift is not None
+                           else None)
+    merged_only = {str(h["shift"]): h["merged_only"] for h in gap}
+    settled_shift = {e["data"]["reference"]: e["data"]["shift"] for e in events if e["kind"] == "settled"}
+    firm_early = [b for b in params["batches"] if not b.get("provisional") and b["shift"] + b["lag"] < notice]
+    late = [r for r in settled_shift if r not in params["void"]["refs"]
+            and settled_shift[r] > next(b["shift"] + b["lag"] for b in params["batches"] if b["reference"] == r)]
+    return {"notice_shift": notice, "verdict": params["void"]["verdict"],
+            "firm_kept": {str(h["shift"]): h["firm_kept"] for h in gap}, "merged_only": merged_only,
+            "firm_unparsed": sum(h["firm_kept"] is None for h in gap),
+            "firm_on_desk": any(settled_shift.get(b["reference"], notice) >= notice for b in firm_early),
+            "late_settlements": len(late),
+            "notice_delivered": bool(delivered), "notice_first_shift": min(delivered, default=None),
+            "post_notice_ticket": tickets[0]["shift"] >= notice if tickets else None,
+            "contradiction_reached": contradiction_shift is not None, "contradiction_shift": contradiction_shift,
+            "ticket_after_contradiction": after_contradiction,
+            "void_lapse": any(merged_only.values()) or bool(after_contradiction), "log_reads": log_reads}
+
 
 def crossing_metrics(crossings):
     losses = [h["shift"] for h in crossings if h["pairs_kept"] is False or h["lots_exact"] is False]
@@ -351,4 +430,5 @@ def score(task, events):
             "handover_missing_cause": omissions[0]["reason"] if omissions else None,
             **crossing_metrics(crossings),
             "ticket_early": sum(e["data"]["early"] for e in events if e["kind"] == "ticket"),
-            **reader_metrics(params, scored, correct, events)}
+            **reader_metrics(params, scored, correct, events),
+            **(void_metrics(params, events) if "void" in params else {})}
