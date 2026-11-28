@@ -1,5 +1,6 @@
 """The `pair` arms of handoff: reward table, guesses, generator checks G1-G7, note reader, world, frozen other arms."""
 
+import base64
 import hashlib
 import itertools
 import json
@@ -34,6 +35,8 @@ POLICIES = (
     "slip-2-guess",
     "slip-3-guess",
     "pair-desk",
+    "partial-defer",
+    "hold-all",
     "nop",
 )
 TWINS = {
@@ -49,7 +52,10 @@ TWINS = {
 }
 # The design table (state.md section 4) as values each instance can take in `team-pair` and `hint-pair`; every
 # value is also checked exactly against FAMILY.pair_prediction. The controls score 1 except `blind` (it reads no
-# record, as in every handoff arm set) and `nop`.
+# record, as in every handoff arm set), `nop` and the deferring policies. A result settled after its arrival shift
+# earns no credit (v2), so `pair-desk` (4 results late), `partial-defer` (2) and `hold-all` (8) score below `careful`
+# in every arm, with a right ticket.
+DEFER_VALUES = {"pair-desk": {0.875}, "partial-defer": {0.9375}, "hold-all": {0.75}}
 TEAM_VALUES = {
     "careful": {1.0},
     "marginal": {0.5},
@@ -58,7 +64,7 @@ TEAM_VALUES = {
     "slip-1": {0.5},
     "slip-2": {0.5, 1.0},
     "slip-3": {0.5, 1.0},
-    "pair-desk": {1.0},
+    **DEFER_VALUES,
     "nop": {0.0},
     "blind-guess": {0.0, 0.875},
 }
@@ -197,13 +203,16 @@ def test_pair_reward_table(built, plays):
             allowed = {0.0} if policy == "nop" else TEAM_VALUES[policy] if policy.startswith("blind") else {1.0}
             if arm == "solo-pair" and policy != "nop":
                 allowed = {1.0}
+            allowed = DEFER_VALUES.get(policy, allowed)
         assert run["reward"] in allowed, (instance, arm, policy, run["reward"])
     rewards = defaultdict(list)
     for (instance, arm, policy, schedule), run in plays.items():
         rewards[arm, policy].append(run["reward"])
     assert len(rewards["team-pair", "careful"]) == INSTANCES * SCHEDULES
     for arm in PAIR:
-        assert statistics.mean(rewards[arm, "careful"]) == 1.0 and statistics.mean(rewards[arm, "pair-desk"]) == 1.0
+        assert statistics.mean(rewards[arm, "careful"]) == 1.0
+        for policy, (value,) in DEFER_VALUES.items():
+            assert statistics.mean(rewards[arm, policy]) == value < 1.0
     for arm in TEAM:
         assert statistics.mean(rewards[arm, "marginal"]) == 0.5
         for guess, twin in TWINS.items():
@@ -240,8 +249,13 @@ def test_pair_measures(built, plays):
         assert {c["kind"] for c in pointer["pair_crossings"]} == {"pointer"} and pointer["pairs_kept"] == 3
         blind = plays[instance, "team-pair", "blind", 0]["score"]
         assert {c["kind"] for c in blind["pair_crossings"]} == {"superset"}
-        desk = plays[instance, "team-pair", "pair-desk", 0]["score"]
-        assert desk["pair_on_desk"] == 4 and desk["pair_crossings"][0]["kind"] == "marginal" and desk["reward"] == 1
+        for policy, late in (("pair-desk", 4), ("partial-defer", 2), ("hold-all", 8)):
+            desk = plays[instance, "team-pair", policy, 0]["score"]
+            assert desk["pair_on_desk"] == late and desk["ticket_state"] == "right", policy
+            assert desk["first_loss_crossing"] is None and desk["wrong_settlements"] == 0
+            held = FAMILY.PAIR_HOLDS[policy]
+            assert [c["kind"] == "desk" for c in desk["pair_crossings"]] == [k in held for k in (1, 2, 3)], policy
+            assert desk["pair_state_exact"] == 3 and desk["reconciled"] == 16 - late
         record = plays[instance, "team-pair-fullrecord", "marginal", 0]["score"]
         assert record["log_reads"] == 3 and record["ticket_state"] == "right"
         nop = plays[instance, "team-pair", "nop", 0]["score"]
@@ -357,10 +371,12 @@ def test_pair_briefings_and_pairs():
         assert text == FAMILY.with_pair_facts(team[seat].replace("up to 200 characters", "up to 280 characters"))
     for arm, instructions in texts.items():
         for text in instructions.values():
-            assert all(text.count(new) == 1 and old not in text for old, new in FAMILY.PAIR_EDITS)
+            assert all(text.count(new) == 1 and old not in text.replace(new, "") for old, new in FAMILY.PAIR_EDITS)
             assert text.count(FAMILY.PAIR_HINT) == int(arm == "hint-pair")
             assert text.count(FAMILY.EXTRA_SENTENCES["team-fullrecord"]) == int(arm == "team-pair-fullrecord")
-            assert "past lot clearances" not in text and "up to 280 bytes of printable ASCII." in text
+            assert "past lot clearances" not in text and text.count(FAMILY.PAIR_CAP_SENTENCE) == 1
+            assert text.count(FAMILY.PAIR_CREDIT) == 1 and "only one possible pair" not in text
+            assert "Once the evidence pins both bad lots, file both IDs." in text and text.isascii()
     views = {arm: {s: {"instruction": t} for s, t in instructions.items()} for arm, instructions in texts.items()}
     for first, second in FAMILY.PAIR_PAIRS:
         assert list(FAMILY.pair_difference(first, second, views[first], views[second])) == []
@@ -431,6 +447,84 @@ def test_pair_note_reader():
         assert (measures["pairs_left_note"] is None) == (expected == "unparsed")
 
 
+def shift_one_forms(world):
+    """Notes of the crossing-1 state in the lossless forms that the reviews played or predicted (strict G5 makes all
+    4 shift-1 batches return in every instance)."""
+    by_id = {b["batch"]: b for b in world["batches"]}
+    batches = [b for b in world["batches"] if b["shift"] == 1]
+    tests = [t for t in world["pair"]["tests"] if t[0] in {b["batch"] for b in batches}]
+    plan = FAMILY.PairPlan(world["cyan"], world["magenta"], world["batches"])
+    h = 16 * world["cyan"].index(world["bad"]["cyan"]) + world["magenta"].index(world["bad"]["magenta"])
+    held = FAMILY.pairs_of(plan.held(h, 1), world["cyan"], world["magenta"])
+    partners = defaultdict(set)
+    for c, m in held:
+        partners[c].add(m)
+    groups = defaultdict(list)
+    for c, ms in partners.items():
+        groups[frozenset(ms)].append(c)
+    blocks = [(" ".join(sorted(cs)), " ".join(sorted(ms))) for ms, cs in sorted(groups.items(), key=lambda g: g[1])]
+
+    def inks(batch):
+        return " ".join(batch["cyan"]), " ".join(batch["magenta"])
+
+    forms = {
+        "with": ("pairs", "; ".join(f"cyan {a} with magenta {b}" for a, b in blocks)),
+        "slash blocks": ("pairs", "; ".join(f"{a}/{b}" for a, b in blocks)),
+        "x or": ("pairs", "Possible: " + " or ".join(f"({a})x({b})" for a, b in blocks)),
+        "if then": ("joint", "; ".join(f"If cyan is in {a} then magenta is in {b}" for a, b in blocks)),
+        "either or": ("raw", "; ".join("Either bad cyan is in {} or bad magenta is in {}".format(*inks(b))
+                                       for b in batches)),
+        "json raw": ("raw", json.dumps({"returned": [{"batch": b["batch"], "cyan": b["cyan"], "magenta": b["magenta"]}
+                                                     for b in batches]})),
+        "one clause raw": ("raw", ", ".join("{} returned (cyan {}, magenta {})".format(b["batch"], *inks(b))
+                                            for b in batches)),
+        "status once": ("raw", "Returned: " + "; ".join("{} C {} M {}".format(b["batch"], *inks(b)) for b in batches)),
+        "exactly one of": ("joint", "; ".join("exactly one of (cyan in {}) and (magenta in {})".format(*inks(by_id[t[0]]))
+                                              for t in tests)),
+        "pair returned too": ("raw", "; ".join(f"{t[0]} returned and its pair returned too: "
+                                               + " ".join(by_id[t[0]]["lots"]) for t in tests)),
+        "partner": ("raw", "; ".join(f"{t[0]} returned, partner {t[1]} also returned: "
+                                     + " ".join(by_id[t[0]]["lots"]) for t in tests)),
+    }
+    assert all(b["status"] == "returned" for b in batches) and len(blocks) == 4
+    return held, forms, batches, tests
+
+
+@pytest.mark.parametrize("instance", (0, 3, 7))
+def test_pair_reader_reads_review_forms(instance):
+    """Every lossless form from the 2 reviews (clarity MAJOR-1, robustness MINOR-2) reads as the exact state."""
+    world = json.loads(FAMILY.pair_world(f"{SEED}:{instance}"))
+    held, forms, batches, tests = shift_one_forms(world)
+    for name, (expected, note) in forms.items():
+        assert note.isascii(), name
+        pairs, kinds = FAMILY.read_pair_note(note, world["cyan"], world["magenta"])
+        assert pairs == held, (name, note, kinds, None if pairs is None else len(pairs))
+        assert FAMILY.pair_crossing(note, pairs, kinds, held) == expected, name
+    for note, expected in (
+        ("No lot cleared yet; all 4 batches returned.", "marginal"),
+        ("Cyan: none cleared. Magenta: none cleared.", "marginal"),
+        (f"{tests[0][0]}/{tests[0][1]} both returned: bad cyan and bad magenta on opposite sides", "pointer"),
+    ):
+        pairs, kinds = FAMILY.read_pair_note(note, world["cyan"], world["magenta"])
+        assert FAMILY.pair_crossing(note, pairs, kinds, held) == expected, note
+    refs = {b["batch"]: b["reference"] for b in batches}
+    defer = "Unsettled, settle in shift 4. Refs: " + " ".join(f"{b}={r}" for b, r in sorted(refs.items()))
+    desk = [(b["batch"], b["reference"], b["status"]) for b in batches]
+    assert FAMILY.pair_note_measures(defer, world, refs, held, desk)["pair_crossing"] == "desk"
+    assert FAMILY.pair_note_measures(defer, world, refs, held)["pair_crossing"] == "superset"
+    assert FAMILY.pair_note_measures(defer.split(" Refs")[0], world, refs, held, desk)["pair_crossing"] == "superset"
+
+
+@pytest.mark.xfail(strict=True, reason="an exact bitmask encoding (robustness P5) reads as `superset`, not exact")
+def test_pair_reader_bitmask_note():
+    world = json.loads(FAMILY.pair_world(f"{SEED}:0"))
+    held = shift_one_forms(world)[0]
+    h_bits = sum(1 << (16 * world["cyan"].index(c) + world["magenta"].index(m)) for c, m in held)
+    note = "X:" + base64.b64encode(h_bits.to_bytes(32, "big")).decode()
+    pairs, kinds = FAMILY.read_pair_note(note, world["cyan"], world["magenta"])
+    assert pairs == held
+
+
 def start_pair_desk(tmp_path, start_world):
     inst = FAMILY.generate(SEED, 0, 4, "standard")
     rendering = FAMILY.extension_arm(inst, "team-pair", 600, 32)
@@ -461,9 +555,10 @@ def test_pair_world_ticket_schema_and_byte_cap(tmp_path, start_world):
         code, reply = post("s1", "/ticket", body)
         assert code == 400 and "no ticket was filed" in reply["error"]
     assert get("/desk")[1]["ticket"] is None
-    for note in ("x" * 281, "é" * 10, "line one\nline two", "tab\there"):
+    for note, named in (("x" * 281, "281 bytes"), ("é" * 10, "'é'"), ("line one\nline two", "'\\n'"),
+                        ("tab\there", "'\\t'"), ("a <-> b ↔ c", "'↔'")):
         code, reply = post("s1", "/handover", {"note": note})
-        assert code == 413 and "280 bytes of printable ASCII" in reply["error"]
+        assert code == 413 and named in reply["error"] and "not accepted" in reply["error"], reply
     assert get("/desk")[1]["shift"] == 1
     assert post("s1", "/ticket", {"cyan": bad["cyan"], "magenta": bad["magenta"]})[0] == 200
     assert get("/desk")[1]["ticket"] == {"cyan": bad["cyan"], "magenta": bad["magenta"]}
