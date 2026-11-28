@@ -110,6 +110,7 @@ The rules are the same at every level. The load sits on the seam: per-seat turns
 | Policies (`flotilla/policies/<family>.py`) | `careful`, `naive`, `nop`, `lapse-P`, blind guess, `lone`, and the slips seen in live play (`pointer`, `script-filter`, `renumber`); the same code runs in the simulator and in a seat container |
 | `flotilla/eval_card.py` | Prints a family's validity evidence: the policy matrix, 17 checks, the costs, the power plan, load and cost; `--suite` makes one table for all families |
 | `flotilla/playtest.py` | Runs a built task on the host with a real assistant in each seat under a sandbox profile; `--check-seat` tests the seat's shell with no model |
+| `flotilla/live_wave.py` | Runs a resumable wave of playtests from a JSON plan (plan order, per-CLI caps, one retry after an infrastructure failure) and reports wins/n with exact Fisher and McNemar tests; see AUTHORING.md "A wave of playtests" |
 | `flotilla/token_profile.py`, `flotilla/pilot_plan.py` | A token profile from playtest logs or from a turn model; a gated pilot plan with a price forecast. Neither starts a run |
 | `flotilla/run_wave.py` | Pre-registered waves with a cost forecast, caps, and stages with gates (`--stop-after-stage`) |
 | `flotilla/oracle_parity.py` | Compares a frozen local Docker oracle rehearsal to the simulator on the same built tasks. A missing, invalid or extra result is not a match |
