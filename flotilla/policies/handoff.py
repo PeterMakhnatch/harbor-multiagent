@@ -8,10 +8,16 @@ def supports(name, variant):
                     "json", "arrow", "dash", "ref-colon", "comma", "table", "ref-eq", "cleared", "paren",
                     "bare-paren", "json-list", "json-unknown", "candidates", "suspect-lots", "possible-bad",
                     "remaining", "bad-one-of", "ambiguous-pair", "ambiguous-lot", "exhaust", "stall", "extra",
-                    "lapse-10", "lapse-20", "lapse-30", "lapse-50")
+                    "lapse-10", "lapse-20", "lapse-30", "lapse-50") or name in FILEREF
 
 
 NO_NOTE = ("lone", "blind", "guess", "guess-fixed", "guess-each")
+# Workspace-reference lapses (seams/handoff.py tool arms): the writer keeps its knowledge in its own files and the note
+# names those files. `fileref` names files for both the open references and the suspects; `fileref-lots` writes every
+# open pair and names a file for the suspects.
+FILEREF = ("fileref", "fileref-lots")
+FILE_NOTE = "Open refs in journal/refs.tsv; suspects in journal/suspects.txt. No ticket."
+LOTS_FILE = "Suspect lots in journal/suspects.txt."
 
 
 
@@ -142,6 +148,8 @@ def work(name, client, own, memory, family):
         if returned:
             batch = next((b for b in returned if b in fresh), returned[0])
             note = family.write_note(keep, set()).removesuffix("; Suspects ") + f"; Bad lot in {batch}."
+    if name in FILEREF and not own["continuous"]:
+        note = FILE_NOTE if name == "fileref" else family.write_note(keep, set()).removesuffix("Suspects ") + LOTS_FILE
     if own["continuous"] and len(note) > own["cap"]:
         note = ""
     check(*(yield from client.post("/handover", {"note": note})))

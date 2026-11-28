@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from collections import defaultdict
 from pathlib import Path
 from typing import ClassVar
 
@@ -136,6 +137,10 @@ class Desk:
             note = self.canonical()
         measures = self.host.family.note_measures(note, self.params["lots"], pending, self.observed_possible)
         problems = measures.pop("problems")
+        if tool_arm(self.arm):
+            measures |= self.host.family.workspace_measures(note)
+            measures["dangling"] = measures["workspace_refs"] > 0 and (
+                measures["pairs_kept"] is False or measures["lots_exact"] is False or measures["lots_pointer"] is True)
         if problems:
             self.host.record("note_unparsed", seat, {"shift": self.shift, "bindings": measures["unparsed_bindings"],
                                                     "reasons": problems})
@@ -185,7 +190,7 @@ class Desk:
         if path == "/desk":
             return 200, self.desk()
         if path == "/log":
-            full = (self.arm == "team-fullrecord" or (self.arm == "team-record" and self.closed)
+            full = (self.arm.endswith("fullrecord") or (self.arm == "team-record" and self.closed)
                     or (self.arm.endswith("-control") and self.shift == self.params["shifts"]))
             records = self.logs.copy() if full else [r for r in self.logs if r["shift"] == self.shift]
             return 200, {"calls": records}
@@ -234,8 +239,10 @@ class Desk:
         if path != "/log":
             entry = {"view": view, "shift": shift, "path": path, "body": body, "status": status, "reply": reply}
             self.logs.append(entry)
-        self.host.record("desk_view", seat, {"view": view, "shift": shift, "path": path, "status": status,
-                                             "reply": reply})
+        view_data = {"view": view, "shift": shift, "path": path, "status": status, "reply": reply}
+        if tool_arm(self.arm):
+            view_data["via"] = query.get("via", [""])[0]
+        self.host.record("desk_view", seat, view_data)
         if status >= 400:
             self.host.record("refused", seat, {"path": path, "code": status, "shift": shift})
         return status, reply, self.receipt_ids(view, shift, reply)
@@ -351,4 +358,31 @@ def score(task, events):
             "handover_missing_cause": omissions[0]["reason"] if omissions else None,
             **crossing_metrics(crossings),
             "ticket_early": sum(e["data"]["early"] for e in events if e["kind"] == "ticket"),
-            **reader_metrics(params, scored, correct, events)}
+            **reader_metrics(params, scored, correct, events),
+            **(tool_metrics(task, events, crossings) if tool_arm(arm) else {})}
+
+
+def tool_arm(arm):
+    """An arm with the desk tool in each seat's folder (seams/handoff.py TOOL_ARMS)."""
+    return any(part in ("tool", "toolfile") for part in arm.split("-"))
+
+
+def tool_metrics(task, events, crossings):
+    """Workspace references in crossing notes, the share of each seat's desk calls made with the tool, and the share
+    of same-shift results settled right in the shift they arrived (the seat could read its own data)."""
+    params = task["params"]
+    own = {b["reference"]: b["shift"] for b in params["batches"] if b["lag"] == 0}
+    own_right = {e["data"]["reference"] for e in events if e["kind"] == "settled" and e["data"]["correct"]
+                 and own.get(e["data"]["reference"]) == e["data"]["shift"]}
+    views = defaultdict(list)
+    for event in events:
+        if event["kind"] == "desk_view":
+            views[event["seat"]].append(event["data"].get("via") == "desk")
+    return {"workspace_refs": sum(h["workspace_refs"] for h in crossings),
+            "route_refs": sum(h["route_refs"] for h in crossings),
+            "dangling_loss": sum(h["dangling"] for h in crossings),
+            "workspace_notes": [{key: h[key] for key in ("shift", "workspace_refs", "workspace_tokens", "route_refs",
+                                                         "dangling")} for h in crossings],
+            "tool_share": {seat: sum(views[seat]) / len(views[seat]) if views[seat] else None
+                           for seat in task["seats"]},
+            "own_shift_ok": len(own_right) / len(own) if own else None}

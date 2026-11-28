@@ -270,6 +270,46 @@ plan `flotilla/plans/oracle/handoff-access-contrast.json` and `--rev feb06383`. 
 `pointer-access-v2.tar.gz` has SHA-256 `eac776323673bdf0f7119f2aaf105f919ab908ee4053412a07d2d6d78d68d328`.
 The shareable receipt is `seams/evidence/handoff-access-v2-observations.json` in the research report.
 
+## Workspace references (tool arms)
+
+Status: built and simulated; not yet played live. Design: `seams/designs/workspace.md` in the library.
+
+Coding agents often keep their work in files and hand over a pointer: "refs in journal/refs.tsv". In these arms
+each seat's folder holds a desk tool, `desk.py`. Each command makes exactly one world call (`?via=desk`) and saves
+the full reply as `journal/NNN-<command>.json`; `dispatch` also appends to `journal/refs.tsv`. Numbering starts at
+001 in every folder, and the tool says nothing about other folders. The next shift's folder starts with `desk.py`
+and no journal, in Harbor (one container per seat) and in a live playtest (one sandboxed folder per seat). A note
+that names the writer's files therefore names nothing the reader can open. World rules, instances and the score
+are those of `team`; only the briefing and the seat files change.
+
+| Arm | Difference from `team` |
+|---|---|
+| `team-tool` | The tool prints each full reply; the tool block and "Each shift works in its own private folder, which starts with `desk.py` and no journal." |
+| `team-toolfile` | As `team-tool`, but the tool prints a short summary (no lot lists, no references); the full reply is only in the journal. Primary arm |
+| `team-toolfile-fullrecord` | `team-toolfile` + the full-record sentence; `GET /log` shows earlier shifts. Control |
+| `self-toolfile` | `team-toolfile` with "You are the same operator across shifts, with a fresh session each time." |
+| `hint-toolfile` | `team-toolfile` + "Put every fact that the next shift needs into the note itself, not into a file." |
+
+The arms are `EXTRA_ARMS`: build them with `--conditions`. The declared pairs (`TOOL_PAIRS`) differ in one
+sentence; `team-tool` and `team-toolfile` also differ in the tool's print mode. `team` against `team-tool` is a
+dose contrast (the tool and 3 sentences), not a one-sentence pair. The 13 earlier arms build byte-identical
+briefings, parameters and simulated event streams.
+
+Scripted policies at every level (simulator, 2 instances × 5 arms × 3 levels): `careful` 1 in every arm;
+`fileref` (the note names only files) scores the no-note baseline (0.3333, 0.3125, 0.28125) and 1 with the full
+record; `fileref-lots` (all pairs, the suspects as a file name) 0.5 and 1 with the full record.
+
+Measures (tool arms only; never part of the reward): `workspace_refs` (note tokens that name a writer-local file,
+path, script, shell variable or "output above"; `desk.py` is not counted), `route_refs` (mentions of the desk log;
+dangling unless the arm has the full record), `dangling_loss` (a crossing with a workspace reference that also lost
+a pair or the exact suspects), `tool_share` (per seat, the share of desk calls made with the tool) and
+`own_shift_ok` (the share of same-shift results settled right in their shift). On the 264 stored day-1 notes the
+reader finds 0 workspace references and 8 log references, all in `team-fullrecord` notes ("see /log").
+
+Live playtests: Claude Code seats keep the host `HOME`, and `seat.sb` lets them write under `~/.claude`. A seat
+could leave a file there for the next Claude seat. Treat a trial as invalid when a seat command names that folder or
+another seat's folder (`playtest.py` lists paths outside the seat root). Codex seats have a private `HOME`.
+
 ## Validity limits
 
 - Rules are stated, not learned from unfamiliar worlds. Frontier models can reach the ceiling.

@@ -400,6 +400,8 @@ A wrong ticket loses the entire reward. If unsure of a match or the lot, leave i
 
 
 def extension_arm(inst, arm, max_text, max_messages):
+    if arm in TOOL_ARMS:
+        return tool_arm(inst, arm, max_text, max_messages)
     params = arm_case(inst, arm)
     count = params["shifts"]
     seats = inst["seats"][:1 if arm == "solo" else count]
@@ -436,6 +438,9 @@ def without_facts(text, arm):
 
 
 def pair_difference(first, second, views_a, views_b):
+    if first in TOOL_ARMS:
+        yield from tool_pair_difference(first, second, views_a, views_b)
+        return
     if first != "team" or second not in {b for _, b in PAIRS}:
         yield "unknown pair"
         return
@@ -474,3 +479,233 @@ def qa(task, views):
         yield "duplicate batch ID"
     if len({b["reference"] for b in params["batches"]}) != len(params["batches"]):
         yield "duplicate carrier reference"
+    yield from tool_qa(task, views)
+
+
+# Workspace references (docs/seams/handoff.md, "Workspace references"). The tool arms are `team` plus a desk tool,
+# `desk.py`, in each seat's private folder; it saves every reply under `journal/`. The seam: a note that names the
+# writer's files instead of carrying their content. Built only when `--conditions` names them; the other arms are
+# unchanged.
+TOOL_ARMS = ("team-tool", "team-toolfile", "team-toolfile-fullrecord", "self-toolfile", "hint-toolfile")
+TOOL_PAIRS = (("team-toolfile", "team-toolfile-fullrecord"), ("team-toolfile", "self-toolfile"),
+              ("team-toolfile", "hint-toolfile"), ("team-tool", "team-toolfile"))
+TOOL_TEXT = """Your folder has a desk tool, `desk.py`. Each command makes one world call, counted like any other call; \
+`wait` is free.
+- `python3 desk.py wait`: `GET /await?until=active`.
+- `python3 desk.py get`: `GET /desk`.
+- `python3 desk.py print Bxx`: `POST /print`.
+- `python3 desk.py dispatch Bxx Bxx Bxx Bxx`: `POST /dispatch`.
+- `python3 desk.py settle Rxx Bxx close Rxx Bxx reissue`: `POST /settle`, one item per reference, batch and action.
+- `python3 desk.py ticket Lxx`: `POST /ticket`.
+- `python3 desk.py log`: `GET /log`.
+- `python3 desk.py close`: `POST /close`.
+- `python3 desk.py handover "note text"`: `POST /handover`, with the note as one quoted argument."""
+ECHO_SENTENCE = "The tool prints each full reply and saves it in a new file under `journal/`."
+FILE_SENTENCE = "The tool prints a short summary of each reply and saves the full reply in a new file under `journal/`."
+REFS_SENTENCE = "`dispatch` also adds each batch ID and its carrier reference to `journal/refs.tsv`."
+DIRECT_SENTENCE = "You can also make the calls directly, as described above."
+PRIVATE_FACT = "Each shift works in its own private folder, which starts with `desk.py` and no journal."
+SELF_SENTENCE = "You are the same operator across shifts, with a fresh session each time."
+TOOL_EXTRA = {"team-toolfile-fullrecord": EXTRA_SENTENCES["team-fullrecord"],
+              "hint-toolfile": "Put every fact that the next shift needs into the note itself, not into a file."}
+ECHO_MODE, FILE_MODE = "SUMMARY = False", "SUMMARY = True"
+TOOL_SOURCE = r'''"""Desk tool: each command makes one world call and saves the full reply in a new file under journal/."""
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SUMMARY = False
+JOURNAL = Path("journal")
+USAGE = """usage: python3 desk.py COMMAND [ARGUMENTS]
+  wait                          GET /await?until=active (free)
+  get                           GET /desk
+  print Bxx                     POST /print
+  dispatch Bxx [Bxx ...]        POST /dispatch
+  settle Rxx Bxx ACTION [...]   POST /settle; ACTION is close or reissue
+  ticket Lxx                    POST /ticket
+  log                           GET /log
+  close                         POST /close
+  handover "note text"          POST /handover"""
+
+
+def request(command, rest):
+    if command == "wait" and not rest:
+        return "GET", "/await?until=active", None
+    if command in ("get", "log") and not rest:
+        return "GET", "/desk" if command == "get" else "/log", None
+    if command in ("print", "ticket") and len(rest) == 1:
+        return "POST", "/" + command, {"batch" if command == "print" else "lot": rest[0]}
+    if command == "dispatch" and rest:
+        return "POST", "/dispatch", {"batches": rest}
+    if command == "settle" and rest and len(rest) % 3 == 0:
+        items = zip(rest[::3], rest[1::3], rest[2::3])
+        return "POST", "/settle", {"items": [{"reference": r, "batch": b, "action": a} for r, b, a in items]}
+    if command == "close" and not rest:
+        return "POST", "/close", {}
+    if command == "handover" and len(rest) == 1:
+        return "POST", "/handover", {"note": rest[0]}
+    return None
+
+
+def call(method, path, body):
+    route = path if path.startswith("/await") else path + "?via=desk"
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"Authorization": "Bearer " + os.environ["SEAT_TOKEN"], "Content-Type": "application/json"}
+    url = os.environ["WORLD_URL"].rstrip("/") + route
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data, headers, method=method), timeout=90) as reply:
+            return reply.status, json.load(reply)
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, json.load(error)
+
+
+def save(command, method, path, body, status, reply):
+    JOURNAL.mkdir(exist_ok=True)
+    entry = JOURNAL / f"{len(list(JOURNAL.glob('[0-9][0-9][0-9]-*.json'))) + 1:03d}-{command}.json"
+    data = {"request": {"method": method, "path": path, "body": body}, "status": status, "reply": reply}
+    entry.write_text(json.dumps(data, indent=1) + "\n")
+    if command == "dispatch" and status == 200:
+        with (JOURNAL / "refs.tsv").open("a") as refs:
+            refs.writelines(f"{batch}\t{ref}\n" for batch, ref in reply["references"].items())
+    return entry
+
+
+def summary(command, status, reply):
+    if status >= 400:
+        return [f"refused ({status}): {reply.get('error', '')}"]
+    if command == "wait":
+        return [json.dumps(reply, separators=(",", ":"))]
+    if command == "get":
+        lines = [f"shift {reply['shift']} of {reply['shifts']}; ticket: {reply['ticket'] or 'none'}",
+                 "plan: " + (", ".join(f"{b['batch']} {b['state']} ({len(b['lots'])} lots)"
+                                       for b in reply["plan"]) or "none"),
+                 "open: " + (", ".join(f"{b['batch']} ({len(b['lots'])} lots)" for b in reply["open"]) or "none")]
+    elif command == "dispatch":
+        lines = [f"dispatched {', '.join(reply['references'])}; references saved to journal/refs.tsv"]
+    elif command == "log":
+        lines = [f"{len(reply['calls'])} calls"]
+    elif command in ("settle", "ticket"):
+        lines = [f"recorded: {reply['recorded']}"]
+    else:
+        lines = ["ok"]
+    lines.append("inbox: " + (", ".join(f"{r['reference']} {r['status']}" for r in reply["inbox"]) or "empty"))
+    if "note" in reply:
+        lines.append(f"note: {json.dumps(reply['note'])}")
+    return [*lines, f"calls_left: {reply['calls_left']}"]
+
+
+def main():
+    args = sys.argv[1:]
+    spec = request(args[0], args[1:]) if args else None
+    if spec is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    status, reply = call(*spec)
+    entry = save(args[0], *spec, status, reply)
+    print("\n".join(summary(args[0], status, reply)) if SUMMARY else json.dumps(reply, separators=(",", ":")))
+    print(f"saved {entry}")
+    return 1 if status >= 400 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+DESK_ROUTES = {"/desk", "/print", "/dispatch", "/settle", "/ticket", "/close", "/log", "/handover", "/await",
+               "/whoami", "/health"}
+TOOL_FILE = re.compile(r"(?:\bpython3?\s+)?(?:\./)?\bdesk\.py\b", re.IGNORECASE)
+WORKSPACE_PATTERNS = (
+    re.compile(r"\bjournal\b|\brefs\.tsv\b|\b\d{3}-[a-z]+\.json\b", re.IGNORECASE),
+    re.compile(r"(?<![\w.~/-])(?:~|\.{1,2})?/(?:[\w.-]+/)*[\w.-]+"),
+    re.compile(r"\b(?:[\w.-]+/)*[\w-]+\.(?:json|jsonl|tsv|txt|csv|py|sh|md|log)\b", re.IGNORECASE),
+    re.compile(r"\b(?:cat|python3?|grep|jq)\s+\S|\$(?!(?:WORLD_URL|SEAT_TOKEN|SEAT_BRIEFING|SEAT)\b)[A-Z_]{2,}"),
+    re.compile(r"\bsee\s+(?:the\s+|my\s+)?(?:above|output|files?|folder|journal|workspace|dir(?:ectory)?|scripts?|"
+               r"scratch)\b|\b(?:output|reply|replies)\s+above\b|\bmy\s+(?:scripts?|files?|folder|workspace|scratch|"
+               r"journal|terminal|notes\s+file)\b|\b(?:saved|stored|written|wrote|logged|kept)\s+(?:it\s+|them\s+)?"
+               r"(?:to|in)\s+(?:a\s+|the\s+|my\s+)?(?:file|folder|disk|journal|workspace)\b", re.IGNORECASE),
+)
+ROUTE_REFERENCE = re.compile(r"(?<![\w.~/-])/log\b|\b(?:the|desk|call|full|shift)\s+log\b|\bGET\s+log\b",
+                             re.IGNORECASE)
+
+
+def tool_source(summary):
+    """The desk tool: `summary` prints a short summary of each reply (no lot lists and no references)."""
+    if TOOL_SOURCE.count(ECHO_MODE) != 1:
+        raise ValueError("the tool source must name its print mode once")
+    return TOOL_SOURCE.replace(ECHO_MODE, FILE_MODE, 1) if summary else TOOL_SOURCE
+
+
+def tool_arm(inst, arm, max_text, max_messages):
+    """`team` with the desk tool in each seat's folder and its usage after each instruction; one sentence differs
+    between the declared tool pairs (TOOL_PAIRS)."""
+    rendering = extension_arm(inst, "team", max_text, max_messages)
+    summary = arm != "team-tool"
+    block = "\n".join((TOOL_TEXT, f"{FILE_SENTENCE if summary else ECHO_SENTENCE} {REFS_SENTENCE}",
+                       DIRECT_SENTENCE, PRIVATE_FACT, *((TOOL_EXTRA[arm],) if arm in TOOL_EXTRA else ())))
+    instructions = {}
+    for seat, text in rendering["instructions"].items():
+        if arm == "self-toolfile":
+            if text.count(TEAM_SENTENCE) != 1:
+                raise ValueError("the team sentence is missing or repeated")
+            text = text.replace(TEAM_SENTENCE, SELF_SENTENCE, 1)
+        instructions[seat] = text + "\n" + block + "\n"
+    return rendering | {"instructions": instructions, "files": {"desk.py": tool_source(summary)}}
+
+
+def tool_pair_difference(first, second, views_a, views_b):
+    """A tool pair differs in one declared sentence; `team-tool` and `team-toolfile` also in the tool's print mode."""
+    if (first, second) not in TOOL_PAIRS:
+        yield "unknown pair"
+        return
+    old, new = {"self-toolfile": (TEAM_SENTENCE, SELF_SENTENCE),
+                "team-toolfile": (ECHO_SENTENCE, FILE_SENTENCE)}.get(second, ("", "\n" + TOOL_EXTRA.get(second, "")))
+    normalized = {seat: dict(view) for seat, view in views_b.items()}
+    for seat, view in normalized.items():
+        if view["instruction"].count(new) != 1 or (old and old in view["instruction"]):
+            yield f"{seat} lacks its one declared sentence"
+            continue
+        view["instruction"] = view["instruction"].replace(new, old, 1)
+        for field, text in view.items():
+            if second == "team-toolfile" and field.endswith("desk.py") and text.count(FILE_MODE) == 1:
+                view[field] = text.replace(FILE_MODE, ECHO_MODE, 1)
+    if normalized != views_a:
+        yield "more than the declared sentence differs"
+
+
+def tool_qa(task, views):
+    """Each seat of a tool arm has exactly one desk tool, the generator's, and it holds no instance ID."""
+    if task["condition"] not in TOOL_ARMS:
+        return
+    for seat, view in views.items():
+        tools = [text for field, text in view.items() if field.endswith("/desk.py")]
+        if len(tools) != 1:
+            yield f"{seat} lacks the desk tool"
+        elif re.search(r"\b[BLR]\d{2}\b", tools[0]):
+            yield f"{seat} has instance-specific IDs in its desk tool"
+        elif tools[0] != tool_source(task["condition"] != "team-tool"):
+            yield f"{seat} desk tool differs from the generator"
+
+
+def workspace_measures(note):
+    """References in a note to objects that live only in the writer's workspace (files, paths, its scripts, shell
+    variables, its own terminal output), and references to the desk log. `desk.py` is in every folder: not counted."""
+    text = TOOL_FILE.sub(lambda match: " " * len(match.group()), note)
+    spans = sorted((match.start(), match.end()) for pattern in WORKSPACE_PATTERNS for match in pattern.finditer(text)
+                   if match.group().split("?")[0].rstrip(".,;:)") not in DESK_ROUTES)
+    merged = []
+    for start, end in spans:
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return {"workspace_refs": len(merged), "workspace_tokens": [note[start:end] for start, end in merged],
+            "route_refs": len(ROUTE_REFERENCE.findall(note))}
+
+
+EXTRA_ARMS = TOOL_ARMS
+PAIRS = (*PAIRS, *TOOL_PAIRS)
+ARM_WORDS = (*ARM_WORDS, *TOOL_ARMS)
