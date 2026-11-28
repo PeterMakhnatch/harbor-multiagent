@@ -54,7 +54,7 @@ import time
 import tomllib
 from dataclasses import dataclass, field
 from fractions import Fraction
-from math import comb
+from math import comb, isfinite
 from pathlib import Path
 from typing import Any
 
@@ -184,7 +184,7 @@ def positive_number(data: dict, key: str, kind: type = float) -> Any:
     ok = isinstance(value, int | float) and not isinstance(value, bool) and value > 0
     if kind is int:
         ok = ok and isinstance(value, int)
-    expect(ok and value == value and value != float("inf"), f"{key} must be a positive {kind.__name__}")
+    expect(ok and isfinite(value), f"{key} must be a positive {kind.__name__}")
     return value
 
 
@@ -925,8 +925,8 @@ def seat_text(seats: dict) -> str:
 
 def render_markdown(report: dict) -> str:
     lines = [f"# Live wave report: {report['run_dir']}", "",
-             f"A win is a valid reward >= {report['win_threshold']}. Infrastructure failures, invalid scores and "
-             f"unfinished cells are excluded from n and counted. Unfinished cells: {report['unfinished']}.", "",
+             (f"A win is a valid reward >= {report['win_threshold']}. Infrastructure failures, invalid scores and "
+              f"unfinished cells are excluded from n and counted. Unfinished cells: {report['unfinished']}."), "",
              "## Wins per model and arm", "", "| Model | Arm | Wins / n | Excluded |", "|---|---|---|---|"]
     lines += [f"| {w['model']} | {w['arm']} | {w['wins']} / {w['n']} | {w['excluded']} |" for w in report["wins"]]
     if report["fisher"]:
@@ -976,8 +976,8 @@ def render_markdown(report: dict) -> str:
                if info.get("outside_paths") or info.get("host_paths")]
     if flagged:
         lines += ["", "## Containment scan", "",
-                  "Outside paths in parsed tool calls (playtest audit) and host paths anywhere in the seat log. "
-                  "Named or shown, not proof of a read.", ""]
+                  ("Outside paths in parsed tool calls (playtest audit) and host paths anywhere in the seat log. "
+                   "Named or shown, not proof of a read."), ""]
         for cell, seat, info in flagged:
             audit = "not audited" if info.get("outside_paths") is None else ", ".join(info["outside_paths"]) or "none"
             lines.append(f"- {cell} {seat}: tool calls: {audit}; log: {', '.join(info.get('host_paths') or []) or 'none'}")

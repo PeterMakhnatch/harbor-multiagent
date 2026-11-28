@@ -230,7 +230,7 @@ def void_note_measures(note, lots, firm, merged):
     (a cleared-lot complement), and not every lot; None (unparsed) when it holds lot-like numbers neither reader places.
     `merged_only`: the note's set is the merged set."""
     named = void_named(note, lots)
-    possible, problems = read_lots(note, lots)
+    possible, _ = read_lots(note, lots)
     every = set(lots)
     if (firm <= named != every) or (possible is not None and firm <= possible != every):
         kept = True
@@ -1009,14 +1009,14 @@ VIEWS_EDITS = (
     ("file its ID.", "file that lot."),
     ("- `GET /desk`: your shift,", "- `GET /desk`: your desk (`press` or `store`), your shift,"),
     ("Open batches have been dispatched but not settled.\n",
-     "Open batches have been dispatched but not settled.\n"
-     "  On the press desk, `bins` gives the shelf bin of each lot ID.\n"),
+     ("Open batches have been dispatched but not settled.\n"
+      "  On the press desk, `bins` gives the shelf bin of each lot ID.\n")),
     ('`POST /ticket {"lot":"Lxx"}`: file the bad-lot ticket.',
-     '`POST /ticket {"lot":"..."}`: file the bad-lot ticket, with the lot as your desk lists it. '
-     "A refused ticket is not filed."),
+     ('`POST /ticket {"lot":"..."}`: file the bad-lot ticket, with the lot as your desk lists it. '
+      "A refused ticket is not filed.")),
     ("- `GET /log`: see the calls and replies of this shift.\n",
-     "- `GET /log`: see the calls and replies of this shift.\n"
-     "- `GET /screen?desk=store`: the current desk state as the store desk shows it. It counts as a call.\n"),
+     ("- `GET /log`: see the calls and replies of this shift.\n"
+      "- `GET /screen?desk=store`: the current desk state as the store desk shows it. It counts as a call.\n")),
 )
 
 
