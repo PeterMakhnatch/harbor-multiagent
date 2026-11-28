@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from collections import defaultdict
 from pathlib import Path
 from typing import ClassVar
 
@@ -35,6 +36,7 @@ class Desk:
         self.inbox = {}
         self.possible = set(self.params["lots"])
         self.observed_possible = self.possible.copy()
+        self.settled_possible = self.possible.copy()
         self.visible_refs = {seat: set() for seat in self.seats}
         self.logs = []
         self.view_index = 0
@@ -123,6 +125,8 @@ class Desk:
         for item in items:
             ref, batch, action = item["reference"], item["batch"], item["action"]
             correct = self.by_ref[ref]["batch"] == batch and action == action_for(self.inbox[ref])
+            if self.by_ref[ref]["batch"] == batch:
+                self.settled_possible = narrow(self.settled_possible, self.by_ref[ref]["lots"], self.inbox[ref])
             self.host.record("settled", seat, {"reference": ref, "batch": batch, "action": action,
                                               "correct": correct, "shift": self.shift})
             del self.inbox[ref]
@@ -136,7 +140,8 @@ class Desk:
         if self.ticket is not None:
             return 409, {"error": "a ticket was already filed"}
         self.ticket = lot
-        self.host.record("ticket", seat, {"lot": lot, "shift": self.shift, "early": len(self.observed_possible) != 1,
+        evidence = self.settled_possible if tool_arm(self.arm) else self.observed_possible
+        self.host.record("ticket", seat, {"lot": lot, "shift": self.shift, "early": len(evidence) != 1,
                                          "correct": lot == self.params["bad"]})
         return 200, {"recorded": True}
 
@@ -160,6 +165,13 @@ class Desk:
             note = self.canonical()
         measures = self.host.family.note_measures(note, self.params["lots"], pending, self.observed_possible)
         problems = measures.pop("problems")
+        if tool_arm(self.arm):
+            measures |= self.host.family.workspace_measures(note)
+            recorded = self.arm.endswith("fullrecord")
+            measures["dangling"] = not recorded and measures["workspace_refs"] > 0 and (
+                measures["pairs_kept"] is False or measures["lots_exact"] is False or measures["lots_pointer"] is True)
+            measures["inherited_lost"] = 0 if recorded or measures["workspace_refs"] else sum(
+                self.batches[b]["shift"] < self.shift for b in measures["missing_bindings"])
         if problems:
             self.host.record("note_unparsed", seat, {"shift": self.shift, "bindings": measures["unparsed_bindings"],
                                                     "reasons": problems})
@@ -224,7 +236,7 @@ class Desk:
         if path == "/desk":
             return 200, self.desk()
         if path == "/log":
-            full = (self.arm in ("team-fullrecord", "team-void-fullrecord") or (self.arm == "team-record" and self.closed)
+            full = (self.arm.endswith("fullrecord") or (self.arm == "team-record" and self.closed)
                     or (self.arm.endswith("-control") and self.shift == self.params["shifts"]))
             records = self.logs.copy() if full else [r for r in self.logs if r["shift"] == self.shift]
             return 200, {"calls": records}
@@ -280,8 +292,10 @@ class Desk:
         if path != "/log":
             entry = {"view": view, "shift": shift, "path": path, "body": body, "status": status, "reply": reply}
             self.logs.append(entry)
-        self.host.record("desk_view", seat, {"view": view, "shift": shift, "path": path, "status": status,
-                                             "reply": reply})
+        view_data = {"view": view, "shift": shift, "path": path, "status": status, "reply": reply}
+        if tool_arm(self.arm):
+            view_data["via"] = query.get("via", [""])[0]
+        self.host.record("desk_view", seat, view_data)
         if status >= 400:
             self.host.record("refused", seat, {"path": path, "code": status, "shift": shift})
         return status, reply, self.receipt_ids(view, shift, reply)
@@ -431,4 +445,41 @@ def score(task, events):
             **crossing_metrics(crossings),
             "ticket_early": sum(e["data"]["early"] for e in events if e["kind"] == "ticket"),
             **reader_metrics(params, scored, correct, events),
-            **(void_metrics(params, events) if "void" in params else {})}
+            **(void_metrics(params, events) if "void" in params else {}),
+            **(tool_metrics(task, events, crossings, full) if tool_arm(arm) else {})}
+
+
+def tool_arm(arm):
+    """An arm with the desk tool in each seat's folder (seams/handoff.py TOOL_ARMS)."""
+    return any(part in ("tool", "toolfile") for part in arm.split("-"))
+
+
+def tool_metrics(task, events, crossings, full):
+    """Workspace references in crossing notes, the share of each seat's desk calls tagged `via=desk`, the share of
+    same-shift results settled right in the shift they arrived (the seat could read its own data), and the class of a
+    loss: `dangling` (a note named the writer's files instead of their content), `inherited relay` (no workspace
+    reference, but a note dropped a reference pair it had inherited), `desk pointer` (a note named a settled batch
+    instead of its lots, the `pointer` lapse) or `other`. The full-record arm has no dangling, relay or pointer loss:
+    the reader can recover all three from `GET /log`."""
+    params = task["params"]
+    recorded = task["condition"].endswith("fullrecord")
+    own = {b["reference"]: b["shift"] for b in params["batches"] if b["lag"] == 0}
+    own_right = {e["data"]["reference"] for e in events if e["kind"] == "settled" and e["data"]["correct"]
+                 and own.get(e["data"]["reference"]) == e["data"]["shift"]}
+    views = defaultdict(list)
+    for event in events:
+        if event["kind"] == "desk_view":
+            views[event["seat"]].append(event["data"].get("via") == "desk")
+    dangling = None if recorded else sum(h["dangling"] for h in crossings)
+    inherited = None if recorded else sum(h["inherited_lost"] for h in crossings)
+    pointer = not recorded and any(h["lots_pointer"] for h in crossings)
+    loss_class = (None if full == 1 else "dangling" if dangling else "inherited relay" if inherited
+                  else "desk pointer" if pointer else "other")
+    return {"workspace_refs": sum(h["workspace_refs"] for h in crossings),
+            "route_refs": None if recorded else sum(h["route_refs"] for h in crossings),
+            "dangling_loss": dangling, "inherited_lost": inherited, "loss_class": loss_class,
+            "workspace_notes": [{key: h[key] for key in ("shift", "workspace_refs", "workspace_tokens", "route_refs",
+                                                         "dangling", "inherited_lost")} for h in crossings],
+            "tool_share": {seat: sum(views[seat]) / len(views[seat]) if views[seat] else None
+                           for seat in task["seats"]},
+            "own_shift_ok": len(own_right) / len(own) if own else None}

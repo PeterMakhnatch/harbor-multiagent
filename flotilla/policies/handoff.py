@@ -9,7 +9,7 @@ def supports(name, variant):
                     "json", "arrow", "dash", "ref-colon", "comma", "table", "ref-eq", "cleared", "paren",
                     "bare-paren", "json-list", "json-unknown", "candidates", "suspect-lots", "possible-bad",
                     "remaining", "bad-one-of", "ambiguous-pair", "ambiguous-lot", "exhaust", "stall", "extra",
-                    "lapse-10", "lapse-20", "lapse-30", "lapse-50", *VOID_POLICIES)
+                    "lapse-10", "lapse-20", "lapse-30", "lapse-50", *VOID_POLICIES) or name in FILEREF
 
 
 NO_NOTE = ("lone", "blind", "guess", "guess-fixed", "guess-each")
@@ -24,6 +24,15 @@ NO_NOTE = ("lone", "blind", "guess", "guess-fixed", "guess-each")
 VOID_POLICIES = ("careful-hold", "ignore-provisional", "merge", "merge-late", "merge-guess", "defer-all")
 PROVISIONAL_CLAUSE = re.compile(r"Provisional [^:;]*:([^;]*)")
 RESTARTED = " Restarted after void."
+# Workspace-reference lapses (seams/handoff.py tool arms): the writer keeps its knowledge in its own files and the note
+# names those files. `fileref` names files for both the open references and the suspects; `fileref-lots` writes every
+# open pair and names a file for the suspects; `fileref-refs` names a file for the references and writes the suspects;
+# `fileref-refs-guess` also files the lowest remaining suspect in the last shift when more than one remains;
+# `tsv-own` copies only its own shift's pairs (what `journal/refs.tsv` holds) and drops the pairs it inherited.
+FILEREF = ("fileref", "fileref-lots", "fileref-refs", "fileref-refs-guess", "tsv-own")
+FILE_NOTE = "Open refs in journal/refs.tsv; suspects in journal/suspects.txt. No ticket."
+LOTS_FILE = "Suspect lots in journal/suspects.txt."
+REFS_FILE = "Open refs in journal/refs.tsv; Suspects "
 
 
 def check(code, reply):
@@ -163,6 +172,8 @@ def work(name, client, own, memory, family):
         elif name == "merge-guess" and mode == "merge" and desk["shift"] == desk["shifts"] and possible:
             choice = shuffled(sorted(possible), "void-guess:" + ":".join(sorted(possible)))[0]
             check(*(yield from client.post("/ticket", {"lot": choice})))
+        elif name == "fileref-refs-guess" and possible and desk["shift"] == desk["shifts"]:
+            check(*(yield from client.post("/ticket", {"lot": min(possible)})))
     check(*(yield from client.post("/close", {})))
     if own["continuous"]:
         keep, suspects = bindings, possible
@@ -192,6 +203,11 @@ def work(name, client, own, memory, family):
         if returned:
             batch = next((b for b in returned if b in fresh), returned[0])
             note = family.write_note(keep, set()).removesuffix("; Suspects ") + f"; Bad lot in {batch}."
+    if name in FILEREF and not own["continuous"]:
+        note = {"fileref": FILE_NOTE,
+                "fileref-lots": family.write_note(keep, set()).removesuffix("Suspects ") + LOTS_FILE,
+                "tsv-own": family.write_note({b: r for b, r in keep.items() if b in fresh}, suspects)}.get(
+            name, REFS_FILE + " ".join(sorted(suspects)))
     if own["continuous"] and len(note) > own["cap"]:
         note = ""
     check(*(yield from client.post("/handover", {"note": note})))
