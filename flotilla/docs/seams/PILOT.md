@@ -91,6 +91,21 @@ Passing does not approve stage A. Failing keeps the paid pilot on hold.
 - Harness 1: Terminus 2 through Harbor, as in the earlier Flotilla waves.
 - Harness 2, later: one native command-line agent. A result that reverses between 2 harnesses retires the
   family (kill rule).
+- Effort: every live or paid seat runs at a fixed reasoning effort, and the report states it (AUTHORING rule 31).
+  Evidence from 2026-11-28 local playtests (`handoff` `team-implicit-all`, Opus 5.5 under omp): with thinking
+  `high`, Opus won 14/16 pooled (instances 300–307: 8/8; 320–327: 6/8), with pointer first notes in 3/16 (2 cost
+  the ticket). With `medium` it won 8/16 (3/8, 5/8), with pointer first notes in 8/16. With `low` it won 2/8 and
+  with `off` 3/8 (300–307 only; pointer first notes 6/8 and 4/8). Fisher: high against medium, pooled,
+  p = 0.054; high against all lower levels together (13/32), p = 0.002. With the facts stated (`team`), `low` won
+  8/8. Sol's Codex default is `low`. Lower thinking makes the pointer note more frequent. High thinking reduces it
+  but does not remove it: 2 of 16 high-thinking teams lost this way. Sol (0 of 42 teams, `low` and `high`),
+  Gemini 4 Carbon (0/20) and Grok 4.7 (0/16) wrote no such note.
+  Consequences:
+  1. The frozen entry screen (section 2) measures each CLI at its default effort: Codex `low`; Claude Code's
+     effort was not recorded. Report it that way. The frozen protocol does not change.
+  2. Harness 1 (Terminus 2 through a router): before stage A, check and record which reasoning setting each
+     request carries. A request with no reasoning field may run Opus with thinking off.
+  3. A claim about the seam (not about effort) needs Opus at 2 fixed levels, `high` and `medium`, in stage C.
 - Environment: Modal, or local Docker for the oracle stages.
 
 ## 4. Stages and gates (the runner enforces them; a person approves each stage)

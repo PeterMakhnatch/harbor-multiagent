@@ -176,9 +176,11 @@ with `--pair` the matched instances of two arms with an exact McNemar test, n al
     braces, "L prefix omitted" and "Candidates=B78 lots" forms. Evidence: at 76822a39 the `handoff` pointer
     reader was wrong on 11 of 103 first notes; a corpus of 381 hand-labelled notes drove the repair
     (`test_handoff_reader_cases.py`).
-31. Fix the reasoning effort and the harness of every live seat, and report both. Evidence: the `handoff` pointer
-    loss appeared under Claude Code's default and under omp with thinking `low` (Opus 6 of 8 first notes, all
-    lost). It almost vanished with thinking `high` (1 of 8, p = 0.041).
+31. Fix the reasoning effort and the harness of every live seat, and report both. Evidence: in `handoff`
+    `team-implicit-all`, Opus under omp wrote a pointer first note in 6/8 teams at thinking `low`, 8/16 at `medium`
+    and 3/16 at `high`. It won 2/8, 8/16 and 14/16 (high against all lower levels, p = 0.002). Lower thinking
+    makes the pointer note more frequent; high thinking reduces it but does not remove it (handoff.md, "Day 2
+    findings"; PILOT.md section 3).
     The shipped seat scripts take the effort from the environment. Pass it with `playtest.py --pass-env NAME`,
     because the seat environment is otherwise cleared. Each script removes the variable before it starts the CLI,
     so the model cannot read it.
