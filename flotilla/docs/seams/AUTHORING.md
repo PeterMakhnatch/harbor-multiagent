@@ -137,6 +137,29 @@ does it lose reward and why; do the family's measures see that loss; what breaks
     made the stated arm nearly the same as `hint`. State what the other seat will see, not what it will miss.
     After every such repair, play the pair again; the page of the family says which wording each result used.
 
+### A wave of playtests
+
+`flotilla/live_wave.py` runs many playtests from one JSON plan: a built bundle, seat labels (command
+template, model, CLI) and cells (task, seat label per seat, arm, order). It checks the manifest and every
+brief hash, runs `--check-seat` once, starts cells in plan order under per-CLI and total caps, and keeps an
+atomic `state.json`, so a rerun resumes without replaying finished cells. An infrastructure failure (tool
+error, CLI login or network error, a CLI that never started, a sandbox that did not apply) gets one retry in a
+new attempt folder; a refusal is a result. `report` gives wins/n per model and arm, exact Fisher tests, and
+with `--pair` the matched instances of two arms with an exact McNemar test, n always shown.
+
+```json
+{"tasks_root": "/tmp/seams1128/bundle", "concurrency": {"total": 4, "claude": 2, "codex": 2},
+ "seat_timeout_sec": 600, "pass_env": ["CLAUDE_BIN", "CODEX_BIN"], "deny_probes": ["~/Developer"],
+ "seats": {"opus": {"cmd": "/bin/bash {scripts}/claude.sh {workdir} {instruction} {model}", "model": "opus"},
+           "sol": {"cmd": "/bin/bash {scripts}/codex.sh {workdir} {instruction} {model}", "model": "gpt-6.2-sol"}},
+ "cells": [{"task": {"family": "handoff", "condition": "team", "instance": 3}, "seats": "opus"},
+           {"task": {"family": "handoff", "condition": "team-implicit", "instance": 3}, "seats": "opus"}]}
+```
+
+    uvx --quiet --python 3.12 --with pyyaml python flotilla/live_wave.py run plan.json --dry-run
+    uvx --quiet --python 3.12 --with pyyaml python flotilla/live_wave.py run plan.json --run-dir /tmp/wave1
+    uvx --quiet --python 3.12 python flotilla/live_wave.py report /tmp/wave1 --pair team team-implicit
+
 ## What the first reviews found (2026-11-25)
 
 | Family | Finding | Rule |
