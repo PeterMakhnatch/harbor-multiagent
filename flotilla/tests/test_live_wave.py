@@ -147,6 +147,7 @@ def test_plan_order_caps_evidence_and_notes(tmp_path, bundle):
     assert state(run_dir)["order"] == ["c005", "c000", "c001", "c002", "c003", "c004"]
     talk = record(run_dir, "c004")
     assert talk["model"] == "fake-opus+fake-sol" and talk["seat_labels"] == {"p1": "opus", "p2": "sol"}
+    assert (talk["build_seed"], talk["difficulty"], talk["instance"]) == (SEED, "easy", 0)
     assert next(a for a in events if a.get("cell") == "c004")["reserve"] == {"claude": 1, "codex": 1, "total": 2}
     first = record(run_dir, "c000")
     assert first["status"] == "done" and first["valid"] and first["reward"] == 1.0 and first["arm"] == "solo"
@@ -286,8 +287,9 @@ def test_failed_seat_check_refuses_before_play(tmp_path, bundle):
     assert not (tmp_path / "run" / "cells").exists() and not bundle[2].exists()
 
 
-def fake_wave(run_dir, rows):
-    """A run folder with hand-written records: (cell, model, arm, instance, reward, valid, status)."""
+def fake_wave(run_dir, rows, seeds=None):
+    """A run folder with hand-written records: (cell, model, arm, instance, reward, valid, status); `seeds` gives
+    a cell's build seed (default 1)."""
     run_dir.mkdir()
     order = [row[0] for row in rows]
     cells = {}
@@ -295,7 +297,7 @@ def fake_wave(run_dir, rows):
         cells[cell_id] = {"status": status, "infra": 0, "attempts": []}
         data = {"cell": cell_id, "model": model, "arm": arm, "family": "handoff", "variant": "", "condition": arm,
                 "instance": instance, "status": status, "reward": reward, "valid": valid, "attempts": [],
-                "seats": {}, "notes": []}
+                "seats": {}, "notes": [], "difficulty": "standard", "build_seed": (seeds or {}).get(cell_id, 1)}
         (run_dir / "cells" / cell_id).mkdir(parents=True)
         (run_dir / "cells" / cell_id / "record.json").write_text(json.dumps(data))
     (run_dir / "state.json").write_text(json.dumps({"order": order, "cells": cells}))
@@ -335,6 +337,17 @@ def test_report_statistics_match_hand_computed_tables(tmp_path):
     assert "| model-a | 10 | 1 | 6 | 2 | 1 | 1 | 0.2891 |" in markdown
     assert "| model-a | omit | 4 / 11 | 2 |" in markdown
     assert "| x2 | omit | model-a | handoff/omit #9 | invalid: None |" in markdown
+
+
+def test_pairs_only_the_same_build_of_an_instance(tmp_path):
+    rows = [("a0", "m", "team", 0, 1.0, True, "done"), ("b0", "m", "hint", 0, 0.5, True, "done"),
+            ("a1", "m", "team", 1, 1.0, True, "done"), ("b1", "m", "hint", 1, 0.5, True, "done")]
+    fake_wave(tmp_path / "run", rows, seeds={"b1": 2})
+    report = WAVE.build_report(tmp_path / "run", ("team", "hint"), 1.0)
+    assert [(p["a_cell"], p["b_cell"], p["build_seed"]) for p in report["paired"]["rows"]] == [("a0", "b0", 1)]
+    assert report["paired"]["summary"][0] | {"p_mcnemar": None} == {
+        "model": "m", "n_pairs": 1, "both": 0, "a_only": 1, "b_only": 0, "neither": 0, "discordant": 1,
+        "unpaired": 2, "p_mcnemar": None}
 
 
 def test_exact_tests_on_textbook_tables():

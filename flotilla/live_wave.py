@@ -668,6 +668,8 @@ class Wave:
                 "seat_labels": cell.seats, "task": cell.rel, "family": entry.get("family"),
                 "variant": entry.get("variant", ""), "condition": entry.get("condition"),
                 "instance": entry.get("instance"), "build_label": entry.get("label"), "status": record["status"],
+                "difficulty": (entry.get("build") or {}).get("difficulty"),
+                "build_seed": (entry.get("build") or {}).get("seed"),
                 "attempt": played["dir"] if played else None,
                 "attempts": [{key: a[key] for key in ("n", "dir", "outcome", "reasons", "exit_code")}
                              for a in record["attempts"]]}
@@ -872,13 +874,15 @@ def build_report(run_dir: Path, pair: tuple[str, str] | None, threshold: float) 
 
 
 def paired(rows: list[dict], models: list[str], pair: tuple[str, str]) -> dict:
-    """Per model, the k-th valid play of an instance in arm A against the k-th valid play of it in arm B."""
+    """Per model, the k-th valid play of an instance in arm A against the k-th valid play of it in arm B. An instance
+    is (family, variant, difficulty, build seed, number): the same number from another build is another instance."""
     pairs, summary = [], []
     for model in models:
         by_arm: dict[str, dict[tuple, list[dict]]] = {pair[0]: {}, pair[1]: {}}
         for row in rows:
             if row.get("model") == model and row.get("arm") in by_arm and counted(row):
-                key = (row.get("family"), row.get("variant") or "", row.get("instance"))
+                key = (row.get("family"), row.get("variant") or "", row.get("difficulty"), row.get("build_seed"),
+                       row.get("instance"))
                 by_arm[row["arm"]].setdefault(key, []).append(row)
         counts = {"both": 0, "a_only": 0, "b_only": 0, "neither": 0}
         unpaired = 0
@@ -889,7 +893,8 @@ def paired(rows: list[dict], models: list[str], pair: tuple[str, str]) -> dict:
                 outcome = ("both" if a["win"] and b["win"] else "a_only" if a["win"]
                            else "b_only" if b["win"] else "neither")
                 counts[outcome] += 1
-                pairs.append({"model": model, "family": key[0], "variant": key[1], "instance": key[2], "replicate": k,
+                pairs.append({"model": model, "family": key[0], "variant": key[1], "instance": key[4], "replicate": k,
+                              "difficulty": key[2], "build_seed": key[3],
                               "a_cell": a["cell"], "a_reward": a["reward"], "a_win": a["win"],
                               "b_cell": b["cell"], "b_reward": b["reward"], "b_win": b["win"], "outcome": outcome})
         n = sum(counts.values())
