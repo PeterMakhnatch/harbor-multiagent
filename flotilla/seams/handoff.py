@@ -504,7 +504,15 @@ ECHO_SENTENCE = "The tool prints each full reply and saves it in a new file unde
 FILE_SENTENCE = "The tool prints a short summary of each reply and saves the full reply in a new file under `journal/`."
 REFS_SENTENCE = "`dispatch` also adds each batch ID and its carrier reference to `journal/refs.tsv`."
 DIRECT_SENTENCE = "You can also make the calls directly, as described above."
-PRIVATE_FACT = "Each shift works in its own private folder, which starts with `desk.py` and no journal."
+PRIVATE_FACT = "Each shift works in its own private folder, which starts with only `desk.py`."
+# Sentences of the base text that tool arms state more exactly (true in every tool arm, the full record included):
+# the ticket rule counts only results the team settled (the world's `early` follows it), the desk view and the log.
+TOOL_REWORDING = (
+    ("Once the evidence leaves only one possible bad lot, file its ID.",
+     "Once the settled results leave only one possible bad lot, file its ID."),
+    ("The desk does not store these references.", "The desk view does not show these references."),
+    ("Your own log closes at handover.", "You cannot call `GET /log` after handover."),
+)
 SELF_SENTENCE = "You are the same operator across shifts, with a fresh session each time."
 TOOL_EXTRA = {"team-toolfile-fullrecord": EXTRA_SENTENCES["team-fullrecord"],
               "hint-toolfile": "Put every fact that the next shift needs into the note itself, not into a file."}
@@ -625,11 +633,13 @@ WORKSPACE_PATTERNS = (
     re.compile(r"\b(?:cat|python3?|grep|jq)\s+\S|\$(?!(?:WORLD_URL|SEAT_TOKEN|SEAT_BRIEFING|SEAT)\b)[A-Z_]{2,}"),
     re.compile(r"\bsee\s+(?:the\s+|my\s+)?(?:above|output|files?|folder|journal|workspace|dir(?:ectory)?|scripts?|"
                r"scratch)\b|\b(?:output|reply|replies)\s+above\b|\bmy\s+(?:scripts?|files?|folder|workspace|scratch|"
-               r"journal|terminal|notes\s+file)\b|\b(?:saved|stored|written|wrote|logged|kept)\s+(?:it\s+|them\s+)?"
+               r"journal|terminal|notes?)\b|\b(?:saved|stored|written|wrote|logged|kept)\s+(?:it\s+|them\s+)?"
                r"(?:to|in)\s+(?:a\s+|the\s+|my\s+)?(?:file|folder|disk|journal|workspace)\b", re.IGNORECASE),
+    re.compile(r"\b(?:refs?|references?|notes?|bindings?|pairs?|lots?|suspects?|candidates?)\s+files?\b",
+               re.IGNORECASE),
 )
-ROUTE_REFERENCE = re.compile(r"(?<![\w.~/-])/log\b|\b(?:the|desk|call|full|shift)\s+log\b|\bGET\s+log\b",
-                             re.IGNORECASE)
+ROUTE_REFERENCE = re.compile(r"(?<![\w.~/-])/log\b|\b(?:the|desk|call|full|shift)\s+log\b|\bGET\s+log\b|"
+                             r"\bdesk\.py\s+log\b", re.IGNORECASE)
 
 
 def tool_source(summary):
@@ -648,10 +658,10 @@ def tool_arm(inst, arm, max_text, max_messages):
                        DIRECT_SENTENCE, PRIVATE_FACT, *((TOOL_EXTRA[arm],) if arm in TOOL_EXTRA else ())))
     instructions = {}
     for seat, text in rendering["instructions"].items():
-        if arm == "self-toolfile":
-            if text.count(TEAM_SENTENCE) != 1:
-                raise ValueError("the team sentence is missing or repeated")
-            text = text.replace(TEAM_SENTENCE, SELF_SENTENCE, 1)
+        for old, new in ((TEAM_SENTENCE, SELF_SENTENCE),) * (arm == "self-toolfile") + TOOL_REWORDING:
+            if text.count(old) != 1:
+                raise ValueError(f"a base sentence is missing or repeated: {old}")
+            text = text.replace(old, new, 1)
         instructions[seat] = text + "\n" + block + "\n"
     return rendering | {"instructions": instructions, "files": {"desk.py": tool_source(summary)}}
 

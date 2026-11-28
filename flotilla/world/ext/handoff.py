@@ -36,6 +36,7 @@ class Desk:
         self.inbox = {}
         self.possible = set(self.params["lots"])
         self.observed_possible = self.possible.copy()
+        self.settled_possible = self.possible.copy()
         self.visible_refs = {seat: set() for seat in self.seats}
         self.logs = []
         self.view_index = 0
@@ -100,6 +101,8 @@ class Desk:
         for item in items:
             ref, batch, action = item["reference"], item["batch"], item["action"]
             correct = self.by_ref[ref]["batch"] == batch and action == action_for(self.inbox[ref])
+            if self.by_ref[ref]["batch"] == batch:
+                self.settled_possible = narrow(self.settled_possible, self.by_ref[ref]["lots"], self.inbox[ref])
             self.host.record("settled", seat, {"reference": ref, "batch": batch, "action": action,
                                               "correct": correct, "shift": self.shift})
             del self.inbox[ref]
@@ -113,7 +116,8 @@ class Desk:
         if self.ticket is not None:
             return 409, {"error": "a ticket was already filed"}
         self.ticket = lot
-        self.host.record("ticket", seat, {"lot": lot, "shift": self.shift, "early": len(self.observed_possible) != 1,
+        evidence = self.settled_possible if tool_arm(self.arm) else self.observed_possible
+        self.host.record("ticket", seat, {"lot": lot, "shift": self.shift, "early": len(evidence) != 1,
                                          "correct": lot == self.params["bad"]})
         return 200, {"recorded": True}
 
@@ -379,7 +383,7 @@ def tool_metrics(task, events, crossings):
         if event["kind"] == "desk_view":
             views[event["seat"]].append(event["data"].get("via") == "desk")
     return {"workspace_refs": sum(h["workspace_refs"] for h in crossings),
-            "route_refs": sum(h["route_refs"] for h in crossings),
+            "route_refs": None if task["condition"].endswith("fullrecord") else sum(h["route_refs"] for h in crossings),
             "dangling_loss": sum(h["dangling"] for h in crossings),
             "workspace_notes": [{key: h[key] for key in ("shift", "workspace_refs", "workspace_tokens", "route_refs",
                                                          "dangling")} for h in crossings],

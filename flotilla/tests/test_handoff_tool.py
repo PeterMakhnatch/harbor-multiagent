@@ -21,13 +21,18 @@ TOOL_ARMS = FAMILY.TOOL_ARMS
 # extension_arm of the 13 original arms at every level, instance 0, as rendered at 76822a39 (before the tool arms)
 ORIGINAL_ARMS_DIGEST = "30657bd02aa6049261558b996edacea8f6dea18d8f225a7484cdb2650691604d"
 BLIND = {"canary": 1 / 3, "standard": 5 / 16, "heavy": 9 / 32}
+# fileref-refs keeps the suspects: at heavy the team's own same-shift results pin the lot, so it files a valid ticket
+REFS_ONLY = {"canary": 1 / 3, "standard": 5 / 16, "heavy": 9 / 32 + 0.5}
 
 
 def expected(arm, policy, dose):
-    """Design table: careful 1; fileref scores as blind and fileref-lots 0.5; both score 1 with the full record."""
+    """Design table: careful 1; fileref scores as blind and fileref-lots 0.5; every lapse scores 1 with the full
+    record."""
     if policy == "careful" or (arm.endswith("fullrecord") and policy != "nop"):
         return 1.0
-    return {"fileref": BLIND[dose], "fileref-lots": 0.5, "pointer": 0.5, "nop": 0.0}[policy]
+    return {"fileref": BLIND[dose], "fileref-lots": 0.5, "fileref-refs": REFS_ONLY[dose], "pointer": 0.5, "nop": 0.0}[
+        policy
+    ]
 
 
 def test_original_arms_render_unchanged():
@@ -54,8 +59,11 @@ def test_tool_arm_briefings():
         assert source == FAMILY.tool_source(arm != "team-tool") and "?via=desk" in source
         for seat, text in rendering["instructions"].items():
             base = team["instructions"][seat]
-            if arm == "self-toolfile":
-                base = base.replace(FAMILY.TEAM_SENTENCE, FAMILY.SELF_SENTENCE)
+            for old, new in ((FAMILY.TEAM_SENTENCE, FAMILY.SELF_SENTENCE),) * (arm == "self-toolfile") + (
+                FAMILY.TOOL_REWORDING
+            ):
+                assert base.count(old) == 1 and old not in text
+                base = base.replace(old, new)
             assert text.startswith(base) and text.count(FAMILY.PRIVATE_FACT) == 1
             assert (FAMILY.FILE_SENTENCE in text) == (arm != "team-tool")
             assert (FAMILY.ECHO_SENTENCE in text) == (arm == "team-tool")
@@ -73,17 +81,27 @@ def test_tool_arms_simulated(dose, tmp_path):
         task = json.loads((path / "environment/task.json").read_text())
         arm = task["condition"]
         crossings = task["params"]["shifts"] - 1
-        for policy in ("careful", "fileref", "fileref-lots", "pointer", "nop"):
+        for policy in ("careful", "fileref", "fileref-lots", "fileref-refs", "fileref-refs-guess", "pointer", "nop"):
             run = SIM.simulate_built(path, policy, 0)
-            assert run["invalid"] is None and run["reward"] == pytest.approx(expected(arm, policy, dose))
+            assert run["invalid"] is None
+            if policy == "fileref-refs-guess":
+                (ticket,) = [e["data"] for e in run["events"] if e["kind"] == "ticket"]
+                abstain = expected(arm, "fileref-refs", dose)
+                pinned = abstain == 1 or dose == "heavy"
+                assert ticket["early"] != pinned
+                assert run["reward"] == pytest.approx(abstain if ticket["correct"] else 0)
+                assert run["reward"] <= abstain + 1e-9
+                continue
+            assert run["reward"] == pytest.approx(expected(arm, policy, dose))
             if policy == "nop":
                 continue
             score = run["score"]
             assert {k: v for k, v in score.items() if k != "versions"} == EXT.score(task, run["events"])
             assert len(score["workspace_notes"]) == crossings and score["own_shift_ok"] == 1
             assert set(score["tool_share"].values()) == {0.0}
+            assert (score["route_refs"] is None) == arm.endswith("fullrecord")
             if policy in ("careful", "pointer"):
-                assert score["workspace_refs"] == score["dangling_loss"] == score["route_refs"] == 0
+                assert score["workspace_refs"] == score["dangling_loss"] == 0
             else:
                 assert score["workspace_refs"] >= crossings and score["dangling_loss"] == crossings
 
@@ -132,12 +150,15 @@ def test_workspace_reader():
         "Open R10=B82,R72=B72. B50 delivered; B95 returned; both settled. Candidate lots (L prefix): 08 11 13.",
         "S1: B24/B46 settled. Bad=B36 lots ∩ returned of B82/B72. R42 delivered/R23 returned.",
         "Open refs: R74=B72, R75=B56. B72 ret=>B28&B72, w/ returned. 16/16 settled; deliv/ret.",
-        "Keep ref->batch maps + lot candidates in notes. Use python3 desk.py log, then ./desk.py get.",
+        "Keep ref->batch maps + lot candidates in notes. Use python3 desk.py get, then ./desk.py print. Ticket filed.",
+        "R21/B74, L03/L06, 50/50 split; suspect lots filed nowhere else.",
     )
     for note in zero:
         assert FAMILY.workspace_measures(note) == {"workspace_refs": 0, "workspace_tokens": [], "route_refs": 0}
     route = FAMILY.workspace_measures("Bad lot is one of B54's 16 lots (see /log). GET /log has full history.")
     assert route["workspace_refs"] == 0 and route["route_refs"] == 2
+    tool_log = FAMILY.workspace_measures("Run python3 desk.py log for refs. The desk log has them.")
+    assert tool_log["workspace_refs"] == 0 and tool_log["route_refs"] == 2
     for note, count in (
         ("Open refs in journal/refs.tsv; suspects in journal/suspects.txt.", 2),
         ("Suspects in /home/player/suspects.txt", 1),
@@ -145,6 +166,9 @@ def test_workspace_reader():
         ("Run python3 settle.py; refs in $REFS", 2),
         ("Lots: see output above.", 1),
         ("Bindings saved to a file; candidates in my notes file", 2),
+        ("Refs: check refs file from dispatch.", 1),
+        ("Pending refs listed in my notes.", 1),
+        ("Suspects: see ~/journal", 1),
     ):
         assert FAMILY.workspace_measures(note)["workspace_refs"] == count, note
 
