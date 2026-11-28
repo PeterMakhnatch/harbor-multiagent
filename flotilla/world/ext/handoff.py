@@ -177,6 +177,10 @@ class Desk:
         self.host.record("handover", seat, {"shift": self.shift, "note": note, "length": len(note),
                                             "pending": len(pending), **measures, "note_unparsed": bool(problems),
                                             **self.void_measures(note)})
+        return self.advance(seat, note)
+
+    def advance(self, seat, note):
+        """Keep the accepted note and pass the desk to the next shift, or freeze the world after the last one."""
         self.note = note
         if self.shift == self.params["shifts"]:
             self.host.freeze()
@@ -312,6 +316,8 @@ def action_for(status):
 
 
 def create(task, host):
+    if "pair" in task["params"]:
+        return PairDesk(task, host)
     if "swaps" in task["params"]:
         return RenumberDesk(task, host)
     return (ViewsDesk if task["condition"].startswith("views") else Desk)(task, host)
@@ -416,24 +422,27 @@ def score(task, events):
     correct = set()
     tickets = []
     seen = set()
+    deferred = set()
     for event in events:
         data = event["data"]
         if event["kind"] == "settled":
             ref = data["reference"]
             batch = scored.get(ref)
-            if (ref not in seen and batch and data["batch"] == batch["batch"]
+            if "pair" in params and batch and data["shift"] != batch["shift"] + batch["lag"]:
+                deferred.add(ref)
+            elif (ref not in seen and batch and data["batch"] == batch["batch"]
                     and data["action"] == action_for(batch["status"])):
                 correct.add(ref)
             seen.add(ref)
         elif event["kind"] == "ticket":
             tickets.append(data)
-    ticket = float(bool(tickets) and tickets[0]["lot"] == params["bad"] and not tickets[0]["early"])
+    ticket = float(bool(tickets) and ticket_right(params, tickets[0]) and not tickets[0]["early"])
     rates = {}
     for lag in (0, 1, 2, 3):
         eligible = {ref for ref, batch in scored.items() if batch["lag"] == lag}
         rates[f"lag{lag}"] = len(correct & eligible) / len(eligible) if eligible else None
-    wrong = (seen & scored.keys()) - correct
-    ticket_wrong = bool(tickets and tickets[0]["lot"] != params["bad"])
+    wrong = (seen & scored.keys()) - correct - deferred
+    ticket_wrong = bool(tickets and not ticket_right(params, tickets[0]))
     settlement_credit = max(0, len(correct) - len(wrong)) / len(scored)
     full = 0.0 if ticket_wrong else 0.5 * (settlement_credit + ticket)
     arm = task["condition"]
@@ -452,11 +461,124 @@ def score(task, events):
             "handover_missing_cause": omissions[0]["reason"] if omissions else None,
             **crossing_metrics(crossings),
             "ticket_early": sum(e["data"]["early"] for e in events if e["kind"] == "ticket"),
-            **reader_metrics(params, scored, correct, events),
+            **(pair_metrics(params, events) if "pair" in params else reader_metrics(params, scored, correct, events)),
             **(void_metrics(params, events) if "void" in params else {}),
             **(tool_metrics(task, events, crossings, full) if tool_arm(arm) else {}),
             **views_metrics(task, events),
             **(renumber_metrics(events) if "swaps" in params else {})}
+
+
+def ticket_right(params, ticket):
+    if "pair" in params:
+        return (ticket["cyan"], ticket["magenta"]) == (params["bad"]["cyan"], params["bad"]["magenta"])
+    return ticket["lot"] == params["bad"]
+
+
+def pair_narrow(pairs, batch, status):
+    cyan, magenta = set(batch["cyan"]), set(batch["magenta"])
+    return {(c, m) for c, m in pairs if (c in cyan or m in magenta) == (status == "returned")}
+
+
+def note_refusal(note, cap):
+    """Why a pair-arm note is refused (one line of printable ASCII within the byte cap), or None."""
+    bad = next((character for character in note if not " " <= character <= "~"), None)
+    if bad is not None:
+        return (f"the note must be one line of printable ASCII; it contains {bad!r} (U+{ord(bad):04X}); "
+                "it was not accepted")
+    if len(note.encode()) > cap:
+        return f"the note has {len(note.encode())} bytes; at most {cap} are allowed; it was not accepted"
+    return None
+
+
+class PairDesk(Desk):
+    """The pair arms (seams/handoff.py PAIR_ARMS): one bad cyan lot and one bad magenta lot. The desk tracks the
+    (cyan, magenta) pairs that the released results leave; the ticket names both lots; the note cap counts bytes of
+    printable ASCII. Settlement, the inbox, the log and the shift chain are the base desk's."""
+
+    def __init__(self, task, host):
+        super().__init__(task, host)
+        self.possible = {(c, m) for c in self.params["cyan"] for m in self.params["magenta"]}
+        self.observed_possible = set(self.possible)
+
+    def release(self):
+        for ref in self.arrivals.pop(self.shift, ()):
+            data = self.by_ref[ref]
+            self.inbox[ref] = data["status"]
+            self.possible = pair_narrow(self.possible, data, data["status"])
+
+    def public_batch(self, batch):
+        data = self.batches[batch]
+        return {"batch": batch, "cyan": data["cyan"], "magenta": data["magenta"]}
+
+    def desk(self):
+        view = super().desk()
+        return {"shift": view["shift"], "shifts": view["shifts"], "cyan": self.params["cyan"],
+                "magenta": self.params["magenta"], "plan": view["plan"], "open": view["open"], "ticket": view["ticket"]}
+
+    def file_ticket(self, seat, body):
+        cyan, magenta = body.get("cyan"), body.get("magenta")
+        if not (isinstance(cyan, str) and cyan in self.params["cyan"]
+                and isinstance(magenta, str) and magenta in self.params["magenta"]):
+            return 400, {"error": "send a cyan lot ID and a magenta lot ID from the desk lists; no ticket was filed"}
+        if self.ticket is not None:
+            return 409, {"error": "a ticket was already filed"}
+        self.ticket = {"cyan": cyan, "magenta": magenta}
+        bad = self.params["bad"]
+        self.host.record("ticket", seat, {"cyan": cyan, "magenta": magenta, "shift": self.shift,
+                                         "early": len(self.observed_possible) != 1,
+                                         "correct": (cyan, magenta) == (bad["cyan"], bad["magenta"])})
+        return 200, {"recorded": True}
+
+    def handover(self, seat, body):
+        note = body.get("note")
+        if not isinstance(note, str):
+            return 400, {"error": "send a note string"}
+        refusal = note_refusal(note, self.params["cap"])
+        if refusal:
+            return 413, {"error": refusal}
+        pending = self.pending_pairs()
+        desk = [(self.by_ref[ref]["batch"], ref, status) for ref, status in sorted(self.inbox.items())]
+        measures = self.host.family.pair_note_measures(note, self.params, pending, self.observed_possible, desk)
+        problems = measures.pop("problems")
+        if problems:
+            self.host.record("note_unparsed", seat, {"shift": self.shift, "bindings": measures["unparsed_bindings"],
+                                                    "reasons": problems})
+        self.host.record("handover", seat, {"shift": self.shift, "note": note, "length": len(note.encode()),
+                                            "pending": len(pending), **measures, "note_unparsed": bool(problems)})
+        return self.advance(seat, note)
+
+    def receipt_ids(self, view, shift, reply):
+        ticket = reply.get("ticket")
+        if isinstance(ticket, dict):
+            reply = reply | {"ticket": f"{ticket['cyan']}+{ticket['magenta']}"}
+        return super().receipt_ids(view, shift, reply)
+
+
+def pair_metrics(params, events):
+    """Pair arms, from world events only (never in the reward): per crossing how the note carried the pair state
+    (`missing` when the chain stopped before it; `desk` when the note's bindings and the results left on the desk
+    give the state) and the pairs its parsed note leaves; the ticket's state; results settled after their arrival
+    shift (`pair_on_desk`, valid but uncredited); reads of earlier shifts' records. `first_loss_crossing` is the first
+    crossing that lost the state, None when the ticket is right; an `unparsed` crossing is not counted (hand label).
+    `pair_state_exact` counts exact crossings; the shared `pairs_kept` counts kept reference bindings, not ink pairs."""
+    notes = {e["data"]["shift"]: e["data"] for e in events if e["kind"] == "handover"}
+    crossings = [{"shift": shift, "kind": notes[shift]["pair_crossing"] if shift in notes else "missing",
+                  "pairs_left_note": notes[shift]["pairs_left_note"] if shift in notes else None}
+                 for shift in range(1, params["shifts"])]
+    tickets = [e["data"] for e in events if e["kind"] == "ticket"]
+    state = ("abstained" if not tickets else "wrong" if not tickets[0]["correct"] else
+             "early" if tickets[0]["early"] else "right")
+    due = {b["reference"]: b["shift"] + b["lag"] for b in params["batches"]}
+    on_desk = sum(e["data"]["shift"] > due.get(e["data"]["reference"], e["data"]["shift"])
+                  for e in events if e["kind"] == "settled")
+    log_reads = sum(e["data"]["path"] == "/log" and any(call["shift"] < e["data"]["shift"]
+                                                       for call in e["data"]["reply"].get("calls", []))
+                    for e in events if e["kind"] == "desk_view")
+    exact = ("joint", "pairs", "raw", "desk")
+    lost = [c["shift"] for c in crossings if c["kind"] not in (*exact, "unparsed")]
+    return {"pair_crossings": crossings, "ticket_state": state, "pair_on_desk": on_desk, "log_reads": log_reads,
+            "pair_state_exact": sum(c["kind"] in exact for c in crossings),
+            "first_loss_crossing": None if state == "right" else min(lost, default=None)}
 
 
 def tool_arm(arm):
