@@ -287,9 +287,9 @@ def test_failed_seat_check_refuses_before_play(tmp_path, bundle):
     assert not (tmp_path / "run" / "cells").exists() and not bundle[2].exists()
 
 
-def fake_wave(run_dir, rows, seeds=None):
+def fake_wave(run_dir, rows, seeds=None, plan_sha256=None):
     """A run folder with hand-written records: (cell, model, arm, instance, reward, valid, status); `seeds` gives
-    a cell's build seed (default 1)."""
+    a cell's build seed (default 1); `plan_sha256` goes into the state file when given."""
     run_dir.mkdir()
     order = [row[0] for row in rows]
     cells = {}
@@ -300,7 +300,8 @@ def fake_wave(run_dir, rows, seeds=None):
                 "seats": {}, "notes": [], "difficulty": "standard", "build_seed": (seeds or {}).get(cell_id, 1)}
         (run_dir / "cells" / cell_id).mkdir(parents=True)
         (run_dir / "cells" / cell_id / "record.json").write_text(json.dumps(data))
-    (run_dir / "state.json").write_text(json.dumps({"order": order, "cells": cells}))
+    content = {"order": order, "cells": cells} | ({"plan_sha256": plan_sha256} if plan_sha256 else {})
+    (run_dir / "state.json").write_text(json.dumps(content))
 
 
 def test_report_statistics_match_hand_computed_tables(tmp_path):
@@ -343,11 +344,81 @@ def test_pairs_only_the_same_build_of_an_instance(tmp_path):
     rows = [("a0", "m", "team", 0, 1.0, True, "done"), ("b0", "m", "hint", 0, 0.5, True, "done"),
             ("a1", "m", "team", 1, 1.0, True, "done"), ("b1", "m", "hint", 1, 0.5, True, "done")]
     fake_wave(tmp_path / "run", rows, seeds={"b1": 2})
-    report = WAVE.build_report(tmp_path / "run", ("team", "hint"), 1.0)
-    assert [(p["a_cell"], p["b_cell"], p["build_seed"]) for p in report["paired"]["rows"]] == [("a0", "b0", 1)]
+    report = WAVE.build_report([tmp_path / "run"], ("team", "hint"), 1.0)
+    assert [(p["a_cell"], p["b_cell"], p["build"]) for p in report["paired"]["rows"]] == [
+        ("a0", "b0", WAVE.build_tag(1))]
     assert report["paired"]["summary"][0] | {"p_mcnemar": None} == {
         "model": "m", "n_pairs": 1, "both": 0, "a_only": 1, "b_only": 0, "neither": 0, "discordant": 1,
         "unpaired": 2, "p_mcnemar": None}
+
+
+def report(*args):
+    return subprocess.run([sys.executable, str(FLOTILLA / "live_wave.py"), "report", *map(str, args)],
+                          capture_output=True, text=True, timeout=60, check=False)
+
+
+def test_stop_file_drains_running_cells_and_starts_no_new_one(tmp_path, bundle):
+    seats = {"slow": label(bundle, "claude", "slow2", "fake-opus")}
+    plan = write_plan(tmp_path, bundle, [cell("solo", 0, "slow"), cell("solo", 1, "slow")], seats)
+    run_dir, stop = tmp_path / "run", tmp_path / "stop"
+    runner = subprocess.Popen([sys.executable, str(FLOTILLA / "live_wave.py"), "run", str(plan), "--run-dir",
+                               str(run_dir), "--stop-file", str(stop)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for(lambda: (run_dir / "state.json").is_file() and state(run_dir)["cells"]["c000"]["status"] == "running",
+             runner)
+    stop.touch()
+    out, err = runner.communicate(timeout=90)
+    assert runner.returncode == 4, out + err
+    assert "drained" in err and "1 open" in out
+    cells = state(run_dir)["cells"]
+    assert cells["c000"]["status"] == "done" and [a["outcome"] for a in cells["c000"]["attempts"]] == ["played"]
+    assert cells["c001"]["status"] == "pending" and cells["c001"]["attempts"] == []
+    events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
+    assert [e["event"] for e in events if e["event"] in ("start", "drain", "drained")] == ["start", "drain", "drained"]
+    assert next(e for e in events if e["event"] == "drained")["not_started"] == ["c001"]
+    stop.unlink()
+    run(plan, run_dir)
+    assert state(run_dir)["cells"]["c001"]["status"] == "done"
+    assert [a["outcome"] for a in state(run_dir)["cells"]["c000"]["attempts"]] == ["played"]
+
+
+def test_report_pools_run_folders_and_refuses_duplicate_cells(tmp_path):
+    fake_wave(tmp_path / "day1", [("c000", "m", "team", 0, 1.0, True, "done"), ("c001", "m", "team", 1, 0.5, True, "done")])
+    fake_wave(tmp_path / "day2", [("c000", "m", "hint", 0, 0.5, True, "done"), ("c001", "m", "hint", 1, 0.5, True, "done"),
+                                  ("c002", "m", "hint", 2, 1.0, True, "done")])
+    done = report(tmp_path / "day1", tmp_path / "day2", "--pair", "team", "hint", "--out", tmp_path / "out")
+    assert done.returncode == 0, done.stderr
+    pooled = json.loads((tmp_path / "out" / "report.json").read_text())
+    assert [(p["a_cell"], p["b_cell"]) for p in pooled["paired"]["rows"]] == [
+        ("day1/c000", "day2/c000"), ("day1/c001", "day2/c001")]
+    summary = pooled["paired"]["summary"][0]
+    assert (summary["n_pairs"], summary["a_only"], summary["neither"], summary["unpaired"]) == (2, 1, 1, 1)
+    assert {(w["arm"], w["wins"], w["n"]) for w in pooled["wins"]} == {("team", 1, 2), ("hint", 1, 3)}
+    assert not (tmp_path / "day1" / "report.json").exists()
+    assert "needs --out" in report(tmp_path / "day1", tmp_path / "day2").stderr
+    twice = report(tmp_path / "day1", tmp_path / "day1", "--out", tmp_path / "twice")
+    assert twice.returncode == 2 and "is in both" in twice.stderr
+    fake_wave(tmp_path / "copy1", [("c000", "m", "team", 0, 1.0, True, "done")], plan_sha256="f" * 64)
+    fake_wave(tmp_path / "copy2", [("c000", "m", "team", 0, 0.5, True, "done")], plan_sha256="f" * 64)
+    copied = report(tmp_path / "copy1", tmp_path / "copy2", "--out", tmp_path / "copied")
+    assert copied.returncode == 2 and "cell c000 of plan ffffffffffff is in both" in copied.stderr
+    assert not (tmp_path / "copied").exists()
+
+
+def test_report_output_holds_no_build_seed(tmp_path):
+    secret = SEED
+    rows = [("a0", "m", "team", 0, 1.0, True, "done"), ("b0", "m", "hint", 0, 0.5, True, "done"),
+            ("b1", "m", "hint", 0, 1.0, True, "done")]
+    fake_wave(tmp_path / "run", rows, seeds={"a0": secret, "b0": secret, "b1": secret + 1})
+    done = report(tmp_path / "run", "--pair", "team", "hint")
+    assert done.returncode == 0, done.stderr
+    for text in (done.stdout, (tmp_path / "run" / "report.json").read_text(), (tmp_path / "run" / "report.md").read_text()):
+        assert str(secret) not in text and str(secret + 1) not in text and "build_seed" not in text
+    pooled = json.loads((tmp_path / "run" / "report.json").read_text())
+    tag = WAVE.build_tag(secret)
+    assert len(tag) == 10 and tag != WAVE.build_tag(secret + 1)
+    assert [(p["a_cell"], p["b_cell"], p["build"]) for p in pooled["paired"]["rows"]] == [("a0", "b0", tag)]
+    assert [row["build"] for row in pooled["cells"]] == [tag, tag, WAVE.build_tag(secret + 1)]
 
 
 def test_exact_tests_on_textbook_tables():
@@ -359,7 +430,7 @@ def test_exact_tests_on_textbook_tables():
     assert WAVE.mcnemar_exact(3, 3) == 1.0
 
 
-def test_cli_status_reads_claude_and_codex_records():
+def test_cli_status_reads_claude_codex_omp_and_agy_records():
     claude_auth = "\n".join(json.dumps(row) for row in [
         {"type": "system", "subtype": "init", "model": "claude-opus-5-5"},
         {"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 401, "error": "authentication_failed"},
@@ -380,3 +451,12 @@ def test_cli_status_reads_claude_and_codex_records():
         {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}, {"type": "turn.completed"}]))
     assert recovered.started and recovered.error is None
     assert WAVE.cli_status("sandbox-exec: execvp() of 'x' failed").sandbox
+    omp = WAVE.cli_status("\n".join(json.dumps(row) for row in [
+        {"type": "session", "version": 3}, {"type": "tool_execution_start", "toolName": "bash", "args": {}},
+        {"type": "turn_end", "message": {"role": "assistant", "model": "claude-opus-5-5", "content": []}}]))
+    assert omp.started and omp.model == "claude-opus-5-5" and omp.error is None
+    agy = WAVE.cli_status("\n".join(json.dumps(row) for row in [
+        {"event": "init", "init": {"model": "gemini-x"}},
+        {"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response"}}]))
+    assert agy.started and agy.model == "gemini-x"
+    assert not WAVE.cli_status(json.dumps({"event": "init", "init": {"model": "gemini-x"}})).started

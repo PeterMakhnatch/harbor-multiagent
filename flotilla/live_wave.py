@@ -1,7 +1,8 @@
 """Run a wave of live playtests (built tasks x subscription-CLI seats), resumably, and report it with exact tests.
 
     uvx --quiet --python 3.12 --with pyyaml python flotilla/live_wave.py run PLAN.json --run-dir DIR [--dry-run]
-    uvx --quiet --python 3.12 python flotilla/live_wave.py report DIR [--pair ARM_A ARM_B]
+        [--stop-file PATH]
+    uvx --quiet --python 3.12 python flotilla/live_wave.py report DIR [DIR ...] [--pair ARM_A ARM_B] [--out DIR]
 
 A plan (JSON; relative paths start at the plan's folder) names a built bundle (`tasks_root`, with the build's
 manifest.json), seat labels (`seats`: label -> {"cmd": template, "model": name, "cli": family}), caps on live
@@ -28,11 +29,16 @@ fresh seats in a new attempt folder; the failed folder stays. A second failure e
 is never replaced. A seat that refuses or omits work is a valid result. After `max_infra_streak` (default 3)
 failed attempts in a row no new attempt starts, and `run` exits 3 once the running ones end; a rerun resumes.
 SIGINT or SIGTERM stops every playtest (they reap their seats) and exits 130; those attempts are replayed later.
+With --stop-file PATH, the runner drains once PATH exists: it starts no new cell, lets the running cells finish and
+record, and exits 4 when cells are left (0 when none are); remove the file and rerun the same folder to resume.
 
 `report` writes report.json and report.md in the run folder: one row per cell (reward, measures, per-seat seconds,
 world calls, exit, model as the CLI reported it, crossing notes verbatim, outside-path audit), wins/n per model x
 arm, Fisher exact tests (unpaired) and, with --pair, the per-instance pairs of two arms with an exact McNemar test.
 Every test shows its n. Only valid results count; infrastructure failures and invalid scores are listed, not hidden.
+Several run folders make one report (--out is then required): their cells are pooled and paired by instance across
+folders, and a cell id is prefixed with its folder's name. The same planned cell (plan hash and cell id) in two
+folders is refused. No report output holds a build seed: a row carries a short salted hash of it (`build`) instead.
 """
 
 from __future__ import annotations
@@ -66,6 +72,9 @@ STATE = "state.json"
 FORMAT = "flotilla-live-wave"
 POLL_SEC = 0.1
 STOP_GRACE_SEC = 60.0
+DRAINED = 4
+BUILD_TAG_SALT = "flotilla-live-wave-build"
+BUILD_TAG_HEX = 10
 MAX_SEATS = 12  # the reservation tries every group of seats
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # World events that carry the text one seat leaves for the next, by family: event kind -> field
@@ -367,7 +376,18 @@ def cli_status(text: str) -> CliStatus:
         if not isinstance(event, dict):
             continue
         kind = event.get("type")
-        if kind == "system" and event.get("subtype") == "init" and isinstance(event.get("model"), str):
+        if event.get("event") == "init" and isinstance(event.get("init"), dict):  # Antigravity stream-json
+            model = event["init"].get("model")
+            status.model = status.model or (model if isinstance(model, str) else None)
+        elif isinstance(event.get("step_update"), dict):
+            status.started |= event["step_update"].get("step_type") in ("agent_response", "tool")
+        elif kind == "tool_execution_start":  # omp --mode json
+            status.started = True
+        elif kind == "turn_end" and isinstance(event.get("message"), dict):
+            model = event["message"].get("model")
+            status.model = status.model or (model if isinstance(model, str) else None)
+            status.started |= event["message"].get("role") == "assistant"
+        elif kind == "system" and event.get("subtype") == "init" and isinstance(event.get("model"), str):
             status.model = status.model or event["model"]
         elif kind == "assistant":
             message = event.get("message")
@@ -518,6 +538,8 @@ class Wave:
     state: dict = field(default_factory=dict)
     jobs: dict[str, Job] = field(default_factory=dict)
     signal_received: int | None = None
+    stop_file: Path | None = None
+    draining: bool = False
     stop_code: int = 0
 
     @property
@@ -740,7 +762,7 @@ class Wave:
                 self.log("stop", signal=self.signal_received)
                 self.interrupt()
                 return 130
-            if not self.state["stopped"]:
+            if not self.state["stopped"] and not self.drain_requested():
                 try:
                     for cell in self.next_cells():
                         self.start(cell)
@@ -753,7 +775,17 @@ class Wave:
         if self.state["stopped"]:
             self.log("stopped", reason=self.state["stopped"])
             return self.stop_code
-        return 0
+        left = [cell_id for cell_id, record in self.state["cells"].items() if record["status"] not in FINAL]
+        if self.draining:
+            self.log("drained", not_started=left)
+        return DRAINED if self.draining and left else 0
+
+    def drain_requested(self) -> bool:
+        """True from the first poll at which the stop file exists: no new cell starts, running ones finish."""
+        if not self.draining and self.stop_file is not None and self.stop_file.exists():
+            self.draining = True
+            self.log("drain", stop_file=str(self.stop_file), running=sorted(self.jobs))
+        return self.draining
 
 
 def describe(plan: Plan) -> list[str]:
@@ -784,7 +816,7 @@ def command_run(args: argparse.Namespace) -> int:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise PlanError(f"another runner holds {run_dir}") from exc
-            wave = Wave(plan, run_dir)
+            wave = Wave(plan, run_dir, stop_file=args.stop_file.resolve() if args.stop_file else None)
             wave.open(digests)
             wave.check_seat()
 
@@ -805,6 +837,9 @@ def command_run(args: argparse.Namespace) -> int:
           f"{len(statuses) - statuses.count('done') - statuses.count('infra_failed')} open; state {wave.state_path}")
     if wave.state["stopped"]:
         print(f"live_wave: stopped: {wave.state['stopped']}", file=sys.stderr)
+    elif wave.draining:
+        print(f"live_wave: drained: {wave.stop_file} exists, so no new cell started; remove it and rerun to resume",
+              file=sys.stderr)
     return code
 
 
@@ -839,12 +874,41 @@ def load_records(run_dir: Path) -> tuple[dict, list[dict]]:
     return {"state": state, "plan": plan}, rows
 
 
+def build_tag(seed: Any) -> str | None:
+    """A short salted hash of a build seed: equal for equal seeds, so pairs still form. The seed stays private, since
+    a 10-hex tag fits about 2**13 of the 2**53 possible seeds."""
+    if seed is None:
+        return None
+    return hashlib.sha256(f"{BUILD_TAG_SALT}:{seed}".encode()).hexdigest()[:BUILD_TAG_HEX]
+
+
+def load_runs(run_dirs: list[Path]) -> list[dict]:
+    """The rows of one or several run folders; with several, each cell id gets its folder's name as a prefix."""
+    expect(bool(run_dirs), "no run folder")
+    names = [run_dir.name for run_dir in run_dirs]
+    names = names if len(set(names)) == len(names) else [str(run_dir) for run_dir in run_dirs]
+    rows, seen = [], {}
+    for run_dir, name in zip(run_dirs, names, strict=True):
+        meta, records = load_records(run_dir)
+        plan_id = meta["state"].get("plan_sha256") or str(run_dir)
+        for row in records:
+            key = (plan_id, row["cell"])
+            if key in seen:
+                raise PlanError(f"cell {row['cell']} of plan {plan_id[:12]} is in both {seen[key]} and {run_dir}")
+            seen[key] = run_dir
+            if len(run_dirs) > 1:
+                row["cell"], row["run"] = f"{name}/{row['cell']}", name
+            row["build"] = build_tag(row.pop("build_seed", None))
+        rows += records
+    return rows
+
+
 def counted(row: dict) -> bool:
     return row.get("status") == "done" and bool(row.get("valid")) and row.get("reward") is not None
 
 
-def build_report(run_dir: Path, pair: tuple[str, str] | None, threshold: float) -> dict:
-    _, rows = load_records(run_dir)
+def build_report(run_dirs: list[Path], pair: tuple[str, str] | None, threshold: float) -> dict:
+    rows = load_runs(run_dirs)
     for row in rows:
         row["win"] = row["reward"] >= threshold if counted(row) else None
     models = list(dict.fromkeys(row["model"] for row in rows if row.get("model")))
@@ -864,7 +928,8 @@ def build_report(run_dir: Path, pair: tuple[str, str] | None, threshold: float) 
 
     tests = [fisher("models", arm, table[(m1, arm)], table[(m2, arm)]) for arm in arms
              for m1, m2 in itertools.combinations(models, 2) if (m1, arm) in table and (m2, arm) in table]
-    report = {"run_dir": str(run_dir), "win_threshold": threshold, "cells": rows, "wins": wins, "fisher": tests,
+    report = {"run_dirs": [str(run_dir) for run_dir in run_dirs], "win_threshold": threshold, "cells": rows,
+              "wins": wins, "fisher": tests,
               "unfinished": sum(row.get("status") not in FINAL for row in rows)}
     if pair is not None:
         report["fisher"] += [fisher("arms", model, table[(model, pair[0])], table[(model, pair[1])])
@@ -875,13 +940,13 @@ def build_report(run_dir: Path, pair: tuple[str, str] | None, threshold: float) 
 
 def paired(rows: list[dict], models: list[str], pair: tuple[str, str]) -> dict:
     """Per model, the k-th valid play of an instance in arm A against the k-th valid play of it in arm B. An instance
-    is (family, variant, difficulty, build seed, number): the same number from another build is another instance."""
+    is (family, variant, difficulty, build tag, number): the same number from another build is another instance."""
     pairs, summary = [], []
     for model in models:
         by_arm: dict[str, dict[tuple, list[dict]]] = {pair[0]: {}, pair[1]: {}}
         for row in rows:
             if row.get("model") == model and row.get("arm") in by_arm and counted(row):
-                key = (row.get("family"), row.get("variant") or "", row.get("difficulty"), row.get("build_seed"),
+                key = (row.get("family"), row.get("variant") or "", row.get("difficulty"), row.get("build"),
                        row.get("instance"))
                 by_arm[row["arm"]].setdefault(key, []).append(row)
         counts = {"both": 0, "a_only": 0, "b_only": 0, "neither": 0}
@@ -894,7 +959,7 @@ def paired(rows: list[dict], models: list[str], pair: tuple[str, str]) -> dict:
                            else "b_only" if b["win"] else "neither")
                 counts[outcome] += 1
                 pairs.append({"model": model, "family": key[0], "variant": key[1], "instance": key[4], "replicate": k,
-                              "difficulty": key[2], "build_seed": key[3],
+                              "difficulty": key[2], "build": key[3],
                               "a_cell": a["cell"], "a_reward": a["reward"], "a_win": a["win"],
                               "b_cell": b["cell"], "b_reward": b["reward"], "b_win": b["win"], "outcome": outcome})
         n = sum(counts.values())
@@ -924,7 +989,7 @@ def seat_text(seats: dict) -> str:
 
 
 def render_markdown(report: dict) -> str:
-    lines = [f"# Live wave report: {report['run_dir']}", "",
+    lines = [f"# Live wave report: {', '.join(report['run_dirs'])}", "",
              f"A win is a valid reward >= {report['win_threshold']}. Infrastructure failures, invalid scores and "
              f"unfinished cells are excluded from n and counted. Unfinished cells: {report['unfinished']}.", "",
              "## Wins per model and arm", "", "| Model | Arm | Wins / n | Excluded |", "|---|---|---|---|"]
@@ -985,12 +1050,20 @@ def render_markdown(report: dict) -> str:
 
 
 def command_report(args: argparse.Namespace) -> int:
-    run_dir = args.run_dir.resolve()
-    if not (run_dir / STATE).is_file():
-        print(f"live_wave: no {STATE} in {run_dir}", file=sys.stderr)
+    run_dirs = [run_dir.resolve() for run_dir in args.run_dirs]
+    missing = [str(run_dir) for run_dir in run_dirs if not (run_dir / STATE).is_file()]
+    if missing:
+        print(f"live_wave: no {STATE} in {', '.join(missing)}", file=sys.stderr)
         return 2
-    report = build_report(run_dir, tuple(args.pair) if args.pair else None, args.win_threshold)
-    out = (args.out or run_dir).resolve()
+    if len(run_dirs) > 1 and args.out is None:
+        print("live_wave: a report of several run folders needs --out", file=sys.stderr)
+        return 2
+    try:
+        report = build_report(run_dirs, tuple(args.pair) if args.pair else None, args.win_threshold)
+    except PlanError as exc:
+        print(f"live_wave: {exc}", file=sys.stderr)
+        return 2
+    out = (args.out or run_dirs[0]).resolve()
     out.mkdir(parents=True, exist_ok=True)
     write_json(out / "report.json", report)
     markdown = render_markdown(report)
@@ -1006,11 +1079,12 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("plan", type=Path)
     run.add_argument("--run-dir", type=Path, help="new folder, or the folder of the wave to resume")
     run.add_argument("--dry-run", action="store_true", help="check the plan and the bundle, list cells; play nothing")
-    report = commands.add_parser("report", help="tables and exact tests from a run folder")
-    report.add_argument("run_dir", type=Path)
+    run.add_argument("--stop-file", type=Path, help="drain once this file exists: start no new cell, finish running ones")
+    report = commands.add_parser("report", help="tables and exact tests from one or several run folders")
+    report.add_argument("run_dirs", type=Path, nargs="+", metavar="RUN_DIR")
     report.add_argument("--pair", nargs=2, metavar=("ARM_A", "ARM_B"), help="pair two arms per model and instance")
     report.add_argument("--win-threshold", type=float, default=1.0, help="a valid reward at or above this is a win")
-    report.add_argument("--out", type=Path, help="folder for report.json and report.md (default: the run folder)")
+    report.add_argument("--out", type=Path, help="folder for report.json and report.md (default: the one run folder)")
     args = parser.parse_args(argv)
     if args.command == "run" and not args.dry_run and args.run_dir is None:
         parser.error("run needs --run-dir (or --dry-run)")
