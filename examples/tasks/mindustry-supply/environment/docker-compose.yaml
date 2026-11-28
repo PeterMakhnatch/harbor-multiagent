@@ -1,0 +1,43 @@
+x-seat: &seat
+  build: ./seat
+  user: player
+  working_dir: /home/player
+  command: ["sleep", "infinity"]
+  init: true
+  networks: [play]
+  depends_on:
+    main:
+      condition: service_healthy
+
+services:
+  main:
+    command: ["python3", "/app/world.py"]
+    init: true
+    volumes:
+      - orders-token:/run/orders
+      - routes-token:/run/routes
+      - native-state:/state
+    networks:
+      play:
+        aliases: [world]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/health', timeout=1).close()"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+  orders:
+    <<: *seat
+    environment: {SEAT: orders}
+    volumes: ["orders-token:/run/role:ro"]
+  routes:
+    <<: *seat
+    environment: {SEAT: routes}
+    volumes: ["routes-token:/run/role:ro"]
+
+networks:
+  play: {}
+
+volumes:
+  orders-token: {}
+  routes-token: {}
+  native-state: {}

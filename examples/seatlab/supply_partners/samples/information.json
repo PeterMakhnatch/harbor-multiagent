@@ -1,0 +1,976 @@
+{
+  "actions_per_case": 544,
+  "blind_fraction": 0.3333333333333333,
+  "blind_groups": 18,
+  "blind_max": 18,
+  "case_action_payoffs": 29376,
+  "deadline_evidence": [
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 0,
+      "last_on_time_stock": {
+        "at_deadline": [
+          1,
+          0,
+          0
+        ],
+        "at_end": [
+          16,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 0,
+      "material": "copper",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          15,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 1,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          1,
+          0
+        ],
+        "at_end": [
+          0,
+          16,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 0,
+      "material": "lead",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          15,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 2,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          0,
+          1
+        ],
+        "at_end": [
+          0,
+          0,
+          16
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 0,
+      "material": "graphite",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          0,
+          15
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 0,
+      "last_on_time_stock": {
+        "at_deadline": [
+          1,
+          0,
+          0
+        ],
+        "at_end": [
+          16,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 1,
+      "material": "copper",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          15,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 1,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          0,
+          1
+        ],
+        "at_end": [
+          0,
+          0,
+          16
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 1,
+      "material": "graphite",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          0,
+          15
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 2,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          1,
+          0
+        ],
+        "at_end": [
+          0,
+          16,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 1,
+      "material": "lead",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          15,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 0,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          1,
+          0
+        ],
+        "at_end": [
+          0,
+          16,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 2,
+      "material": "lead",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          15,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 1,
+      "last_on_time_stock": {
+        "at_deadline": [
+          1,
+          0,
+          0
+        ],
+        "at_end": [
+          16,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 2,
+      "material": "copper",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          15,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 2,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          0,
+          1
+        ],
+        "at_end": [
+          0,
+          0,
+          16
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 2,
+      "material": "graphite",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          0,
+          15
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 0,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          1,
+          0
+        ],
+        "at_end": [
+          0,
+          16,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 3,
+      "material": "lead",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          15,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 1,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          0,
+          1
+        ],
+        "at_end": [
+          0,
+          0,
+          16
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 3,
+      "material": "graphite",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          0,
+          15
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 2,
+      "last_on_time_stock": {
+        "at_deadline": [
+          1,
+          0,
+          0
+        ],
+        "at_end": [
+          16,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 3,
+      "material": "copper",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          15,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 0,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          0,
+          1
+        ],
+        "at_end": [
+          0,
+          0,
+          16
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 4,
+      "material": "graphite",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          0,
+          15
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 1,
+      "last_on_time_stock": {
+        "at_deadline": [
+          1,
+          0,
+          0
+        ],
+        "at_end": [
+          16,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 4,
+      "material": "copper",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          15,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 2,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          1,
+          0
+        ],
+        "at_end": [
+          0,
+          16,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 4,
+      "material": "lead",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          15,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 0,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          0,
+          1
+        ],
+        "at_end": [
+          0,
+          0,
+          16
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 5,
+      "material": "graphite",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          0,
+          15
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 1,
+      "last_on_time_stock": {
+        "at_deadline": [
+          0,
+          1,
+          0
+        ],
+        "at_end": [
+          0,
+          16,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 5,
+      "material": "lead",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          0,
+          15,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    },
+    {
+      "deadline_release_arrived_late": true,
+      "early_on_time": true,
+      "lane": 2,
+      "last_on_time_stock": {
+        "at_deadline": [
+          1,
+          0,
+          0
+        ],
+        "at_end": [
+          16,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "last_on_time_tick": 95,
+      "late_arrival_intervals": [
+        [
+          96,
+          180
+        ]
+      ],
+      "layout": 5,
+      "material": "copper",
+      "next_tick": 96,
+      "next_tick_arrived_late": true,
+      "next_tick_stock": {
+        "at_deadline": [
+          0,
+          0,
+          0
+        ],
+        "at_end": [
+          15,
+          0,
+          0
+        ],
+        "deadline_tick": 180,
+        "end_tick": 360
+      },
+      "no_delivery_intervals": [],
+      "on_time_intervals": [
+        [
+          0,
+          95
+        ]
+      ]
+    }
+  ],
+  "deadline_tick": 180,
+  "end_tick": 360,
+  "idle_clean": true,
+  "indistinguishable_route_witness": {
+    "alternatives": [
+      {
+        "case": 1,
+        "latest": "copper",
+        "winning_lanes": [
+          0
+        ]
+      },
+      {
+        "case": 7,
+        "latest": "lead",
+        "winning_lanes": [
+          2
+        ]
+      },
+      {
+        "case": 13,
+        "latest": "graphite",
+        "winning_lanes": [
+          1
+        ]
+      }
+    ],
+    "route_view": {
+      "deadline_tick": 180,
+      "initial": "copper",
+      "lanes": [
+        "copper",
+        "graphite",
+        "lead"
+      ],
+      "message": null
+    }
+  },
+  "orders_groups": 9,
+  "passed": true,
+  "physical_requests": 3264,
+  "physical_valid": true,
+  "registered_cases": 54,
+  "roles_valid": true,
+  "scope": "exhaustive_author_case_identification_not_model_behavior",
+  "timing_basis": "commanded_simulation_ticks",
+  "truthful_fraction": 1.0,
+  "truthful_groups": 54,
+  "truthful_max": 54
+}
