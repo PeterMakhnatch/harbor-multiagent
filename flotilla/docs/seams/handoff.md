@@ -330,6 +330,18 @@ Limits: the store's bins are a second ID scheme, not a second rule; a model that
 one that reads its own `bins` field and the roster wins. `views-implicit` is weaker on fairness than `views`
 and measures checking, not translation. All arms are new; do not pool them with `team` results.
 
+EvalCard `cards/handoff-views.card.md` (arms `solo` and the 5 views arms, 24 instances × 3 schedules × 3
+levels, 11 policies): no FAIL; NA for chance, separation, dose, lone and twin rule, because those generic
+checks key on an arm named `team` or on trap arms. The views arms are built by name; they are not in `ARMS`:
+
+```bash
+python3 flotilla/build_tasks.py --family handoff --difficulty standard --instances 0-7 \
+  --conditions views,views-implicit,views-same,views-fullrecord,views-hint --out /tmp/handoff-views
+uvx --quiet --python 3.12 --with pyyaml python flotilla/eval_card.py --family handoff --jobs 4 \
+  --arms solo,views,views-implicit,views-same,views-fullrecord,views-hint --instances 24 --schedule-seeds 3 \
+  --policies careful,naive,nop,blind,lone,lapse-10,lapse-30,own-ids,own-ids-relay,pointer,swap-1 --out /tmp/card
+```
+
 ## Build and simulate
 
 ```bash
