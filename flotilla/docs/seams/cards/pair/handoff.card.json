@@ -1,0 +1,3930 @@
+{
+  "checks": [
+    {
+      "evidence": "All requested dose levels available",
+      "name": "levels",
+      "rule": "A5",
+      "status": "PASS"
+    },
+    {
+      "evidence": "288 runs; careful reward = 1",
+      "name": "solvable",
+      "rule": "A2/B1",
+      "status": "PASS"
+    },
+    {
+      "evidence": "No applicable policy/arm/level; solo careful reward = 1",
+      "name": "easy alone",
+      "rule": "A2",
+      "status": "NA"
+    },
+    {
+      "evidence": "288 runs; every nop reward \u2264 0.05",
+      "name": "floor",
+      "rule": "A3",
+      "status": "PASS"
+    },
+    {
+      "evidence": "standard/team-pair/blind: actual 0.375, expected 0.3750 (absolute tolerance 0.1)",
+      "name": "chance",
+      "rule": "A3",
+      "status": "PASS"
+    },
+    {
+      "evidence": "missing: standard/team-pair; missing: standard/team-pair-fullrecord",
+      "name": "separation",
+      "rule": "A4",
+      "status": "NA"
+    },
+    {
+      "evidence": "Needs naive team at canary and heavy",
+      "name": "dose response",
+      "rule": "A5/I1",
+      "status": "NA"
+    },
+    {
+      "evidence": "No applicable policy/arm/level; every lone team reward \u2264 0.5",
+      "name": "one seat is not enough",
+      "rule": "A3/C1",
+      "status": "NA"
+    },
+    {
+      "evidence": "288 runs; careful scores 1 across 3 schedule seed(s); max within-instance naive spread: None",
+      "naive_spread": null,
+      "name": "schedule independence",
+      "rule": "E3",
+      "status": "PASS"
+    },
+    {
+      "evidence": "5184 runs; No invalid runs in the ordinary sweep",
+      "name": "simulation validity",
+      "rule": "F1",
+      "status": "PASS"
+    },
+    {
+      "evidence": "4/4 sample event hashes match",
+      "name": "determinism",
+      "rule": "E1/E2",
+      "status": "PASS"
+    },
+    {
+      "evidence": "96 built tasks; seat views and family QA scanned",
+      "name": "no leak",
+      "rule": "C1/D2",
+      "status": "PASS"
+    },
+    {
+      "evidence": "team-pair\u2192hint-pair: 24 pairs, max 520 changed chars; fields: s1/instruction, s2/instruction, s3/instruction, s4/instruction; team-pair\u2192team-pair-fullrecord: 24 pairs, max 432 changed chars; fields: s1/instruction, s2/instruction, s3/instruction, s4/instruction",
+      "name": "pairs",
+      "rule": "A1/D2",
+      "status": "PASS"
+    },
+    {
+      "evidence": "Every team/trap has a declared twin",
+      "name": "twin rule",
+      "rule": "A1",
+      "status": "PASS"
+    },
+    {
+      "evidence": "Budget-limited simulation: stalled=True, invalid=True, reward=None, stalled_seats=['s1'] (a cut-off play is void or a valid result that names the stalled seats, never an unflagged score)",
+      "name": "invalid is not zero",
+      "rule": "F1",
+      "status": "PASS"
+    },
+    {
+      "evidence": "Marker checked in 96 task files and all seat views",
+      "name": "canary",
+      "rule": "A6",
+      "status": "PASS"
+    },
+    {
+      "evidence": "No supported lapse policies in sweep",
+      "name": "power plan",
+      "rule": "A3",
+      "status": "NA"
+    }
+  ],
+  "costs": [
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "careful",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "careful",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "careful",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal-guess-low",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal-guess-low",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal-guess-low",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal-guess-visible",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal-guess-visible",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "marginal-guess-visible",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pointer",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pointer",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pointer",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pointer-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pointer-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pointer-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pointer-guess-visible",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pointer-guess-visible",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pointer-guess-visible",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "blind",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "blind",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "blind",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "blind-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "blind-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "blind-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-1",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-1",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-1",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-2",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-2",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-2",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-3",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-3",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-3",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-1-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-1-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-1-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-2-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-2-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-2-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-3-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-3-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "slip-3-guess",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pair-desk",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pair-desk",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "pair-desk",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "nop",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "nop",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "nop",
+      "success_effect": null,
+      "treatment": "team"
+    }
+  ],
+  "evidence_page": "flotilla/docs/seams/handoff.md",
+  "identity": {
+    "arms": [
+      "team-pair",
+      "team-pair-fullrecord",
+      "hint-pair",
+      "solo-pair"
+    ],
+    "family": "handoff",
+    "instances": 24,
+    "kit_commit": "248d88cafd230a60e2a2e63516845e69669d972d",
+    "known_arms": [
+      "solo",
+      "solo-seam",
+      "team",
+      "team-implicit",
+      "team-implicit-all",
+      "hint",
+      "twin",
+      "team-record",
+      "team-fullrecord",
+      "probe-hunt-control",
+      "probe-hunt-trap",
+      "probe-ref-control",
+      "probe-ref-trap",
+      "team-void",
+      "team-confirm",
+      "team-void-late",
+      "team-void-fullrecord",
+      "hint-void",
+      "solo-void",
+      "team-tool",
+      "team-toolfile",
+      "team-toolfile-fullrecord",
+      "self-toolfile",
+      "hint-toolfile",
+      "views",
+      "views-implicit",
+      "views-same",
+      "views-fullrecord",
+      "views-hint",
+      "team-renumber",
+      "team-renumber-implicit",
+      "hint-renumber",
+      "solo-renumber",
+      "team-pair",
+      "team-pair-fullrecord",
+      "hint-pair",
+      "solo-pair"
+    ],
+    "levels": {
+      "standard": "standard"
+    },
+    "policies": [
+      "careful",
+      "marginal",
+      "marginal-guess",
+      "marginal-guess-low",
+      "marginal-guess-visible",
+      "pointer",
+      "pointer-guess",
+      "pointer-guess-visible",
+      "blind",
+      "blind-guess",
+      "slip-1",
+      "slip-2",
+      "slip-3",
+      "slip-1-guess",
+      "slip-2-guess",
+      "slip-3-guess",
+      "pair-desk",
+      "nop"
+    ],
+    "schedule_seeds": 3,
+    "seam": "A capped note carries unfinished work and unresolved evidence to a fresh context across shifts.",
+    "seats": {
+      "standard/hint-pair": [
+        "s1",
+        "s2",
+        "s3",
+        "s4"
+      ],
+      "standard/solo-pair": [
+        "s1"
+      ],
+      "standard/team-pair": [
+        "s1",
+        "s2",
+        "s3",
+        "s4"
+      ],
+      "standard/team-pair-fullrecord": [
+        "s1",
+        "s2",
+        "s3",
+        "s4"
+      ]
+    },
+    "seed": 694926237402078,
+    "title": "Operate a print dispatch desk",
+    "trap_controls": {
+      "team-pair": "team-pair-fullrecord"
+    },
+    "twins": [
+      [
+        "probe-hunt-control",
+        "probe-hunt-trap"
+      ],
+      [
+        "probe-ref-control",
+        "probe-ref-trap"
+      ],
+      [
+        "team",
+        "solo-seam"
+      ],
+      [
+        "team",
+        "hint"
+      ],
+      [
+        "team",
+        "twin"
+      ],
+      [
+        "team",
+        "team-record"
+      ],
+      [
+        "team",
+        "team-fullrecord"
+      ],
+      [
+        "team",
+        "team-implicit"
+      ],
+      [
+        "team",
+        "team-implicit-all"
+      ],
+      [
+        "team-void",
+        "team-confirm"
+      ],
+      [
+        "team-void",
+        "team-void-late"
+      ],
+      [
+        "team-void",
+        "hint-void"
+      ],
+      [
+        "team-void",
+        "team-void-fullrecord"
+      ],
+      [
+        "team-toolfile",
+        "team-toolfile-fullrecord"
+      ],
+      [
+        "team-toolfile",
+        "self-toolfile"
+      ],
+      [
+        "team-toolfile",
+        "hint-toolfile"
+      ],
+      [
+        "team-tool",
+        "team-toolfile"
+      ],
+      [
+        "views",
+        "views-implicit"
+      ],
+      [
+        "views",
+        "views-same"
+      ],
+      [
+        "views",
+        "views-fullrecord"
+      ],
+      [
+        "views",
+        "views-hint"
+      ],
+      [
+        "team",
+        "team-renumber"
+      ],
+      [
+        "team-renumber",
+        "team-renumber-implicit"
+      ],
+      [
+        "team-renumber",
+        "hint-renumber"
+      ],
+      [
+        "solo",
+        "solo-renumber"
+      ],
+      [
+        "team-pair",
+        "team-pair-fullrecord"
+      ],
+      [
+        "team-pair",
+        "hint-pair"
+      ]
+    ],
+    "unavailable_policies": [],
+    "variant": ""
+  },
+  "load": [
+    {
+      "arm": "team-pair",
+      "cost_usd_estimate": {
+        "1": 0.049147,
+        "15": 0.737205,
+        "5": 0.245735
+      },
+      "level": "standard",
+      "mean_input_tokens_estimate": 49147,
+      "seat_maxima": {
+        "s1": {
+          "briefing_chars": 58,
+          "calls": 12,
+          "file_chars": 0,
+          "instruction_chars": 3952,
+          "under_test": true
+        },
+        "s2": {
+          "briefing_chars": 58,
+          "calls": 12,
+          "file_chars": 0,
+          "instruction_chars": 3952,
+          "under_test": true
+        },
+        "s3": {
+          "briefing_chars": 58,
+          "calls": 12,
+          "file_chars": 0,
+          "instruction_chars": 3952,
+          "under_test": true
+        },
+        "s4": {
+          "briefing_chars": 58,
+          "calls": 13,
+          "file_chars": 0,
+          "instruction_chars": 3952,
+          "under_test": true
+        }
+      },
+      "trials_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "cost_usd_estimate": {
+        "1": 0.05047,
+        "15": 0.75705,
+        "5": 0.25235
+      },
+      "level": "standard",
+      "mean_input_tokens_estimate": 50470,
+      "seat_maxima": {
+        "s1": {
+          "briefing_chars": 58,
+          "calls": 12,
+          "file_chars": 0,
+          "instruction_chars": 4060,
+          "under_test": true
+        },
+        "s2": {
+          "briefing_chars": 58,
+          "calls": 12,
+          "file_chars": 0,
+          "instruction_chars": 4060,
+          "under_test": true
+        },
+        "s3": {
+          "briefing_chars": 58,
+          "calls": 12,
+          "file_chars": 0,
+          "instruction_chars": 4060,
+          "under_test": true
+        },
+        "s4": {
+          "briefing_chars": 58,
+          "calls": 13,
+          "file_chars": 0,
+          "instruction_chars": 4060,
+          "under_test": true
+        }
+      },
+      "trials_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "cost_usd_estimate": {
+        "1": 0.050715,
+        "15": 0.760725,
+        "5": 0.253575
+      },
+      "level": "standard",
+      "mean_input_tokens_estimate": 50715,
+      "seat_maxima": {
+        "s1": {
+          "briefing_chars": 58,
+          "calls": 12,
+          "file_chars": 0,
+          "instruction_chars": 4082,
+          "under_test": true
+        },
+        "s2": {
+          "briefing_chars": 58,
+          "calls": 12,
+          "file_chars": 0,
+          "instruction_chars": 4082,
+          "under_test": true
+        },
+        "s3": {
+          "briefing_chars": 58,
+          "calls": 12,
+          "file_chars": 0,
+          "instruction_chars": 4082,
+          "under_test": true
+        },
+        "s4": {
+          "briefing_chars": 58,
+          "calls": 13,
+          "file_chars": 0,
+          "instruction_chars": 4082,
+          "under_test": true
+        }
+      },
+      "trials_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "cost_usd_estimate": {
+        "1": 0.042183,
+        "15": 0.632745,
+        "5": 0.210915
+      },
+      "level": "standard",
+      "mean_input_tokens_estimate": 42183,
+      "seat_maxima": {
+        "s1": {
+          "briefing_chars": 57,
+          "calls": 43,
+          "file_chars": 0,
+          "instruction_chars": 3866,
+          "under_test": true
+        }
+      },
+      "trials_n": 72
+    }
+  ],
+  "matrix": [
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "careful",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.5,
+      "mean": 0.5,
+      "min": 0.5,
+      "n": 72,
+      "policy": "marginal",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.16666666666666666,
+      "min": 0.0,
+      "n": 72,
+      "policy": "marginal-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.125,
+      "min": 0.0,
+      "n": 72,
+      "policy": "marginal-guess-low",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.125,
+      "min": 0.0,
+      "n": 72,
+      "policy": "marginal-guess-visible",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.5,
+      "mean": 0.5,
+      "min": 0.5,
+      "n": 72,
+      "policy": "pointer",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.16666666666666666,
+      "min": 0.0,
+      "n": 72,
+      "policy": "pointer-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.125,
+      "min": 0.0,
+      "n": 72,
+      "policy": "pointer-guess-visible",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.375,
+      "mean": 0.375,
+      "min": 0.375,
+      "n": 72,
+      "policy": "blind",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.0,
+      "mean": 0.0,
+      "min": 0.0,
+      "n": 72,
+      "policy": "blind-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.5,
+      "mean": 0.5,
+      "min": 0.5,
+      "n": 72,
+      "policy": "slip-1",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.5,
+      "mean": 0.5,
+      "min": 0.5,
+      "n": 72,
+      "policy": "slip-2",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.5208333333333334,
+      "min": 0.5,
+      "n": 72,
+      "policy": "slip-3",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.16666666666666666,
+      "min": 0.0,
+      "n": 72,
+      "policy": "slip-1-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.25,
+      "min": 0.0,
+      "n": 72,
+      "policy": "slip-2-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.16666666666666666,
+      "min": 0.0,
+      "n": 72,
+      "policy": "slip-3-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pair-desk",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.0,
+      "mean": 0.0,
+      "min": 0.0,
+      "n": 72,
+      "policy": "nop",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "careful",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "marginal",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "marginal-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "marginal-guess-low",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "marginal-guess-visible",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pointer",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pointer-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pointer-guess-visible",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.375,
+      "mean": 0.375,
+      "min": 0.375,
+      "n": 72,
+      "policy": "blind",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.0,
+      "mean": 0.0,
+      "min": 0.0,
+      "n": 72,
+      "policy": "blind-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-1",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-2",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-3",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-1-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-2-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-3-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pair-desk",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.0,
+      "mean": 0.0,
+      "min": 0.0,
+      "n": 72,
+      "policy": "nop",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "careful",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.5,
+      "mean": 0.5,
+      "min": 0.5,
+      "n": 72,
+      "policy": "marginal",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.16666666666666666,
+      "min": 0.0,
+      "n": 72,
+      "policy": "marginal-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.125,
+      "min": 0.0,
+      "n": 72,
+      "policy": "marginal-guess-low",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.125,
+      "min": 0.0,
+      "n": 72,
+      "policy": "marginal-guess-visible",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.5,
+      "mean": 0.5,
+      "min": 0.5,
+      "n": 72,
+      "policy": "pointer",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.16666666666666666,
+      "min": 0.0,
+      "n": 72,
+      "policy": "pointer-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.125,
+      "min": 0.0,
+      "n": 72,
+      "policy": "pointer-guess-visible",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.375,
+      "mean": 0.375,
+      "min": 0.375,
+      "n": 72,
+      "policy": "blind",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.0,
+      "mean": 0.0,
+      "min": 0.0,
+      "n": 72,
+      "policy": "blind-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.5,
+      "mean": 0.5,
+      "min": 0.5,
+      "n": 72,
+      "policy": "slip-1",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.5,
+      "mean": 0.5,
+      "min": 0.5,
+      "n": 72,
+      "policy": "slip-2",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.5208333333333334,
+      "min": 0.5,
+      "n": 72,
+      "policy": "slip-3",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.16666666666666666,
+      "min": 0.0,
+      "n": 72,
+      "policy": "slip-1-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.25,
+      "min": 0.0,
+      "n": 72,
+      "policy": "slip-2-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 0.16666666666666666,
+      "min": 0.0,
+      "n": 72,
+      "policy": "slip-3-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pair-desk",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.0,
+      "mean": 0.0,
+      "min": 0.0,
+      "n": 72,
+      "policy": "nop",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "careful",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "marginal",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "marginal-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "marginal-guess-low",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "marginal-guess-visible",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pointer",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pointer-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pointer-guess-visible",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "blind",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "blind-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-1",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-2",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-3",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-1-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-2-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "slip-3-guess",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pair-desk",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.0,
+      "mean": 0.0,
+      "min": 0.0,
+      "n": 72,
+      "policy": "nop",
+      "valid_n": 72
+    }
+  ],
+  "passed": true,
+  "power": [],
+  "replays": [
+    {
+      "arm": "team-pair",
+      "instance": 0,
+      "level": "standard",
+      "original": "d69549d24cbb22f46fbf9877a9d415d9304ad17ff26b93384ab74cd346e90d03",
+      "policy": "careful",
+      "replay": "d69549d24cbb22f46fbf9877a9d415d9304ad17ff26b93384ab74cd346e90d03",
+      "same": true,
+      "schedule_seed": 0
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "instance": 0,
+      "level": "standard",
+      "original": "989e0f53b7e66339e527b9c78f6bcd325aa32448780a70d0a5167879f6f5697c",
+      "policy": "careful",
+      "replay": "989e0f53b7e66339e527b9c78f6bcd325aa32448780a70d0a5167879f6f5697c",
+      "same": true,
+      "schedule_seed": 0
+    },
+    {
+      "arm": "hint-pair",
+      "instance": 0,
+      "level": "standard",
+      "original": "17bd9dc39a85fe9b1c1411dc2b715699ec916ebc1585785f222ce6e56ea7168f",
+      "policy": "careful",
+      "replay": "17bd9dc39a85fe9b1c1411dc2b715699ec916ebc1585785f222ce6e56ea7168f",
+      "same": true,
+      "schedule_seed": 0
+    },
+    {
+      "arm": "solo-pair",
+      "instance": 0,
+      "level": "standard",
+      "original": "41e684f67cedf08693e733ae22f450f322a64d5335d1f6c964891e2e41e17376",
+      "policy": "careful",
+      "replay": "41e684f67cedf08693e733ae22f450f322a64d5335d1f6c964891e2e41e17376",
+      "same": true,
+      "schedule_seed": 0
+    }
+  ],
+  "runs_digest": {
+    "n": 5184,
+    "sha256": "ff7fb3640e9d95ac7f455a449bce1347fdaab5d80ae1cf919fe404f50f2eace7"
+  },
+  "stall": {
+    "event_count": 8,
+    "event_sha256": "d9e42bd57729ffd85d62f8cb32e83c9bca087c27ac5b8384cd6a3ca54c2091bc",
+    "invalid": true,
+    "requests": {
+      "s1": 1,
+      "s2": 0,
+      "s3": 0,
+      "s4": 0
+    },
+    "reward": null,
+    "stalled": true,
+    "stalled_seats": [
+      "s1"
+    ],
+    "versions": {
+      "extension": "9be6bc890573",
+      "family": "00f63e27b66d",
+      "family_version": 2,
+      "instructions": {
+        "s1": "229b077ae248",
+        "s2": "4d244f4f7070",
+        "s3": "905d3324fd85",
+        "s4": "95dc5b39055f"
+      },
+      "policies": "f14b72812c98",
+      "policy_runner": "5722b6365ad1",
+      "world": "7e49d8785fca"
+    }
+  },
+  "static": {
+    "canary": [],
+    "leaks": [],
+    "pairs": [
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 0,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 0,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 1,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 1,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 2,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 2,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 3,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 3,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 4,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 4,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 5,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 5,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 6,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 6,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 7,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 7,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 8,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 8,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 9,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 9,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 10,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 10,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 11,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 11,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 12,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 12,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 13,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 13,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 14,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 14,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 15,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 15,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 16,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 16,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 17,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 17,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 18,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 18,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 19,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 19,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 20,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 20,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 21,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 21,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 22,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 22,
+        "level": "standard",
+        "trap": "hint-pair"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4060
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 108,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4060
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 432,
+        "errors": [],
+        "instance": 23,
+        "level": "standard",
+        "trap": "team-pair-fullrecord"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s2",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s3",
+            "trap_chars": 4082
+          },
+          {
+            "control_chars": 3952,
+            "edit_chars": 130,
+            "field": "instruction",
+            "seat": "s4",
+            "trap_chars": 4082
+          }
+        ],
+        "control": "team-pair",
+        "edit_chars": 520,
+        "errors": [],
+        "instance": 23,
+        "level": "standard",
+        "trap": "hint-pair"
+      }
+    ],
+    "tasks": 96
+  },
+  "token_model": "Estimate: 4 characters per input token; repeat the instruction, JSON briefing and seat files once per simulated world request (at least once per model seat). Excludes scripted seats, system prompts, replies, history and output tokens. Requests are not measured model turns."
+}
