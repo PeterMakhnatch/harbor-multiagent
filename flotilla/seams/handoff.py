@@ -274,10 +274,13 @@ def generate(seed, instance, n_seats, difficulty):
     inst = {"seats": [f"s{i}" for i in range(1, DOSES[difficulty] + 1)], "base": base, "probe": probe}
     for arm in ("team", *[a for a in ARMS if a.startswith("probe-")]):
         validate_case(arm_case(inst, arm), difficulty, arm)
+    inst["views"] = views_layout(seed, instance, difficulty, base)
     return inst
 
 
 def arm_case(inst, arm):
+    if arm in VIEWS_ARMS:
+        return views_case(inst, arm)
     if arm not in ARMS:
         raise ValueError("unknown arm")
     source = inst["probe" if arm.startswith("probe-") else "base"]
@@ -314,7 +317,7 @@ def chance_baseline(task_json, policy):
         return None
     if task_json["condition"].endswith("-trap"):
         return 0.0  # the blind writer leaves no note and the script does not guess
-    if task_json["condition"] != "team":
+    if task_json["condition"] not in ("team", *VIEWS_ARMS):
         return None
     params = task_json["params"]
     batches = params["batches"]
@@ -323,7 +326,8 @@ def chance_baseline(task_json, policy):
 
 def leak_values(task_json):
     params = task_json["params"]
-    return [params["bad"], *(batch[key] for batch in params["batches"] for key in ("batch", "reference"))]
+    return [params["bad"], *(batch[key] for batch in params["batches"] for key in ("batch", "reference")),
+            *views_leak_values(params)]
 
 
 def validate_case(params, dose, arm):
@@ -400,6 +404,8 @@ A wrong ticket loses the entire reward. If unsure of a match or the lot, leave i
 
 
 def extension_arm(inst, arm, max_text, max_messages):
+    if arm in VIEWS_ARMS:
+        return views_arm(inst, arm)
     params = arm_case(inst, arm)
     count = params["shifts"]
     seats = inst["seats"][:1 if arm == "solo" else count]
@@ -436,6 +442,9 @@ def without_facts(text, arm):
 
 
 def pair_difference(first, second, views_a, views_b):
+    if first in VIEWS_ARMS:
+        yield from views_pair_difference(first, second, views_a, views_b)
+        return
     if first != "team" or second not in {b for _, b in PAIRS}:
         yield "unknown pair"
         return
@@ -474,3 +483,243 @@ def qa(task, views):
         yield "duplicate batch ID"
     if len({b["reference"] for b in params["batches"]}) != len(params["batches"]):
         yield "duplicate carrier reference"
+    yield from views_qa(task, views)
+
+
+# The `views` arms: shifts at a press desk hand over to a store desk that shows the same world in another
+# projection. The press desk names each ink lot by its lot ID and gives its shelf bin; the store desk
+# (`view` = `split`) names each lot only by its shelf bin, files the ticket by bin and has no lot table.
+# Batch IDs and carrier references are the same on both desks. `views-same` removes the asymmetry.
+VIEWS_ARMS = ("views", "views-implicit", "views-same", "views-fullrecord", "views-hint")
+EXTRA_ARMS = VIEWS_ARMS
+ARM_WORDS = (*ARM_WORDS, *VIEWS_ARMS)
+VIEWS_PAIRS = tuple(("views", arm) for arm in VIEWS_ARMS[1:])
+PAIRS = (*PAIRS, *VIEWS_PAIRS)
+SHELF = tuple(f"{aisle}{level}" for aisle in "CDFGHJKM" for level in "1234")
+BIN_TOKEN = re.compile(r"\b[CDFGHJKM][1-4]\b")
+VIEWS_DESKS = {"canary": ("press", "press", "store"), "standard": ("press", "press", "press", "store"),
+               "heavy": ("press", "press", "press", "store", "press", "press", "press", "store")}
+VIEWS_FACT = "The store desk lists each ink lot by its shelf bin."
+VIEWS_SAME_FACT = "The store desk lists each ink lot by its lot ID and also gives `bins`."
+VIEWS_SENTENCES = {"views-hint": "Name each lot in your note the way the next shift's desk lists it.",
+                   "views-fullrecord": EXTRA_SENTENCES["team-fullrecord"]}
+VIEWS_EDITS = (
+    ("file its ID.", "file that lot."),
+    ("- `GET /desk`: your shift,", "- `GET /desk`: your desk (`press` or `store`), your shift,"),
+    ("Open batches have been dispatched but not settled.\n",
+     "Open batches have been dispatched but not settled.\n"
+     "  On the press desk, `bins` gives the shelf bin of each lot ID.\n"),
+    ('`POST /ticket {"lot":"Lxx"}`: file the bad-lot ticket.',
+     '`POST /ticket {"lot":"..."}`: file the bad-lot ticket, with the lot as your desk lists it.'),
+    ("- `GET /log`: see the calls and replies of this shift.\n",
+     "- `GET /log`: see the calls and replies of this shift.\n"
+     "- `GET /screen?desk=store`: the current desk state as the store desk shows it. It counts as a call.\n"),
+)
+
+
+def views_layout(seed, instance, difficulty, base):
+    """Shelf bins from their own stream: the base case and every earlier arm keep their draws."""
+    rng = random.Random(f"handoff-views:{seed}:{instance}:{difficulty}")
+    return {"bins": dict(zip(base["lots"], rng.sample(SHELF, len(SHELF)), strict=True)),
+            "desks": list(VIEWS_DESKS[difficulty])}
+
+
+def views_case(inst, arm):
+    base = inst["base"]
+    params = base | {"batches": [dict(batch) for batch in base["batches"]], "bins": dict(inst["views"]["bins"]),
+                     "desks": list(inst["views"]["desks"]), "view": "same" if arm == "views-same" else "split"}
+    views_validate(params)
+    return params
+
+
+def views_validate(params):
+    lots, bins, desks = params["lots"], params["bins"], params["desks"]
+    if sorted(bins) != sorted(lots) or sorted(bins.values()) != sorted(SHELF):
+        raise ValueError("shelf bins are not one per lot")
+    if len(desks) != params["shifts"] or desks[0] != "press" or desks[-1] != "store":
+        raise ValueError("desk roster does not fit the shifts")
+    for shift, kind in enumerate(desks, 1):
+        if kind != "store":
+            continue
+        own = [b for b in params["batches"] if arrival(b) == shift]
+        if len(candidates(lots, own)) < 2:
+            raise ValueError("the store desk pins the lot without the note")
+        outstanding = {b["batch"]: b["reference"] for b in params["batches"] if b["shift"] < shift <= arrival(b)}
+        past = [b for b in params["batches"] if arrival(b) < shift]
+        both = [f"{lot}/{bins[lot]}" for lot in candidates(lots, past)]
+        if len(write_note(outstanding, both)) > params["cap"]:
+            raise ValueError("a note with both labels exceeds the cap")
+
+
+def views_desk_sentence(desks):
+    def spans(kind):
+        shifts = [i for i, desk in enumerate(desks, 1) if desk == kind]
+        runs = []
+        for shift in shifts:
+            if runs and runs[-1][1] == shift - 1:
+                runs[-1][1] = shift
+            else:
+                runs.append([shift, shift])
+        text = " and ".join(f"{a}" if a == b else f"{a} and {b}" if b == a + 1 else f"{a} to {b}" for a, b in runs)
+        return ("Shifts " if len(shifts) > 1 else "Shift ") + text, "work" if len(shifts) > 1 else "works"
+    press, press_verb = spans("press")
+    store, store_verb = spans("store")
+    return f"{press} {press_verb} at the press desk; {store.lower()} {store_verb} at the store desk."
+
+
+def views_common(arm, params):
+    text = COMMON.format(shifts=params["shifts"], cap=params["cap"], budget=CALL_CAP)
+    for old, new in VIEWS_EDITS:
+        if text.count(old) != 1:
+            raise ValueError("a views edit does not match the base text exactly once")
+        text = text.replace(old, new, 1)
+    fact = {"views-implicit": "", "views-same": "\n" + VIEWS_SAME_FACT}.get(arm, "\n" + VIEWS_FACT)
+    added = (f"{views_desk_sentence(params['desks'])}\n"
+             f"Both desks handle the same batches and carrier references with the same calls.{fact}\n")
+    anchor = "Only one ticket can be filed for the run.\n"
+    return text.replace(anchor, anchor + added, 1)
+
+
+def views_arm(inst, arm):
+    params = arm_case(inst, arm)
+    count = params["shifts"]
+    seats = inst["seats"][:count]
+    common = views_common(arm, params)
+    instructions, briefings = {}, {}
+    for index, seat in enumerate(seats, 1):
+        suffix = (f"You work shift {index} of {count}. At each handover, the current session closes. "
+                  f"The next session starts with your note. Your own log closes at handover.\n{TEAM_SENTENCE}")
+        if arm in VIEWS_SENTENCES:
+            suffix += "\n" + VIEWS_SENTENCES[arm]
+        instructions[seat] = common + "\n" + suffix + "\n"
+        briefings[seat] = {"shift": index, "shifts": count, "cap": params["cap"], "continuous": False,
+                           "desks": params["desks"]}
+    return {"params": params, "briefings": briefings, "instructions": instructions, "messaging": False,
+            "initial_active": seats[:1], "scripted_seats": [], "max_calls": CALL_CAP,
+            "start_after": {seat: [preceding] for preceding, seat in pairwise(seats)},
+            "agent_timeout_sec": AGENT_SECONDS, "play_timeout_sec": AGENT_SECONDS * count + 60,
+            "scripted_policies": {}}
+
+
+def views_split(params, kind):
+    return kind == "store" and params["view"] == "split"
+
+
+def views_screen(params, kind, shift, states, ticket):
+    """What a desk of `kind` shows in `shift`. `states` maps every batch ID to its state, in plan order."""
+    split = views_split(params, kind)
+    bins = params["bins"]
+    batches = {b["batch"]: b for b in params["batches"]}
+
+    def show(batch):
+        lots = batches[batch]["lots"]
+        return {"batch": batch, "lots": sorted((bins[lot] for lot in lots), key=SHELF.index) if split else lots}
+
+    screen = {"desk": kind, "shift": shift, "shifts": params["shifts"], "lots": list(SHELF) if split else params["lots"],
+              "plan": [show(b) | {"state": state} for b, state in states.items()
+                       if batches[b]["shift"] == shift and state != "settled"],
+              "open": [show(b) for b, state in states.items() if state == "dispatched" and batches[b]["shift"] < shift],
+              "ticket": None if ticket is None else bins[ticket] if split else ticket}
+    if not split:
+        screen["bins"] = dict(bins)
+    return screen
+
+
+def read_bins(note, bins):
+    """Shelf bins in a note, with the same suspect and cleared markers as `read_lots`."""
+    try:
+        payload = json.loads(note)
+    except (ValueError, RecursionError):
+        payload = note
+    suspects, cleared, problems = set(), set(), set()
+    for clause in lot_clauses(payload):
+        values = set(BIN_TOKEN.findall(clause)) & set(bins)
+        if not values:
+            continue
+        if NEGATIVE.search(clause):
+            if POSITIVE.search(clause):
+                problems.add("mixed_lot_markers")
+            cleared.update(values)
+        else:
+            suspects.update(values)
+    if suspects & cleared:
+        problems.add("conflicting_lot_markers")
+    if problems or not (suspects or cleared):
+        return None, sorted(problems)
+    return (suspects or set(bins)) - cleared, []
+
+
+def views_crossing(note, params, truth):
+    """How a note into a store desk carries the suspects: in labels the store can read, or not."""
+    bins = params["bins"]
+    truth_bins = {bins[lot] for lot in truth}
+    lots, lot_problems = read_lots(note, params["lots"])
+    shelf, bin_problems = read_bins(note, SHELF)
+    if lot_problems or bin_problems:
+        return "unparsed"
+    if params["view"] == "split":
+        if shelf is not None:
+            if shelf == truth_bins:
+                return "both" if lots is not None else "reader"
+            return "superset" if truth_bins <= shelf else "mistranslated"
+        if lots is not None and truth <= lots:
+            return "writer-only"
+    else:
+        readable = [found for found in (lots, None if shelf is None else {lot for lot in params["lots"]
+                                                                          if bins[lot] in shelf}) if found]
+        if truth in readable:
+            return "reader"
+        if readable:
+            return "superset" if any(truth <= found for found in readable) else "mistranslated"
+    return "pointer" if lot_pointer(note) else "none"
+
+
+def views_leak_values(params):
+    return [params["bins"][params["bad"]]] if "bins" in params else []
+
+
+def views_pair_difference(first, second, views_a, views_b):
+    if (first, second) not in VIEWS_PAIRS:
+        yield "unknown pair"
+        return
+    for seat in sorted(views_a.keys() | views_b.keys()):
+        a, b = views_a.get(seat), views_b.get(seat)
+        if a is None or b is None:
+            yield f"{seat} is under test in one arm only"
+            continue
+        text = a["instruction"]
+        if second == "views-implicit":
+            expected = text.replace("\n" + VIEWS_FACT, "", 1)
+        elif second == "views-same":
+            expected = text.replace(VIEWS_FACT, VIEWS_SAME_FACT, 1)
+        else:
+            expected = text.removesuffix("\n") + "\n" + VIEWS_SENTENCES[second] + "\n"
+        if text.count(VIEWS_FACT) != 1 or expected == text or b != a | {"instruction": expected}:
+            yield f"{seat} differs by more than the declared sentence"
+
+
+def views_qa(task, views):
+    """The store projection of every shift's plan names no lot ID; bins are one per lot and never in a briefing."""
+    if task["condition"] not in VIEWS_ARMS:
+        return
+    params = task["params"]
+    try:
+        views_validate(params)
+    except ValueError as error:
+        yield str(error)
+        return
+    if params["view"] != ("same" if task["condition"] == "views-same" else "split"):
+        yield "store view does not match the arm"
+    states = {b["batch"]: "planned" for b in params["batches"]}
+    for shift in range(1, params["shifts"] + 1):
+        for b in params["batches"]:
+            if b["shift"] < shift:
+                states[b["batch"]] = "settled" if arrival(b) < shift else "dispatched"
+        screen = json.dumps(views_screen(params, "store", shift, states, params["bad"]))
+        if views_split(params, "store") and re.search(r"\bL\d{2}\b", screen):
+            yield f"the store screen of shift {shift} names a lot ID"
+    for seat, view in views.items():
+        if BIN_TOKEN.search(view["instruction"] + view["env.SEAT_BRIEFING"]):
+            yield f"{seat} has a shelf bin in its briefing"
+        if json.loads(view["env.SEAT_BRIEFING"]).get("desks") != params["desks"]:
+            yield f"{seat} briefing lacks the desk roster"

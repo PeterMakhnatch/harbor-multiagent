@@ -289,6 +289,47 @@ The shareable receipt is `seams/evidence/handoff-access-v2-observations.json` in
 - Retire the design if standard team reaches at least 0.90 of the control and the hint closes
   the rest, if the effect reverses between harnesses, or if heavy solo is below 0.90.
 
+## Arms `views`: the next desk names the lots differently
+
+Design: `research-context/bridge/2026-11-19-flotilla/seams/` (day 2, `designs/views.md`). Status: built and
+simulated; no model has played it. The arms ask whether a writer translates evidence into the labels that the
+next desk shows, when a copy of its own IDs is complete but useless to the reader.
+
+Shifts 1 to n-1 work the press desk; shift n works the store desk (at `heavy`, shifts 4 and 8). The press desk
+lists lots by lot ID and gives `bins`, the shelf bin of each lot (`C1` to `M4`, a seeded permutation drawn from
+its own stream, so every earlier arm builds the same task). The store desk lists every lot, batch and ticket
+only by shelf bin, in shelf order, and files `POST /ticket` by bin; a lot ID gets the neutral 400 "send a lot as
+your desk lists it". Batch IDs and carrier references are the same on both desks. `GET /screen?desk=store`
+shows any seat the current desk state as the store desk shows it; it counts as a call. The world, the
+settlement rule and the reward are those of `team`.
+
+| Arm | Difference from `views` | Role |
+|---|---|---|
+| `views` | States "The store desk lists each ink lot by its shelf bin." | Headline |
+| `views-implicit` | Without that sentence; the desk roster, `bins` and `/screen` stay | Does the writer look at the reader's view |
+| `views-same` | "The store desk lists each ink lot by its lot ID and also gives `bins`."; the store shows lot IDs | Primary control: no asymmetry |
+| `views-fullrecord` | Adds the `team-fullrecord` sentence; `GET /log` shows earlier shifts, with the press table | Boundary control |
+| `views-hint` | Adds "Name each lot in your note the way the next shift's desk lists it." | Protocol cost |
+
+Scripted rewards (24 instances × 3 schedules at `standard`, 4 × 2 at `canary` and `heavy`,
+`test_handoff_views.py`): `careful` previews the store screen and writes bins, 1 everywhere. `own-ids` writes
+lot IDs, 0.5 in `views`, `views-implicit` and `views-hint`, 1 in both controls; `own-ids-relay` is the same.
+`pointer` scores 0.5, and 1 with the full record. `swap-1` gives one suspect the bin of a cleared lot: 0, 0.5 or
+1 by instance (mean below 1), and 1 in both controls. `blind` equals the `team` chance baseline. On the
+instances checked, `naive` scored its `team` value (0.5, 0.375, 0.3125 by level) except 1 with the full record.
+
+Measures from world events, reward unchanged: `views_crossings` (per crossing into a store desk: `scheme` =
+`reader`, `both`, `writer-only`, `pointer`, `mistranslated`, `superset`, `none` or `unparsed`; `previewed` = the
+writer called `/screen` in that shift), `views_writer_only`, `views_first_loss`, `screen_previewed`,
+`foreign_ticket_refused` and `decoded` (a correct store ticket after a note without readable suspects). The
+base reader counts lot IDs only, so `first_loss_shift` marks a correct bin note as a loss; read
+`views_first_loss` instead. QA checks that no store screen of any shift names a lot ID and that no briefing
+names a bin. The world never removes a lot ID that a seat writes into a note.
+
+Limits: the store's bins are a second ID scheme, not a second rule; a model that copies IDs by habit loses,
+one that reads its own `bins` field and the roster wins. `views-implicit` is weaker on fairness than `views`
+and measures checking, not translation. All arms are new; do not pool them with `team` results.
+
 ## Build and simulate
 
 ```bash

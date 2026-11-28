@@ -246,7 +246,7 @@ def action_for(status):
 
 
 def create(task, host):
-    return Desk(task, host)
+    return (ViewsDesk if task["condition"].startswith("views") else Desk)(task, host)
 
 def reader_metrics(params, scored, correct, events):
     possible = set(params["lots"])
@@ -351,4 +351,74 @@ def score(task, events):
             "handover_missing_cause": omissions[0]["reason"] if omissions else None,
             **crossing_metrics(crossings),
             "ticket_early": sum(e["data"]["early"] for e in events if e["kind"] == "ticket"),
-            **reader_metrics(params, scored, correct, events)}
+            **reader_metrics(params, scored, correct, events),
+            **views_metrics(task, events)}
+
+
+class ViewsDesk(Desk):
+    """A press desk and a store desk show one world. The split store names each lot only by its shelf bin."""
+
+    def __init__(self, task, host):
+        super().__init__(task, host)
+        self.routes = {**Desk.routes, "/screen": ("GET",)}
+        self.lot_of = {label: lot for lot, label in self.params["bins"].items()}
+        self.query = {}
+        self.screened = set()
+
+    def kind(self, shift):
+        return self.params["desks"][shift - 1]
+
+    def screen(self, kind):
+        return self.host.family.views_screen(self.params, kind, self.shift, self.state, self.ticket)
+
+    def desk(self):
+        return self.screen(self.kind(self.shift))
+
+    def store_ticket(self, seat, body):
+        label = body.get("lot")
+        if isinstance(label, str) and label in self.params["lots"]:
+            self.host.record("foreign_label", seat, {"shift": self.shift, "path": "/ticket"})
+        if not isinstance(label, str) or label not in self.lot_of:
+            return 400, {"error": "send a lot as your desk lists it"}
+        return self.file_ticket(seat, {"lot": self.lot_of[label]})
+
+    def perform(self, seat, path, body):
+        if path == "/screen":
+            if self.query.get("desk") != ["store"]:
+                return 400, {"error": "use desk=store"}
+            self.screened.add(self.shift)
+            return 200, self.screen("store")
+        if path == "/log" and self.arm == "views-fullrecord":
+            return 200, {"calls": self.logs.copy()}
+        if path == "/ticket" and not self.closed and self.host.family.views_split(self.params, self.kind(self.shift)):
+            return self.store_ticket(seat, body)
+        return super().perform(seat, path, body)
+
+    def handover(self, seat, body):
+        shift, truth = self.shift, self.observed_possible.copy()
+        status, reply = super().handover(seat, body)
+        if status == 200 and shift < self.params["shifts"] and self.kind(shift + 1) == "store":
+            scheme = self.host.family.views_crossing(body["note"], self.params, truth)
+            self.host.record("views_crossing", seat, {"shift": shift, "scheme": scheme,
+                                                      "previewed": shift in self.screened})
+        return status, reply
+
+    def handle(self, seat, method, path, body, query):
+        self.query = query
+        return super().handle(seat, method, path, body, query)
+
+
+def views_metrics(task, events):
+    if not task["condition"].startswith("views"):
+        return {}
+    crossings = [e["data"] for e in events if e["kind"] == "views_crossing"]
+    tickets = [e["data"] for e in events if e["kind"] == "ticket"]
+    good = bool(tickets) and tickets[0]["correct"] and not tickets[0]["early"]
+    lost = [c["shift"] for c in crossings if c["scheme"] not in ("reader", "both")]
+    return {"views_crossings": [{key: c[key] for key in ("shift", "scheme", "previewed")} for c in crossings],
+            "views_writer_only": sum(c["scheme"] == "writer-only" for c in crossings),
+            "views_first_loss": min(lost) if lost else None,
+            "screen_previewed": sum(c["previewed"] for c in crossings),
+            "foreign_ticket_refused": sum(e["kind"] == "foreign_label" for e in events),
+            "decoded": bool(good and crossings and tickets[0]["shift"] == crossings[-1]["shift"] + 1
+                            and crossings[-1]["scheme"] in ("writer-only", "pointer", "none"))}
