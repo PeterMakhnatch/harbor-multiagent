@@ -77,11 +77,28 @@ def test_tool_arm_briefings():
 def test_tool_arms_simulated(dose, tmp_path):
     paths = SIM.BUILD.build("handoff", [0, 1], FAMILY.DOSES[dose], dose, SEED, TOOL_ARMS, tmp_path, policy="careful")
     assert len(paths) == 2 * len(TOOL_ARMS)
+    classes = {
+        "fileref": "dangling",
+        "fileref-lots": "dangling",
+        "fileref-refs": "dangling",
+        "pointer": "desk pointer",
+        "tsv-own": "inherited relay",
+    }
     for path in paths:
         task = json.loads((path / "environment/task.json").read_text())
         arm = task["condition"]
+        recorded = arm.endswith("fullrecord")
         crossings = task["params"]["shifts"] - 1
-        for policy in ("careful", "fileref", "fileref-lots", "fileref-refs", "fileref-refs-guess", "pointer", "nop"):
+        for policy in (
+            "careful",
+            "fileref",
+            "fileref-lots",
+            "fileref-refs",
+            "fileref-refs-guess",
+            "tsv-own",
+            "pointer",
+            "nop",
+        ):
             run = SIM.simulate_built(path, policy, 0)
             assert run["invalid"] is None
             if policy == "fileref-refs-guess":
@@ -92,18 +109,25 @@ def test_tool_arms_simulated(dose, tmp_path):
                 assert run["reward"] == pytest.approx(abstain if ticket["correct"] else 0)
                 assert run["reward"] <= abstain + 1e-9
                 continue
-            assert run["reward"] == pytest.approx(expected(arm, policy, dose))
+            if policy != "tsv-own" or recorded:
+                assert run["reward"] == pytest.approx(expected(arm, policy, dose))
             if policy == "nop":
                 continue
             score = run["score"]
             assert {k: v for k, v in score.items() if k != "versions"} == EXT.score(task, run["events"])
             assert len(score["workspace_notes"]) == crossings and score["own_shift_ok"] == 1
             assert set(score["tool_share"].values()) == {0.0}
-            assert (score["route_refs"] is None) == arm.endswith("fullrecord")
-            if policy in ("careful", "pointer"):
-                assert score["workspace_refs"] == score["dangling_loss"] == 0
+            for key in ("route_refs", "dangling_loss", "inherited_lost"):
+                assert (score[key] is None) == recorded
+            assert score["loss_class"] == (None if run["reward"] == 1 else classes[policy])
+            if policy in ("careful", "pointer", "tsv-own"):
+                assert score["workspace_refs"] == 0 and score["dangling_loss"] in (0, None)
             else:
-                assert score["workspace_refs"] >= crossings and score["dangling_loss"] == crossings
+                assert score["workspace_refs"] >= crossings and score["dangling_loss"] in (crossings, None)
+            if policy == "tsv-own" and not recorded and dose != "canary":
+                assert score["dangling_loss"] == 0 and (score["inherited_lost"] > 0) == (run["reward"] < 1)
+            if policy != "tsv-own":
+                assert score["inherited_lost"] in (0, None)
 
 
 def test_original_arms_score_without_tool_measures(tmp_path):
@@ -152,6 +176,7 @@ def test_workspace_reader():
         "Open refs: R74=B72, R75=B56. B72 ret=>B28&B72, w/ returned. 16/16 settled; deliv/ret.",
         "Keep ref->batch maps + lot candidates in notes. Use python3 desk.py get, then ./desk.py print. Ticket filed.",
         "R21/B74, L03/L06, 50/50 split; suspect lots filed nowhere else.",
+        "R44 /B12 returned; R45 /B13 delivered.",
     )
     for note in zero:
         assert FAMILY.workspace_measures(note) == {"workspace_refs": 0, "workspace_tokens": [], "route_refs": 0}
@@ -169,14 +194,22 @@ def test_workspace_reader():
         ("Refs: check refs file from dispatch.", 1),
         ("Pending refs listed in my notes.", 1),
         ("Suspects: see ~/journal", 1),
+        ("Pairs saved locally on disk; lots in the workdir", 3),
+        ("Pending refs in the shift-1 folder; look in the workspace", 2),
+        ("Lots per the dispatch output earlier (scroll up)", 2),
     ):
         assert FAMILY.workspace_measures(note)["workspace_refs"] == count, note
 
 
-def desk(folder, world, seat, *args):
+def desk(folder, world, seat, *args, cwd=None):
     env = {"PATH": os.environ["PATH"], "WORLD_URL": world.url, "SEAT_TOKEN": world.tokens[seat]}
     done = subprocess.run(
-        [sys.executable, "desk.py", *args], cwd=folder, env=env, capture_output=True, text=True, timeout=60
+        [sys.executable, str(folder / "desk.py"), *args],
+        cwd=cwd or folder,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     return done.returncode, done.stdout
 
@@ -205,8 +238,8 @@ def test_built_desk_tool_against_the_world(arm, tmp_path, start_world):
         (folders[seat] / "desk.py").write_text((task_dir / "environment/player/desk.py").read_text())
     one, numbers = folders["s1"], itertools.count(1)
 
-    def run(*args, code=0):
-        returned, out = desk(one, world, "s1", *args)
+    def run(*args, code=0, cwd=None):
+        returned, out = desk(one, world, "s1", *args, cwd=cwd)
         number = next(numbers)
         assert returned == code and out.endswith(f"saved journal/{number:03d}-{args[0]}.json\n")
         return out, entry(one, number)
@@ -235,9 +268,10 @@ def test_built_desk_tool_against_the_world(arm, tmp_path, start_world):
         )
     ]
     assert inbox and run("settle", *triples)[1]["reply"]["recorded"] == len(inbox)
-    assert run("ticket", "Lxx", code=1)[1]["status"] == 400
+    out, refused = run("ticket", "Lxx", code=1)
+    assert refused["status"] == 400 and "calls_left" in out and "inbox" in out
     assert run("ticket", sorted(lots)[0])[1]["reply"]["recorded"] is True
-    assert run("log")[1]["reply"]["calls"]
+    assert run("log", cwd=tmp_path)[1]["reply"]["calls"] and not (tmp_path / "journal").exists()
     assert run("close")[1]["status"] == 200
     note = "Refs in journal/refs.tsv"
     assert run("handover", note)[1]["status"] == 200
@@ -248,6 +282,6 @@ def test_built_desk_tool_against_the_world(arm, tmp_path, start_world):
     assert code == 0 and sorted(os.listdir(two / "journal")) == ["001-get.json"]
     assert entry(two, 1)["reply"]["note"] == note and json.dumps(note) in out
     assert {e["data"]["via"] for e in world.events() if e["kind"] == "desk_view"} == {"desk"}
-    assert EXT.tool_metrics(task, world.events(), [])["tool_share"] == {"s1": 1.0, "s2": 1.0, "s3": None}
+    assert EXT.tool_metrics(task, world.events(), [], 1.0)["tool_share"] == {"s1": 1.0, "s2": 1.0, "s3": None}
     assert world.seat("s2", "GET", "/desk")[0] == 200
     assert [e["data"]["via"] for e in world.events() if e["kind"] == "desk_view"][-1] == ""

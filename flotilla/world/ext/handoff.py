@@ -143,8 +143,11 @@ class Desk:
         problems = measures.pop("problems")
         if tool_arm(self.arm):
             measures |= self.host.family.workspace_measures(note)
-            measures["dangling"] = measures["workspace_refs"] > 0 and (
+            recorded = self.arm.endswith("fullrecord")
+            measures["dangling"] = not recorded and measures["workspace_refs"] > 0 and (
                 measures["pairs_kept"] is False or measures["lots_exact"] is False or measures["lots_pointer"] is True)
+            measures["inherited_lost"] = 0 if recorded or measures["workspace_refs"] else sum(
+                self.batches[b]["shift"] < self.shift for b in measures["missing_bindings"])
         if problems:
             self.host.record("note_unparsed", seat, {"shift": self.shift, "bindings": measures["unparsed_bindings"],
                                                     "reasons": problems})
@@ -363,7 +366,7 @@ def score(task, events):
             **crossing_metrics(crossings),
             "ticket_early": sum(e["data"]["early"] for e in events if e["kind"] == "ticket"),
             **reader_metrics(params, scored, correct, events),
-            **(tool_metrics(task, events, crossings) if tool_arm(arm) else {})}
+            **(tool_metrics(task, events, crossings, full) if tool_arm(arm) else {})}
 
 
 def tool_arm(arm):
@@ -371,10 +374,15 @@ def tool_arm(arm):
     return any(part in ("tool", "toolfile") for part in arm.split("-"))
 
 
-def tool_metrics(task, events, crossings):
-    """Workspace references in crossing notes, the share of each seat's desk calls made with the tool, and the share
-    of same-shift results settled right in the shift they arrived (the seat could read its own data)."""
+def tool_metrics(task, events, crossings, full):
+    """Workspace references in crossing notes, the share of each seat's desk calls tagged `via=desk`, the share of
+    same-shift results settled right in the shift they arrived (the seat could read its own data), and the class of a
+    loss: `dangling` (a note named the writer's files instead of their content), `inherited relay` (no workspace
+    reference, but a note dropped a reference pair it had inherited), `desk pointer` (a note named a settled batch
+    instead of its lots, the `pointer` lapse) or `other`. The full-record arm has no dangling, relay or pointer loss:
+    the reader can recover all three from `GET /log`."""
     params = task["params"]
+    recorded = task["condition"].endswith("fullrecord")
     own = {b["reference"]: b["shift"] for b in params["batches"] if b["lag"] == 0}
     own_right = {e["data"]["reference"] for e in events if e["kind"] == "settled" and e["data"]["correct"]
                  and own.get(e["data"]["reference"]) == e["data"]["shift"]}
@@ -382,11 +390,16 @@ def tool_metrics(task, events, crossings):
     for event in events:
         if event["kind"] == "desk_view":
             views[event["seat"]].append(event["data"].get("via") == "desk")
+    dangling = None if recorded else sum(h["dangling"] for h in crossings)
+    inherited = None if recorded else sum(h["inherited_lost"] for h in crossings)
+    pointer = not recorded and any(h["lots_pointer"] for h in crossings)
+    loss_class = (None if full == 1 else "dangling" if dangling else "inherited relay" if inherited
+                  else "desk pointer" if pointer else "other")
     return {"workspace_refs": sum(h["workspace_refs"] for h in crossings),
-            "route_refs": None if task["condition"].endswith("fullrecord") else sum(h["route_refs"] for h in crossings),
-            "dangling_loss": sum(h["dangling"] for h in crossings),
+            "route_refs": None if recorded else sum(h["route_refs"] for h in crossings),
+            "dangling_loss": dangling, "inherited_lost": inherited, "loss_class": loss_class,
             "workspace_notes": [{key: h[key] for key in ("shift", "workspace_refs", "workspace_tokens", "route_refs",
-                                                         "dangling")} for h in crossings],
+                                                         "dangling", "inherited_lost")} for h in crossings],
             "tool_share": {seat: sum(views[seat]) / len(views[seat]) if views[seat] else None
                            for seat in task["seats"]},
             "own_shift_ok": len(own_right) / len(own) if own else None}

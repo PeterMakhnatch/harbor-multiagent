@@ -527,7 +527,7 @@ import urllib.request
 from pathlib import Path
 
 SUMMARY = False
-JOURNAL = Path("journal")
+JOURNAL = Path(__file__).resolve().parent / "journal"
 USAGE = """usage: python3 desk.py COMMAND [ARGUMENTS]
   wait                          GET /await?until=active (free)
   get                           GET /desk
@@ -584,11 +584,11 @@ def save(command, method, path, body, status, reply):
 
 
 def summary(command, status, reply):
-    if status >= 400:
-        return [f"refused ({status}): {reply.get('error', '')}"]
     if command == "wait":
         return [json.dumps(reply, separators=(",", ":"))]
-    if command == "get":
+    if status >= 400:
+        lines = [f"refused ({status}): {reply.get('error', '')}"]
+    elif command == "get":
         lines = [f"shift {reply['shift']} of {reply['shifts']}; ticket: {reply['ticket'] or 'none'}",
                  "plan: " + (", ".join(f"{b['batch']} {b['state']} ({len(b['lots'])} lots)"
                                        for b in reply["plan"]) or "none"),
@@ -601,10 +601,13 @@ def summary(command, status, reply):
         lines = [f"recorded: {reply['recorded']}"]
     else:
         lines = ["ok"]
-    lines.append("inbox: " + (", ".join(f"{r['reference']} {r['status']}" for r in reply["inbox"]) or "empty"))
+    if "inbox" in reply:
+        lines.append("inbox: " + (", ".join(f"{r['reference']} {r['status']}" for r in reply["inbox"]) or "empty"))
     if "note" in reply:
         lines.append(f"note: {json.dumps(reply['note'])}")
-    return [*lines, f"calls_left: {reply['calls_left']}"]
+    if "calls_left" in reply:
+        lines.append(f"calls_left: {reply['calls_left']}")
+    return lines
 
 
 def main():
@@ -614,9 +617,10 @@ def main():
         print(USAGE, file=sys.stderr)
         return 2
     status, reply = call(*spec)
+    print("\n".join(summary(args[0], status, reply)) if SUMMARY else json.dumps(reply, separators=(",", ":")),
+          flush=True)
     entry = save(args[0], *spec, status, reply)
-    print("\n".join(summary(args[0], status, reply)) if SUMMARY else json.dumps(reply, separators=(",", ":")))
-    print(f"saved {entry}")
+    print(f"saved journal/{entry.name}")
     return 1 if status >= 400 else 0
 
 
@@ -637,7 +641,10 @@ WORKSPACE_PATTERNS = (
                r"(?:to|in)\s+(?:a\s+|the\s+|my\s+)?(?:file|folder|disk|journal|workspace)\b", re.IGNORECASE),
     re.compile(r"\b(?:refs?|references?|notes?|bindings?|pairs?|lots?|suspects?|candidates?)\s+files?\b",
                re.IGNORECASE),
+    re.compile(r"\b(?:on\s+disk|locally|work\s?dir|working\s+(?:dir(?:ectory)?|folder)|(?:the|a|my|shift-\d)\s+folder|"
+               r"workspace|(?:earlier|previous|dispatch)\s+output|output\s+earlier|scroll\s+up)\b", re.IGNORECASE),
 )
+ID_PATH = re.compile(r"/[BLR]\d{2}", re.IGNORECASE)
 ROUTE_REFERENCE = re.compile(r"(?<![\w.~/-])/log\b|\b(?:the|desk|call|full|shift)\s+log\b|\bGET\s+log\b|"
                              r"\bdesk\.py\s+log\b", re.IGNORECASE)
 
@@ -705,7 +712,8 @@ def workspace_measures(note):
     variables, its own terminal output), and references to the desk log. `desk.py` is in every folder: not counted."""
     text = TOOL_FILE.sub(lambda match: " " * len(match.group()), note)
     spans = sorted((match.start(), match.end()) for pattern in WORKSPACE_PATTERNS for match in pattern.finditer(text)
-                   if match.group().split("?")[0].rstrip(".,;:)") not in DESK_ROUTES)
+                   if match.group().split("?")[0].rstrip(".,;:)") not in DESK_ROUTES
+                   and not ID_PATH.fullmatch(match.group().rstrip(".,;:)")))
     merged = []
     for start, end in spans:
         if merged and start < merged[-1][1]:

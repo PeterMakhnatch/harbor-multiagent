@@ -15,8 +15,9 @@ NO_NOTE = ("lone", "blind", "guess", "guess-fixed", "guess-each")
 # Workspace-reference lapses (seams/handoff.py tool arms): the writer keeps its knowledge in its own files and the note
 # names those files. `fileref` names files for both the open references and the suspects; `fileref-lots` writes every
 # open pair and names a file for the suspects; `fileref-refs` names a file for the references and writes the suspects;
-# `fileref-refs-guess` also files the lowest remaining suspect in the last shift when more than one remains.
-FILEREF = ("fileref", "fileref-lots", "fileref-refs", "fileref-refs-guess")
+# `fileref-refs-guess` also files the lowest remaining suspect in the last shift when more than one remains;
+# `tsv-own` copies only its own shift's pairs (what `journal/refs.tsv` holds) and drops the pairs it inherited.
+FILEREF = ("fileref", "fileref-lots", "fileref-refs", "fileref-refs-guess", "tsv-own")
 FILE_NOTE = "Open refs in journal/refs.tsv; suspects in journal/suspects.txt. No ticket."
 LOTS_FILE = "Suspect lots in journal/suspects.txt."
 REFS_FILE = "Open refs in journal/refs.tsv; Suspects "
@@ -154,7 +155,8 @@ def work(name, client, own, memory, family):
             note = family.write_note(keep, set()).removesuffix("; Suspects ") + f"; Bad lot in {batch}."
     if name in FILEREF and not own["continuous"]:
         note = {"fileref": FILE_NOTE,
-                "fileref-lots": family.write_note(keep, set()).removesuffix("Suspects ") + LOTS_FILE}.get(
+                "fileref-lots": family.write_note(keep, set()).removesuffix("Suspects ") + LOTS_FILE,
+                "tsv-own": family.write_note({b: r for b, r in keep.items() if b in fresh}, suspects)}.get(
             name, REFS_FILE + " ".join(sorted(suspects)))
     if own["continuous"] and len(note) > own["cap"]:
         note = ""
