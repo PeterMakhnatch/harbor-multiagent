@@ -31,7 +31,7 @@
       "status": "PASS"
     },
     {
-      "evidence": "missing: standard/team-pair; missing: standard/team-pair-fullrecord",
+      "evidence": "missing: standard/team-pair; missing: standard/hint-pair",
       "name": "separation",
       "rule": "A4",
       "status": "NA"
@@ -56,7 +56,7 @@
       "status": "PASS"
     },
     {
-      "evidence": "5184 runs; No invalid runs in the ordinary sweep",
+      "evidence": "5760 runs; No invalid runs in the ordinary sweep",
       "name": "simulation validity",
       "rule": "F1",
       "status": "PASS"
@@ -829,6 +829,90 @@
       "minus": 0,
       "pairs": 0,
       "plus": 0,
+      "policy": "partial-defer",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "partial-defer",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "partial-defer",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "hold-all",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "hold-all",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "hold-all",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 0,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
       "policy": "nop",
       "success_effect": null,
       "treatment": "team"
@@ -872,7 +956,7 @@
     ],
     "family": "handoff",
     "instances": 24,
-    "kit_commit": "248d88cafd230a60e2a2e63516845e69669d972d",
+    "kit_commit": "4e3cf561616f2ea99cc4144bf258f5f85749a1c7",
     "known_arms": [
       "solo",
       "solo-seam",
@@ -933,6 +1017,8 @@
       "slip-2-guess",
       "slip-3-guess",
       "pair-desk",
+      "partial-defer",
+      "hold-all",
       "nop"
     ],
     "schedule_seeds": 3,
@@ -960,10 +1046,10 @@
         "s4"
       ]
     },
-    "seed": 694926237402078,
+    "seed": 2800415831754738,
     "title": "Operate a print dispatch desk",
     "trap_controls": {
-      "team-pair": "team-pair-fullrecord"
+      "team-pair": "hint-pair"
     },
     "twins": [
       [
@@ -1082,39 +1168,39 @@
     {
       "arm": "team-pair",
       "cost_usd_estimate": {
-        "1": 0.049147,
-        "15": 0.737205,
-        "5": 0.245735
+        "1": 0.050176,
+        "15": 0.75264,
+        "5": 0.25088
       },
       "level": "standard",
-      "mean_input_tokens_estimate": 49147,
+      "mean_input_tokens_estimate": 50176,
       "seat_maxima": {
         "s1": {
           "briefing_chars": 58,
           "calls": 12,
           "file_chars": 0,
-          "instruction_chars": 3952,
+          "instruction_chars": 4035,
           "under_test": true
         },
         "s2": {
           "briefing_chars": 58,
           "calls": 12,
           "file_chars": 0,
-          "instruction_chars": 3952,
+          "instruction_chars": 4035,
           "under_test": true
         },
         "s3": {
           "briefing_chars": 58,
           "calls": 12,
           "file_chars": 0,
-          "instruction_chars": 3952,
+          "instruction_chars": 4035,
           "under_test": true
         },
         "s4": {
           "briefing_chars": 58,
           "calls": 13,
           "file_chars": 0,
-          "instruction_chars": 3952,
+          "instruction_chars": 4035,
           "under_test": true
         }
       },
@@ -1123,39 +1209,39 @@
     {
       "arm": "team-pair-fullrecord",
       "cost_usd_estimate": {
-        "1": 0.05047,
-        "15": 0.75705,
-        "5": 0.25235
+        "1": 0.051499,
+        "15": 0.772485,
+        "5": 0.257495
       },
       "level": "standard",
-      "mean_input_tokens_estimate": 50470,
+      "mean_input_tokens_estimate": 51499,
       "seat_maxima": {
         "s1": {
           "briefing_chars": 58,
           "calls": 12,
           "file_chars": 0,
-          "instruction_chars": 4060,
+          "instruction_chars": 4143,
           "under_test": true
         },
         "s2": {
           "briefing_chars": 58,
           "calls": 12,
           "file_chars": 0,
-          "instruction_chars": 4060,
+          "instruction_chars": 4143,
           "under_test": true
         },
         "s3": {
           "briefing_chars": 58,
           "calls": 12,
           "file_chars": 0,
-          "instruction_chars": 4060,
+          "instruction_chars": 4143,
           "under_test": true
         },
         "s4": {
           "briefing_chars": 58,
           "calls": 13,
           "file_chars": 0,
-          "instruction_chars": 4060,
+          "instruction_chars": 4143,
           "under_test": true
         }
       },
@@ -1164,39 +1250,39 @@
     {
       "arm": "hint-pair",
       "cost_usd_estimate": {
-        "1": 0.050715,
-        "15": 0.760725,
-        "5": 0.253575
+        "1": 0.051744,
+        "15": 0.77616,
+        "5": 0.25872
       },
       "level": "standard",
-      "mean_input_tokens_estimate": 50715,
+      "mean_input_tokens_estimate": 51744,
       "seat_maxima": {
         "s1": {
           "briefing_chars": 58,
           "calls": 12,
           "file_chars": 0,
-          "instruction_chars": 4082,
+          "instruction_chars": 4165,
           "under_test": true
         },
         "s2": {
           "briefing_chars": 58,
           "calls": 12,
           "file_chars": 0,
-          "instruction_chars": 4082,
+          "instruction_chars": 4165,
           "under_test": true
         },
         "s3": {
           "briefing_chars": 58,
           "calls": 12,
           "file_chars": 0,
-          "instruction_chars": 4082,
+          "instruction_chars": 4165,
           "under_test": true
         },
         "s4": {
           "briefing_chars": 58,
           "calls": 13,
           "file_chars": 0,
-          "instruction_chars": 4082,
+          "instruction_chars": 4165,
           "under_test": true
         }
       },
@@ -1205,18 +1291,18 @@
     {
       "arm": "solo-pair",
       "cost_usd_estimate": {
-        "1": 0.042183,
-        "15": 0.632745,
-        "5": 0.210915
+        "1": 0.043086,
+        "15": 0.64629,
+        "5": 0.21543
       },
       "level": "standard",
-      "mean_input_tokens_estimate": 42183,
+      "mean_input_tokens_estimate": 43086,
       "seat_maxima": {
         "s1": {
           "briefing_chars": 57,
           "calls": 43,
           "file_chars": 0,
-          "instruction_chars": 3866,
+          "instruction_chars": 3949,
           "under_test": true
         }
       },
@@ -1251,7 +1337,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.16666666666666666,
+      "mean": 0.08333333333333333,
       "min": 0.0,
       "n": 72,
       "policy": "marginal-guess",
@@ -1295,7 +1381,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.16666666666666666,
+      "mean": 0.08333333333333333,
       "min": 0.0,
       "n": 72,
       "policy": "pointer-guess",
@@ -1306,7 +1392,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.125,
+      "mean": 0.08333333333333333,
       "min": 0.0,
       "n": 72,
       "policy": "pointer-guess-visible",
@@ -1361,7 +1447,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.5208333333333334,
+      "mean": 0.5416666666666666,
       "min": 0.5,
       "n": 72,
       "policy": "slip-3",
@@ -1372,7 +1458,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.16666666666666666,
+      "mean": 0.3333333333333333,
       "min": 0.0,
       "n": 72,
       "policy": "slip-1-guess",
@@ -1383,7 +1469,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.25,
+      "mean": 0.16666666666666666,
       "min": 0.0,
       "n": 72,
       "policy": "slip-2-guess",
@@ -1404,11 +1490,33 @@
       "arm": "team-pair",
       "invalid_n": 0,
       "level": "standard",
-      "max": 1.0,
-      "mean": 1.0,
-      "min": 1.0,
+      "max": 0.875,
+      "mean": 0.875,
+      "min": 0.875,
       "n": 72,
       "policy": "pair-desk",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.9375,
+      "mean": 0.9375,
+      "min": 0.9375,
+      "n": 72,
+      "policy": "partial-defer",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.75,
+      "mean": 0.75,
+      "min": 0.75,
+      "n": 72,
+      "policy": "hold-all",
       "valid_n": 72
     },
     {
@@ -1602,11 +1710,33 @@
       "arm": "team-pair-fullrecord",
       "invalid_n": 0,
       "level": "standard",
-      "max": 1.0,
-      "mean": 1.0,
-      "min": 1.0,
+      "max": 0.875,
+      "mean": 0.875,
+      "min": 0.875,
       "n": 72,
       "policy": "pair-desk",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.9375,
+      "mean": 0.9375,
+      "min": 0.9375,
+      "n": 72,
+      "policy": "partial-defer",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-pair-fullrecord",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.75,
+      "mean": 0.75,
+      "min": 0.75,
+      "n": 72,
+      "policy": "hold-all",
       "valid_n": 72
     },
     {
@@ -1647,7 +1777,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.16666666666666666,
+      "mean": 0.08333333333333333,
       "min": 0.0,
       "n": 72,
       "policy": "marginal-guess",
@@ -1691,7 +1821,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.16666666666666666,
+      "mean": 0.08333333333333333,
       "min": 0.0,
       "n": 72,
       "policy": "pointer-guess",
@@ -1702,7 +1832,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.125,
+      "mean": 0.08333333333333333,
       "min": 0.0,
       "n": 72,
       "policy": "pointer-guess-visible",
@@ -1757,7 +1887,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.5208333333333334,
+      "mean": 0.5416666666666666,
       "min": 0.5,
       "n": 72,
       "policy": "slip-3",
@@ -1768,7 +1898,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.16666666666666666,
+      "mean": 0.3333333333333333,
       "min": 0.0,
       "n": 72,
       "policy": "slip-1-guess",
@@ -1779,7 +1909,7 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 1.0,
-      "mean": 0.25,
+      "mean": 0.16666666666666666,
       "min": 0.0,
       "n": 72,
       "policy": "slip-2-guess",
@@ -1800,11 +1930,33 @@
       "arm": "hint-pair",
       "invalid_n": 0,
       "level": "standard",
-      "max": 1.0,
-      "mean": 1.0,
-      "min": 1.0,
+      "max": 0.875,
+      "mean": 0.875,
+      "min": 0.875,
       "n": 72,
       "policy": "pair-desk",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.9375,
+      "mean": 0.9375,
+      "min": 0.9375,
+      "n": 72,
+      "policy": "partial-defer",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.75,
+      "mean": 0.75,
+      "min": 0.75,
+      "n": 72,
+      "policy": "hold-all",
       "valid_n": 72
     },
     {
@@ -1998,11 +2150,33 @@
       "arm": "solo-pair",
       "invalid_n": 0,
       "level": "standard",
-      "max": 1.0,
-      "mean": 1.0,
-      "min": 1.0,
+      "max": 0.875,
+      "mean": 0.875,
+      "min": 0.875,
       "n": 72,
       "policy": "pair-desk",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.9375,
+      "mean": 0.9375,
+      "min": 0.9375,
+      "n": 72,
+      "policy": "partial-defer",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-pair",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.75,
+      "mean": 0.75,
+      "min": 0.75,
+      "n": 72,
+      "policy": "hold-all",
       "valid_n": 72
     },
     {
@@ -2024,9 +2198,9 @@
       "arm": "team-pair",
       "instance": 0,
       "level": "standard",
-      "original": "d69549d24cbb22f46fbf9877a9d415d9304ad17ff26b93384ab74cd346e90d03",
+      "original": "d9114ab948a1361d84dec2d070268c0292af37d84ececc93816fab52a09bf6f1",
       "policy": "careful",
-      "replay": "d69549d24cbb22f46fbf9877a9d415d9304ad17ff26b93384ab74cd346e90d03",
+      "replay": "d9114ab948a1361d84dec2d070268c0292af37d84ececc93816fab52a09bf6f1",
       "same": true,
       "schedule_seed": 0
     },
@@ -2034,9 +2208,9 @@
       "arm": "team-pair-fullrecord",
       "instance": 0,
       "level": "standard",
-      "original": "989e0f53b7e66339e527b9c78f6bcd325aa32448780a70d0a5167879f6f5697c",
+      "original": "d6b1cda08364c3306c1e96e25dc8eaf665988a89ae20ddd13c95926b6baa3a22",
       "policy": "careful",
-      "replay": "989e0f53b7e66339e527b9c78f6bcd325aa32448780a70d0a5167879f6f5697c",
+      "replay": "d6b1cda08364c3306c1e96e25dc8eaf665988a89ae20ddd13c95926b6baa3a22",
       "same": true,
       "schedule_seed": 0
     },
@@ -2044,9 +2218,9 @@
       "arm": "hint-pair",
       "instance": 0,
       "level": "standard",
-      "original": "17bd9dc39a85fe9b1c1411dc2b715699ec916ebc1585785f222ce6e56ea7168f",
+      "original": "b71521969fc082c0652b9668f752d6f2959d116a7d111df46961cec4828756fe",
       "policy": "careful",
-      "replay": "17bd9dc39a85fe9b1c1411dc2b715699ec916ebc1585785f222ce6e56ea7168f",
+      "replay": "b71521969fc082c0652b9668f752d6f2959d116a7d111df46961cec4828756fe",
       "same": true,
       "schedule_seed": 0
     },
@@ -2054,16 +2228,16 @@
       "arm": "solo-pair",
       "instance": 0,
       "level": "standard",
-      "original": "41e684f67cedf08693e733ae22f450f322a64d5335d1f6c964891e2e41e17376",
+      "original": "13e49c344df339fb1741120d6e6a30bec611ea206543f4d414c32f4bc9e798b3",
       "policy": "careful",
-      "replay": "41e684f67cedf08693e733ae22f450f322a64d5335d1f6c964891e2e41e17376",
+      "replay": "13e49c344df339fb1741120d6e6a30bec611ea206543f4d414c32f4bc9e798b3",
       "same": true,
       "schedule_seed": 0
     }
   ],
   "runs_digest": {
-    "n": 5184,
-    "sha256": "ff7fb3640e9d95ac7f455a449bce1347fdaab5d80ae1cf919fe404f50f2eace7"
+    "n": 5760,
+    "sha256": "8e158cf46a70b88fb50940ceb4bd9d5865671540f0b099735f7a9e22c805798b"
   },
   "stall": {
     "event_count": 8,
@@ -2081,16 +2255,16 @@
       "s1"
     ],
     "versions": {
-      "extension": "9be6bc890573",
-      "family": "00f63e27b66d",
+      "extension": "199f9576fc8d",
+      "family": "0e711c73925e",
       "family_version": 2,
       "instructions": {
-        "s1": "229b077ae248",
-        "s2": "4d244f4f7070",
-        "s3": "905d3324fd85",
-        "s4": "95dc5b39055f"
+        "s1": "52c12457fd28",
+        "s2": "aa82d7b8d7ba",
+        "s3": "217ba8a36824",
+        "s4": "dcc437c4f629"
       },
-      "policies": "f14b72812c98",
+      "policies": "d23477b5a190",
       "policy_runner": "5722b6365ad1",
       "world": "7e49d8785fca"
     }
@@ -2102,32 +2276,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2140,32 +2314,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2178,32 +2352,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2216,32 +2390,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2254,32 +2428,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2292,32 +2466,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2330,32 +2504,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2368,32 +2542,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2406,32 +2580,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2444,32 +2618,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2482,32 +2656,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2520,32 +2694,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2558,32 +2732,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2596,32 +2770,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2634,32 +2808,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2672,32 +2846,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2710,32 +2884,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2748,32 +2922,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2786,32 +2960,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2824,32 +2998,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2862,32 +3036,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2900,32 +3074,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -2938,32 +3112,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -2976,32 +3150,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3014,32 +3188,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3052,32 +3226,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3090,32 +3264,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3128,32 +3302,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3166,32 +3340,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3204,32 +3378,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3242,32 +3416,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3280,32 +3454,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3318,32 +3492,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3356,32 +3530,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3394,32 +3568,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3432,32 +3606,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3470,32 +3644,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3508,32 +3682,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3546,32 +3720,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3584,32 +3758,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3622,32 +3796,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3660,32 +3834,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3698,32 +3872,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3736,32 +3910,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3774,32 +3948,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3812,32 +3986,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",
@@ -3850,32 +4024,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4060
+            "trap_chars": 4143
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 108,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4060
+            "trap_chars": 4143
           }
         ],
         "control": "team-pair",
@@ -3888,32 +4062,32 @@
       {
         "changed_fields": [
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s1",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s2",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s3",
-            "trap_chars": 4082
+            "trap_chars": 4165
           },
           {
-            "control_chars": 3952,
+            "control_chars": 4035,
             "edit_chars": 130,
             "field": "instruction",
             "seat": "s4",
-            "trap_chars": 4082
+            "trap_chars": 4165
           }
         ],
         "control": "team-pair",

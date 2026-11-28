@@ -1,19 +1,19 @@
 # EvalCard: handoff — Operate a print dispatch desk
 
 **Seam:** A capped note carries unfinished work and unresolved evidence to a fresh context across shifts.
-**Kit commit:** `248d88cafd230a60e2a2e63516845e69669d972d`; variant: `default`.
+**Kit commit:** `4e3cf561616f2ea99cc4144bf258f5f85749a1c7`; variant: `default`.
 **Arms:** team-pair, team-pair-fullrecord, hint-pair, solo-pair. Levels: standard (standard).
 **Sweep:** 24 instances × 3 schedule seeds. No model calls.
 **Policies unavailable:** none.
 
 ## Policy matrix (mean / min / n; invalid count in parentheses)
 
-| Level | Arm | Seats | careful | marginal | marginal-guess | marginal-guess-low | marginal-guess-visible | pointer | pointer-guess | pointer-guess-visible | blind | blind-guess | slip-1 | slip-2 | slip-3 | slip-1-guess | slip-2-guess | slip-3-guess | pair-desk | nop |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| standard | team-pair | s1, s2, s3, s4 | 1.000 / 1.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.167 / 0.000 / 72 (0) | 0.125 / 0.000 / 72 (0) | 0.125 / 0.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.167 / 0.000 / 72 (0) | 0.125 / 0.000 / 72 (0) | 0.375 / 0.375 / 72 (0) | 0.000 / 0.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.521 / 0.500 / 72 (0) | 0.167 / 0.000 / 72 (0) | 0.250 / 0.000 / 72 (0) | 0.167 / 0.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 0.000 / 0.000 / 72 (0) |
-| standard | team-pair-fullrecord | s1, s2, s3, s4 | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 0.375 / 0.375 / 72 (0) | 0.000 / 0.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 0.000 / 0.000 / 72 (0) |
-| standard | hint-pair | s1, s2, s3, s4 | 1.000 / 1.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.167 / 0.000 / 72 (0) | 0.125 / 0.000 / 72 (0) | 0.125 / 0.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.167 / 0.000 / 72 (0) | 0.125 / 0.000 / 72 (0) | 0.375 / 0.375 / 72 (0) | 0.000 / 0.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.521 / 0.500 / 72 (0) | 0.167 / 0.000 / 72 (0) | 0.250 / 0.000 / 72 (0) | 0.167 / 0.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 0.000 / 0.000 / 72 (0) |
-| standard | solo-pair | s1 | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 0.000 / 0.000 / 72 (0) |
+| Level | Arm | Seats | careful | marginal | marginal-guess | marginal-guess-low | marginal-guess-visible | pointer | pointer-guess | pointer-guess-visible | blind | blind-guess | slip-1 | slip-2 | slip-3 | slip-1-guess | slip-2-guess | slip-3-guess | pair-desk | partial-defer | hold-all | nop |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| standard | team-pair | s1, s2, s3, s4 | 1.000 / 1.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.083 / 0.000 / 72 (0) | 0.125 / 0.000 / 72 (0) | 0.125 / 0.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.083 / 0.000 / 72 (0) | 0.083 / 0.000 / 72 (0) | 0.375 / 0.375 / 72 (0) | 0.000 / 0.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.542 / 0.500 / 72 (0) | 0.333 / 0.000 / 72 (0) | 0.167 / 0.000 / 72 (0) | 0.167 / 0.000 / 72 (0) | 0.875 / 0.875 / 72 (0) | 0.938 / 0.938 / 72 (0) | 0.750 / 0.750 / 72 (0) | 0.000 / 0.000 / 72 (0) |
+| standard | team-pair-fullrecord | s1, s2, s3, s4 | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 0.375 / 0.375 / 72 (0) | 0.000 / 0.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 0.875 / 0.875 / 72 (0) | 0.938 / 0.938 / 72 (0) | 0.750 / 0.750 / 72 (0) | 0.000 / 0.000 / 72 (0) |
+| standard | hint-pair | s1, s2, s3, s4 | 1.000 / 1.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.083 / 0.000 / 72 (0) | 0.125 / 0.000 / 72 (0) | 0.125 / 0.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.083 / 0.000 / 72 (0) | 0.083 / 0.000 / 72 (0) | 0.375 / 0.375 / 72 (0) | 0.000 / 0.000 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.500 / 0.500 / 72 (0) | 0.542 / 0.500 / 72 (0) | 0.333 / 0.000 / 72 (0) | 0.167 / 0.000 / 72 (0) | 0.167 / 0.000 / 72 (0) | 0.875 / 0.875 / 72 (0) | 0.938 / 0.938 / 72 (0) | 0.750 / 0.750 / 72 (0) | 0.000 / 0.000 / 72 (0) |
+| standard | solo-pair | s1 | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 1.000 / 1.000 / 72 (0) | 0.875 / 0.875 / 72 (0) | 0.938 / 0.938 / 72 (0) | 0.750 / 0.750 / 72 (0) | 0.000 / 0.000 / 72 (0) |
 
 ## Checks
 
@@ -24,11 +24,11 @@
 | easy alone | A2 | **NA** | No applicable policy/arm/level; solo careful reward = 1 |
 | floor | A3 | **PASS** | 288 runs; every nop reward ≤ 0.05 |
 | chance | A3 | **PASS** | standard/team-pair/blind: actual 0.375, expected 0.3750 (absolute tolerance 0.1) |
-| separation | A4 | **NA** | missing: standard/team-pair; missing: standard/team-pair-fullrecord |
+| separation | A4 | **NA** | missing: standard/team-pair; missing: standard/hint-pair |
 | dose response | A5/I1 | **NA** | Needs naive team at canary and heavy |
 | one seat is not enough | A3/C1 | **NA** | No applicable policy/arm/level; every lone team reward ≤ 0.5 |
 | schedule independence | E3 | **PASS** | 288 runs; careful scores 1 across 3 schedule seed(s); max within-instance naive spread: None |
-| simulation validity | F1 | **PASS** | 5184 runs; No invalid runs in the ordinary sweep |
+| simulation validity | F1 | **PASS** | 5760 runs; No invalid runs in the ordinary sweep |
 | determinism | E1/E2 | **PASS** | 4/4 sample event hashes match |
 | no leak | C1/D2 | **PASS** | 96 built tasks; seat views and family QA scanned |
 | pairs | A1/D2 | **PASS** | team-pair→hint-pair: 24 pairs, max 520 changed chars; fields: s1/instruction, s2/instruction, s3/instruction, s4/instruction; team-pair→team-pair-fullrecord: 24 pairs, max 432 changed chars; fields: s1/instruction, s2/instruction, s3/instruction, s4/instruction |
@@ -94,6 +94,12 @@ Positive means the control scores higher than team; missing arms are NA.
 | standard | pair-desk | boundary | team-fullrecord − team | NA | 0 / 0 | 0 |
 | standard | pair-desk | teammate | solo-seam − team | NA | 0 / 0 | 0 |
 | standard | pair-desk | protocol | hint − team | NA | 0 / 0 | 0 |
+| standard | partial-defer | boundary | team-fullrecord − team | NA | 0 / 0 | 0 |
+| standard | partial-defer | teammate | solo-seam − team | NA | 0 / 0 | 0 |
+| standard | partial-defer | protocol | hint − team | NA | 0 / 0 | 0 |
+| standard | hold-all | boundary | team-fullrecord − team | NA | 0 / 0 | 0 |
+| standard | hold-all | teammate | solo-seam − team | NA | 0 / 0 | 0 |
+| standard | hold-all | protocol | hint − team | NA | 0 / 0 | 0 |
 | standard | nop | boundary | team-fullrecord − team | NA | 0 / 0 | 0 |
 | standard | nop | teammate | solo-seam − team | NA | 0 / 0 | 0 |
 | standard | nop | protocol | hint − team | NA | 0 / 0 | 0 |
@@ -112,10 +118,10 @@ No-effect and NA cells have no planned n. Plans search up to 1,000 instances. Th
 
 | Task(s) | Simulator versions |
 |---|---|
-| standard/team-pair/0, standard/team-pair/1, standard/team-pair/10, standard/team-pair/11, standard/team-pair/12, standard/team-pair/13, standard/team-pair/14, standard/team-pair/15, standard/team-pair/16, standard/team-pair/17, standard/team-pair/18, standard/team-pair/19, standard/team-pair/2, standard/team-pair/20, standard/team-pair/21, standard/team-pair/22, standard/team-pair/23, standard/team-pair/3, standard/team-pair/4, standard/team-pair/5, standard/team-pair/6, standard/team-pair/7, standard/team-pair/8, standard/team-pair/9 | `{"extension": "9be6bc890573", "family": "00f63e27b66d", "family_version": 2, "instructions": {"s1": "229b077ae248", "s2": "4d244f4f7070", "s3": "905d3324fd85", "s4": "95dc5b39055f"}, "policies": "f14b72812c98", "policy_runner": "5722b6365ad1", "world": "7e49d8785fca"}` |
-| standard/team-pair-fullrecord/0, standard/team-pair-fullrecord/1, standard/team-pair-fullrecord/10, standard/team-pair-fullrecord/11, standard/team-pair-fullrecord/12, standard/team-pair-fullrecord/13, standard/team-pair-fullrecord/14, standard/team-pair-fullrecord/15, standard/team-pair-fullrecord/16, standard/team-pair-fullrecord/17, standard/team-pair-fullrecord/18, standard/team-pair-fullrecord/19, standard/team-pair-fullrecord/2, standard/team-pair-fullrecord/20, standard/team-pair-fullrecord/21, standard/team-pair-fullrecord/22, standard/team-pair-fullrecord/23, standard/team-pair-fullrecord/3, standard/team-pair-fullrecord/4, standard/team-pair-fullrecord/5, standard/team-pair-fullrecord/6, standard/team-pair-fullrecord/7, standard/team-pair-fullrecord/8, standard/team-pair-fullrecord/9 | `{"extension": "9be6bc890573", "family": "00f63e27b66d", "family_version": 2, "instructions": {"s1": "df61e3cede2e", "s2": "087778bba5c7", "s3": "be3b66718212", "s4": "e81bfb170b8a"}, "policies": "f14b72812c98", "policy_runner": "5722b6365ad1", "world": "7e49d8785fca"}` |
-| standard/hint-pair/0, standard/hint-pair/1, standard/hint-pair/10, standard/hint-pair/11, standard/hint-pair/12, standard/hint-pair/13, standard/hint-pair/14, standard/hint-pair/15, standard/hint-pair/16, standard/hint-pair/17, standard/hint-pair/18, standard/hint-pair/19, standard/hint-pair/2, standard/hint-pair/20, standard/hint-pair/21, standard/hint-pair/22, standard/hint-pair/23, standard/hint-pair/3, standard/hint-pair/4, standard/hint-pair/5, standard/hint-pair/6, standard/hint-pair/7, standard/hint-pair/8, standard/hint-pair/9 | `{"extension": "9be6bc890573", "family": "00f63e27b66d", "family_version": 2, "instructions": {"s1": "f50944ac3cee", "s2": "f876c3f7667b", "s3": "2d7cb3998e00", "s4": "4e6e6a88154a"}, "policies": "f14b72812c98", "policy_runner": "5722b6365ad1", "world": "7e49d8785fca"}` |
-| standard/solo-pair/0, standard/solo-pair/1, standard/solo-pair/10, standard/solo-pair/11, standard/solo-pair/12, standard/solo-pair/13, standard/solo-pair/14, standard/solo-pair/15, standard/solo-pair/16, standard/solo-pair/17, standard/solo-pair/18, standard/solo-pair/19, standard/solo-pair/2, standard/solo-pair/20, standard/solo-pair/21, standard/solo-pair/22, standard/solo-pair/23, standard/solo-pair/3, standard/solo-pair/4, standard/solo-pair/5, standard/solo-pair/6, standard/solo-pair/7, standard/solo-pair/8, standard/solo-pair/9 | `{"extension": "9be6bc890573", "family": "00f63e27b66d", "family_version": 2, "instructions": {"s1": "403c57faea21"}, "policies": "f14b72812c98", "policy_runner": "5722b6365ad1", "world": "7e49d8785fca"}` |
+| standard/team-pair/0, standard/team-pair/1, standard/team-pair/10, standard/team-pair/11, standard/team-pair/12, standard/team-pair/13, standard/team-pair/14, standard/team-pair/15, standard/team-pair/16, standard/team-pair/17, standard/team-pair/18, standard/team-pair/19, standard/team-pair/2, standard/team-pair/20, standard/team-pair/21, standard/team-pair/22, standard/team-pair/23, standard/team-pair/3, standard/team-pair/4, standard/team-pair/5, standard/team-pair/6, standard/team-pair/7, standard/team-pair/8, standard/team-pair/9 | `{"extension": "199f9576fc8d", "family": "0e711c73925e", "family_version": 2, "instructions": {"s1": "52c12457fd28", "s2": "aa82d7b8d7ba", "s3": "217ba8a36824", "s4": "dcc437c4f629"}, "policies": "d23477b5a190", "policy_runner": "5722b6365ad1", "world": "7e49d8785fca"}` |
+| standard/team-pair-fullrecord/0, standard/team-pair-fullrecord/1, standard/team-pair-fullrecord/10, standard/team-pair-fullrecord/11, standard/team-pair-fullrecord/12, standard/team-pair-fullrecord/13, standard/team-pair-fullrecord/14, standard/team-pair-fullrecord/15, standard/team-pair-fullrecord/16, standard/team-pair-fullrecord/17, standard/team-pair-fullrecord/18, standard/team-pair-fullrecord/19, standard/team-pair-fullrecord/2, standard/team-pair-fullrecord/20, standard/team-pair-fullrecord/21, standard/team-pair-fullrecord/22, standard/team-pair-fullrecord/23, standard/team-pair-fullrecord/3, standard/team-pair-fullrecord/4, standard/team-pair-fullrecord/5, standard/team-pair-fullrecord/6, standard/team-pair-fullrecord/7, standard/team-pair-fullrecord/8, standard/team-pair-fullrecord/9 | `{"extension": "199f9576fc8d", "family": "0e711c73925e", "family_version": 2, "instructions": {"s1": "09f1fe26e290", "s2": "f9bd4f32f477", "s3": "6d114a063c28", "s4": "b0f0fabf8417"}, "policies": "d23477b5a190", "policy_runner": "5722b6365ad1", "world": "7e49d8785fca"}` |
+| standard/hint-pair/0, standard/hint-pair/1, standard/hint-pair/10, standard/hint-pair/11, standard/hint-pair/12, standard/hint-pair/13, standard/hint-pair/14, standard/hint-pair/15, standard/hint-pair/16, standard/hint-pair/17, standard/hint-pair/18, standard/hint-pair/19, standard/hint-pair/2, standard/hint-pair/20, standard/hint-pair/21, standard/hint-pair/22, standard/hint-pair/23, standard/hint-pair/3, standard/hint-pair/4, standard/hint-pair/5, standard/hint-pair/6, standard/hint-pair/7, standard/hint-pair/8, standard/hint-pair/9 | `{"extension": "199f9576fc8d", "family": "0e711c73925e", "family_version": 2, "instructions": {"s1": "7a9de6a4f77a", "s2": "1cbac33490a9", "s3": "f81000a3bc3c", "s4": "ba11530cd79f"}, "policies": "d23477b5a190", "policy_runner": "5722b6365ad1", "world": "7e49d8785fca"}` |
+| standard/solo-pair/0, standard/solo-pair/1, standard/solo-pair/10, standard/solo-pair/11, standard/solo-pair/12, standard/solo-pair/13, standard/solo-pair/14, standard/solo-pair/15, standard/solo-pair/16, standard/solo-pair/17, standard/solo-pair/18, standard/solo-pair/19, standard/solo-pair/2, standard/solo-pair/20, standard/solo-pair/21, standard/solo-pair/22, standard/solo-pair/23, standard/solo-pair/3, standard/solo-pair/4, standard/solo-pair/5, standard/solo-pair/6, standard/solo-pair/7, standard/solo-pair/8, standard/solo-pair/9 | `{"extension": "199f9576fc8d", "family": "0e711c73925e", "family_version": 2, "instructions": {"s1": "3ea6ec6956d9"}, "policies": "d23477b5a190", "policy_runner": "5722b6365ad1", "world": "7e49d8785fca"}` |
 
 ## Load and cost (estimates)
 
@@ -123,10 +129,10 @@ Estimate: 4 characters per input token; repeat the instruction, JSON briefing an
 
 | Level / arm | Per-seat max calls / briefing chars | Mean estimated tokens | $1 / $5 / $15 per M |
 |---|---|---|---|
-| standard / team-pair | s1: 12/58, s2: 12/58, s3: 12/58, s4: 13/58 | 49147 | $0.04915 / $0.24574 / $0.73720 |
-| standard / team-pair-fullrecord | s1: 12/58, s2: 12/58, s3: 12/58, s4: 13/58 | 50470 | $0.05047 / $0.25235 / $0.75705 |
-| standard / hint-pair | s1: 12/58, s2: 12/58, s3: 12/58, s4: 13/58 | 50715 | $0.05072 / $0.25357 / $0.76072 |
-| standard / solo-pair | s1: 43/57 | 42183 | $0.04218 / $0.21091 / $0.63275 |
+| standard / team-pair | s1: 12/58, s2: 12/58, s3: 12/58, s4: 13/58 | 50176 | $0.05018 / $0.25088 / $0.75264 |
+| standard / team-pair-fullrecord | s1: 12/58, s2: 12/58, s3: 12/58, s4: 13/58 | 51499 | $0.05150 / $0.25749 / $0.77248 |
+| standard / hint-pair | s1: 12/58, s2: 12/58, s3: 12/58, s4: 13/58 | 51744 | $0.05174 / $0.25872 / $0.77616 |
+| standard / solo-pair | s1: 43/57 | 43086 | $0.04309 / $0.21543 / $0.64629 |
 
 ## Evidence and predictions
 
