@@ -178,9 +178,10 @@ def play(name, client, own, family):
 # The `views` arms. A seat learns its own desk, its lot table and the store's labels only from its own replies.
 # `careful` previews the store screen before it writes for a store shift and names the lots as that screen does;
 # `own-ids` names them as its own desk does; `own-ids-relay` also copies inherited lot IDs that it cannot map;
-# `swap-1` translates but gives one suspect the bin of a cleared lot.
-VIEWS_ONLY = ("own-ids", "own-ids-relay", "swap-1")
-UNTRANSLATED = ("own-ids", "own-ids-relay")
+# `swap-1` translates but gives one suspect the bin of a cleared lot; `own-ids-guess` writes like `own-ids`, and its
+# store seat guesses a ticket among the lots that its own results leave (the play of the clarity review's run 804).
+VIEWS_ONLY = ("own-ids", "own-ids-relay", "swap-1", "own-ids-guess")
+UNTRANSLATED = ("own-ids", "own-ids-relay", "own-ids-guess")
 
 
 class ViewsSight:
@@ -296,4 +297,33 @@ def views_play(name, client, own, family):
     shift = own["shift"]
     if name not in (*UNTRANSLATED, *NO_NOTE) and shift < own["shifts"] and own["desks"][shift] == "store":
         check(*(yield from sight.get("/screen?desk=store")))
+    if name == "own-ids-guess" and own["desks"][shift - 1] == "store":
+        yield from views_guess(sight, family)
+        return
     yield from work(name, sight, own, None, ViewsFamily(family, sight, name, own))
+
+
+def views_guess(client, family):
+    """A store seat that settles from the note's pairs, then files a guess among its own possible lots."""
+    desk = check(*(yield from client.get("/desk")))
+    bindings, _ = family.read_bindings(desk["note"], {b["batch"] for b in desk["open"]})
+    planned = [b["batch"] for b in desk["plan"] if b["state"] == "planned"]
+    for batch in planned:
+        check(*(yield from client.post("/print", {"batch": batch})))
+    if planned:
+        bindings.update(check(*(yield from client.post("/dispatch", {"batches": planned})))["references"])
+        desk = check(*(yield from client.get("/desk")))
+    lots = {b["batch"]: b["lots"] for b in desk["plan"] + desk["open"]}
+    by_ref = {ref: batch for batch, ref in bindings.items() if batch in lots}
+    possible, items = set(desk["lots"]), []
+    for result in desk["inbox"]:
+        batch = by_ref.get(result["reference"])
+        if batch is not None:
+            possible = family.narrow(possible, lots[batch], result["status"])
+            items.append(settlement(result["reference"], batch, result["status"]))
+    if items:
+        check(*(yield from client.post("/settle", {"items": items})))
+    if possible and desk["ticket"] is None and desk["shift"] == desk["shifts"]:
+        check(*(yield from client.post("/ticket", {"lot": shuffled(possible, f"guess:{desk['shift']}")[0]})))
+    check(*(yield from client.post("/close", {})))
+    check(*(yield from client.post("/handover", {"note": ""})))

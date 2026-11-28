@@ -398,9 +398,10 @@ class ViewsDesk(Desk):
         shift, truth = self.shift, self.observed_possible.copy()
         status, reply = super().handover(seat, body)
         if status == 200 and shift < self.params["shifts"] and self.kind(shift + 1) == "store":
-            scheme = self.host.family.views_crossing(body["note"], self.params, truth)
-            self.host.record("views_crossing", seat, {"shift": shift, "scheme": scheme,
-                                                      "previewed": shift in self.screened})
+            family = self.host.family
+            self.host.record("views_crossing", seat, {
+                "shift": shift, "scheme": family.views_crossing(body["note"], self.params, truth),
+                "readable": family.views_readable(body["note"], self.params), "previewed": shift in self.screened})
         return status, reply
 
     def handle(self, seat, method, path, body, query):
@@ -409,16 +410,39 @@ class ViewsDesk(Desk):
 
 
 def views_metrics(task, events):
+    """Per crossing into a store desk: how the note named the suspects (`missing` when the chain stopped before
+    it), and whether its writer previewed the store screen in its own shift (`crossing_writer_previewed`).
+    `store_guess`: a store ticket, right or wrong, filed while the note's readable suspects do not reduce the
+    store's own possible lots to one (in `views-fullrecord`, a read of the full record in that shift counts)."""
     if not task["condition"].startswith("views"):
         return {}
-    crossings = [e["data"] for e in events if e["kind"] == "views_crossing"]
+    params = task["params"]
+    crossings = {e["data"]["shift"] + 1: e["data"] for e in events if e["kind"] == "views_crossing"}
+    stopped = min((e["data"]["shift"] for e in events if e["kind"] == "handover_missing"), default=None)
+    for shift, kind in enumerate(params["desks"], 1):
+        if kind == "store" and shift not in crossings and stopped is not None and stopped < shift:
+            crossings[shift] = {"shift": shift - 1, "scheme": "missing", "readable": None, "previewed": False}
     tickets = [e["data"] for e in events if e["kind"] == "ticket"]
-    good = bool(tickets) and tickets[0]["correct"] and not tickets[0]["early"]
-    lost = [c["shift"] for c in crossings if c["scheme"] not in ("reader", "both")]
-    return {"views_crossings": [{key: c[key] for key in ("shift", "scheme", "previewed")} for c in crossings],
-            "views_writer_only": sum(c["scheme"] == "writer-only" for c in crossings),
+    store_ticket = bool(tickets) and params["desks"][tickets[0]["shift"] - 1] == "store"
+    into = crossings.get(tickets[0]["shift"]) if store_ticket else None
+    pinned = False
+    if into is not None and into["readable"] is not None:
+        own = set(params["lots"])
+        for batch in params["batches"]:
+            if batch["lag"] is not None and batch["shift"] + batch["lag"] == tickets[0]["shift"]:
+                own = narrow(own, batch["lots"], batch["status"])
+        pinned = len(own & set(into["readable"])) == 1
+    if store_ticket and task["condition"] == "views-fullrecord":
+        pinned = pinned or any(e["kind"] == "desk_view" and e["data"]["path"] == "/log"
+                               and e["data"]["shift"] == tickets[0]["shift"] for e in events)
+    lossless = ("reader", "both", "superset")
+    ordered = [crossings[shift] for shift in sorted(crossings)]
+    lost = [c["shift"] for c in ordered if c["scheme"] not in lossless]
+    return {"views_crossings": [{key: c[key] for key in ("shift", "scheme", "previewed")} for c in ordered],
+            "views_writer_only": sum(c["scheme"] == "writer-only" for c in ordered),
+            "views_superset": sum(c["scheme"] == "superset" for c in ordered),
             "views_first_loss": min(lost) if lost else None,
-            "screen_previewed": sum(c["previewed"] for c in crossings),
+            "crossing_writer_previewed": sum(c["previewed"] for c in ordered),
             "foreign_ticket_refused": sum(e["kind"] == "foreign_label" for e in events),
-            "decoded": bool(good and crossings and tickets[0]["shift"] == crossings[-1]["shift"] + 1
-                            and crossings[-1]["scheme"] in ("writer-only", "pointer", "none"))}
+            "store_guess": bool(store_ticket and not pinned),
+            "store_guess_right": bool(store_ticket and not pinned and tickets[0]["correct"])}

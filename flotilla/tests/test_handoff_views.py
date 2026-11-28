@@ -133,7 +133,7 @@ def test_views_policy_matrix(dose, tmp_path):
                         if policy in ("own-ids", "own-ids-relay"):
                             assert (
                                 score["views_writer_only"] == len(stores)
-                                and not score["decoded"]
+                                and not score["store_guess"]
                             )
                     elif arm == "views-same" and policy in (
                         "careful",
@@ -142,10 +142,11 @@ def test_views_policy_matrix(dose, tmp_path):
                     ):
                         assert schemes == {"reader"}
                     previewed = policy in ("careful", "pointer", "swap-1")
-                    assert score["screen_previewed"] == (
+                    assert score["crossing_writer_previewed"] == (
                         len(stores) if previewed else 0
                     )
                     assert score["foreign_ticket_refused"] == 0
+                    assert not score["store_guess"] and not score["store_guess_right"]
                     if policy == "careful":
                         assert score["views_first_loss"] is None
                         # The base reader counts lot IDs only: a note in shelf bins is a loss to it.
@@ -375,23 +376,91 @@ def test_views_bins_do_not_predict_the_bad_lot():
         assert base == FAMILY.make_case(
             random.Random(f"handoff:{SEED}:{instance}:standard"), "standard", False
         )
-        bins, bad = layout["bins"], base["bad"]
+        case = layout["case"]
+        hits["redrawn"] += case is not base
+        bins, bad = layout["bins"], case["bad"]
         label = bins[bad]
         places[label] += 1
-        rank = base["lots"].index(bad)
+        rank = case["lots"].index(bad)
         hits["rank"] += label == FAMILY.SHELF[rank]
         hits["first"] += label == FAMILY.SHELF[0]
         hits["last"] += label == FAMILY.SHELF[-1]
         hits["digit"] += label[1] == str(int(bad[1:]) % 4 + 1)
         hits["modal"] += label == "C1"
         params = FAMILY.arm_case(inst, "views")
+        assert params["bad"] == bad and params["bins"] == bins
         for shift, kind in enumerate(params["desks"], 1):
             if kind == "store":
-                own = [b for b in base["batches"] if FAMILY.arrival(b) == shift]
-                assert len(FAMILY.candidates(base["lots"], own)) >= 2
+                assert len(FAMILY.views_own(params, shift)) >= FAMILY.VIEWS_MIN_OWN
     chance = count / 32
     for name in ("rank", "first", "last", "modal"):
         assert hits[name] <= 2.5 * chance, (name, hits)
     assert hits["digit"] <= 2.5 * count / 4
     assert len(places) == 32 and max(places.values()) <= 3 * chance
     print(f"\nguess hits over {count} instances (chance {chance:.1f}): {dict(hits)}")
+
+
+@pytest.mark.parametrize("dose", ("canary", "standard"))
+def test_views_store_guess_does_not_pay(dose, tmp_path):
+    """Clarity review run 804: an `own-ids` note, then a store seat that guesses among its own possible lots.
+    With 3 or more such lots the guess is worth less than abstaining (0.5), and every such ticket is a
+    `store_guess`, whether right or wrong, after a `writer-only` crossing (a writer loss)."""
+    count = 24
+    paths = SIM.BUILD.build(
+        "handoff",
+        list(range(count)),
+        FAMILY.DOSES[dose],
+        dose,
+        SEED,
+        ("views",),
+        tmp_path,
+    )
+    rewards = []
+    for path in paths:
+        task = json.loads((path / "environment/task.json").read_text())
+        store = task["params"]["shifts"]
+        assert len(FAMILY.views_own(task["params"], store)) >= FAMILY.VIEWS_MIN_OWN
+        run = SIM.simulate_built(path, "own-ids-guess", 0)
+        score = run["score"]
+        assert run["invalid"] is None and score["reconciled"] == score["total_results"]
+        assert (
+            score["views_writer_only"] == 1 and score["views_first_loss"] == store - 1
+        )
+        assert run["reward"] in (0.0, 1.0)
+        assert score["store_guess"] and score["store_guess_right"] == (
+            run["reward"] == 1.0
+        )
+        rewards.append(run["reward"])
+    assert 0 < statistics.mean(rewards) < 0.5, rewards
+    print(
+        f"\n{dose}: guessing store mean reward {statistics.mean(rewards):.3f} over {count}"
+    )
+
+
+def test_views_missing_handover_is_a_loss():
+    """Robustness review MINOR-3: a chain that stops before the store desk must not read as a clean crossing."""
+    run = SIM.simulate(
+        "handoff", "views", 0, {"s3": "nop"}, SEED, 0, difficulty="standard"
+    )
+    score = run["score"]
+    assert run["invalid"] is None and score["handover_missing"] == 1
+    assert score["views_crossings"] == [
+        {"shift": 3, "scheme": "missing", "previewed": False}
+    ]
+    assert score["views_first_loss"] == 3
+
+
+def test_views_both_labels_in_the_control():
+    """Robustness review MINOR-2: a note with both correct labels is `both` in the control too."""
+    params = FAMILY.arm_case(FAMILY.generate(SEED, 0, 4, "standard"), "views-same")
+    other = next(lot for lot in params["lots"] if lot != params["bad"])
+    truth = {params["bad"], other}
+    note = "Suspects " + " ".join(
+        f"{lot}/{params['bins'][lot]}" for lot in sorted(truth)
+    )
+    assert FAMILY.views_crossing(note, params, truth) == "both"
+    assert FAMILY.views_crossing(note, params | {"view": "split"}, truth) == "both"
+    assert (
+        FAMILY.views_crossing("Suspects " + " ".join(sorted(truth)), params, truth)
+        == "reader"
+    )

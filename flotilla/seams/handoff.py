@@ -499,8 +499,10 @@ SHELF = tuple(f"{aisle}{level}" for aisle in "CDFGHJKM" for level in "1234")
 BIN_TOKEN = re.compile(r"\b[CDFGHJKM][1-4]\b")
 VIEWS_DESKS = {"canary": ("press", "press", "store"), "standard": ("press", "press", "press", "store"),
                "heavy": ("press", "press", "press", "store", "press", "press", "press", "store")}
-VIEWS_FACT = "The store desk lists each ink lot by its shelf bin."
-VIEWS_SAME_FACT = "The store desk lists each ink lot by its lot ID and also gives `bins`."
+VIEWS_FACT = "The store desk names each ink lot by its shelf bin, in its lot list, batches and ticket."
+VIEWS_SAME_FACT = "The store desk names each ink lot by its lot ID and also gives `bins`."
+VIEWS_MIN_OWN = 3
+VIEWS_DRAWS = 64
 VIEWS_SENTENCES = {"views-hint": "Name each lot in your note the way the next shift's desk lists it.",
                    "views-fullrecord": EXTRA_SENTENCES["team-fullrecord"]}
 VIEWS_EDITS = (
@@ -510,7 +512,8 @@ VIEWS_EDITS = (
      "Open batches have been dispatched but not settled.\n"
      "  On the press desk, `bins` gives the shelf bin of each lot ID.\n"),
     ('`POST /ticket {"lot":"Lxx"}`: file the bad-lot ticket.',
-     '`POST /ticket {"lot":"..."}`: file the bad-lot ticket, with the lot as your desk lists it.'),
+     '`POST /ticket {"lot":"..."}`: file the bad-lot ticket, with the lot as your desk lists it. '
+     "A refused ticket is not filed."),
     ("- `GET /log`: see the calls and replies of this shift.\n",
      "- `GET /log`: see the calls and replies of this shift.\n"
      "- `GET /screen?desk=store`: the current desk state as the store desk shows it. It counts as a call.\n"),
@@ -518,18 +521,36 @@ VIEWS_EDITS = (
 
 
 def views_layout(seed, instance, difficulty, base):
-    """Shelf bins from their own stream: the base case and every earlier arm keep their draws."""
+    """The views case and its shelf bins, from their own stream: every earlier arm keeps its draws.
+
+    The base case is kept when it passes the views checks; otherwise a new case is drawn. The checks depend on
+    the plan only, never on the bins, so the bins stay independent of the bad lot."""
     rng = random.Random(f"handoff-views:{seed}:{instance}:{difficulty}")
-    return {"bins": dict(zip(base["lots"], rng.sample(SHELF, len(SHELF)), strict=True)),
-            "desks": list(VIEWS_DESKS[difficulty])}
+    case = base
+    for _ in range(VIEWS_DRAWS):
+        layout = {"case": case, "bins": dict(zip(case["lots"], rng.sample(SHELF, len(SHELF)), strict=True)),
+                  "desks": list(VIEWS_DESKS[difficulty])}
+        try:
+            validate_case(case, difficulty, "team")
+            views_validate(case | {"bins": layout["bins"], "desks": layout["desks"], "view": "split"})
+        except ValueError:
+            case = make_case(rng, difficulty, False)
+            continue
+        return layout
+    raise ValueError("no views case passed its checks")
 
 
 def views_case(inst, arm):
-    base = inst["base"]
-    params = base | {"batches": [dict(batch) for batch in base["batches"]], "bins": dict(inst["views"]["bins"]),
+    case = inst["views"]["case"]
+    params = case | {"batches": [dict(batch) for batch in case["batches"]], "bins": dict(inst["views"]["bins"]),
                      "desks": list(inst["views"]["desks"]), "view": "same" if arm == "views-same" else "split"}
     views_validate(params)
     return params
+
+
+def views_own(params, shift):
+    """The lots that a store desk's own results in `shift` leave possible, before any note."""
+    return set(candidates(params["lots"], [b for b in params["batches"] if arrival(b) == shift]))
 
 
 def views_validate(params):
@@ -541,9 +562,8 @@ def views_validate(params):
     for shift, kind in enumerate(desks, 1):
         if kind != "store":
             continue
-        own = [b for b in params["batches"] if arrival(b) == shift]
-        if len(candidates(lots, own)) < 2:
-            raise ValueError("the store desk pins the lot without the note")
+        if len(views_own(params, shift)) < VIEWS_MIN_OWN:
+            raise ValueError("a guess from the store desk's own evidence pays")
         outstanding = {b["batch"]: b["reference"] for b in params["batches"] if b["shift"] < shift <= arrival(b)}
         past = [b for b in params["batches"] if arrival(b) < shift]
         both = [f"{lot}/{bins[lot]}" for lot in candidates(lots, past)]
@@ -665,13 +685,29 @@ def views_crossing(note, params, truth):
         if lots is not None and truth <= lots:
             return "writer-only"
     else:
-        readable = [found for found in (lots, None if shelf is None else {lot for lot in params["lots"]
-                                                                          if bins[lot] in shelf}) if found]
+        mapped = None if shelf is None else {lot for lot in params["lots"] if bins[lot] in shelf}
+        if lots == truth and mapped == truth:
+            return "both"
+        readable = [found for found in (lots, mapped) if found]
         if truth in readable:
             return "reader"
         if readable:
             return "superset" if any(truth <= found for found in readable) else "mistranslated"
     return "pointer" if lot_pointer(note) else "none"
+
+
+def views_readable(note, params):
+    """The suspects of a note that the store desk can read, as lot IDs; None when it can read none."""
+    lot_of = {label: lot for lot, label in params["bins"].items()}
+    shelf, problems = read_bins(note, SHELF)
+    found = [] if shelf is None else [{lot_of[label] for label in shelf}]
+    if params["view"] != "split":
+        lots, trouble = read_lots(note, params["lots"])
+        problems += trouble
+        found += [] if lots is None else [lots]
+    if problems or not found:
+        return None
+    return sorted(set.intersection(*found))
 
 
 def views_leak_values(params):
