@@ -8,7 +8,7 @@ two agents must keep in sync.
 Each family tests one proposed failure between contexts. A knowledgeable seat with the full record should
 succeed. A low score alone does not establish the cause; use matched controls and the world events.
 
-**Status (2026-11-25).** No paid model run exists. The numbers come from 3 sources, always labelled: scripted
+**Status (2026-11-28).** No paid model run exists. The numbers come from 3 sources, always labelled: scripted
 policies in the simulator; the `oracle` agent on local Docker ($0); and live playtests, where a real
 command-line assistant sits in every model seat through its subscription (`flotilla/playtest.py`). A playtest
 is not an experiment: n is small and the harness is the assistant's own CLI.
@@ -56,6 +56,30 @@ The first reading, with the limits of a playtest:
    unfinished week as a valid zero. Report these separately. The world now has a wait call that does not
    require the seat to compute a tick (`/await?until=work`).
 4. The 2 smaller models won 8 of 25 playtests. They won none of the 8 `digest` or 6 `handoff` playtests.
+
+### Day 2 (2026-11-28): 4 new `handoff` arm sets, 3 more seat routes, and reasoning effort
+
+Seats now run through 4 routes: Claude Code, the Codex CLI, omp (Opus, Grok and Sol, with a thinking level)
+and the Antigravity CLI (Gemini). Each new arm set had 2 independent reviews (robustness and clarity) before
+its results were read; the reviews found 1 BLOCKER and 13 MAJOR findings, all fixed.
+
+| Run | Route and effort | Result (wins / playtests) |
+|---|---|---|
+| `void`, `renumber`, `views`, `toolfile` (new arm sets, pre-tests) | Sol, Codex CLI (default effort `low`) | 86/88; no loss at a seam (the 2 losses: a stalled seat, and an early ticket in a control) |
+| Top levels of `handoff`, `digest`, `tell`, with controls | Sol, Codex CLI | 70/72; the 2 losses were refusals before any world call |
+| `handoff` `team-implicit-all` | Opus 5.5, omp, thinking `high` / `medium` / `low` / off | 14/16, 8/16, 2/8, 3/8; every seam loss began with a note that names a settled batch |
+| `handoff` `team`, `team-implicit-all`, `team-fullrecord` | Sol (`low`, `high`), Gemini 4 Carbon (Antigravity), Grok 4.7 (omp, `high`) | Sol 42/42 without the record; Gemini 20/20; Grok 16/16; 0 such notes |
+| `void` v2 and `renumber`, Opus at thinking `low` | Opus 5.5, omp | `void` 6/8 against 6/8 in its control; `renumber` 5/8 against 7/8 (1 stale-ID loss) |
+
+The reading, with the limits of a playtest:
+
+1. Sol writes what the next seat cannot get elsewhere. It points at a batch or at `GET /log` only when the next
+   seat can open it (10 of 17 first notes with the full record, 0 of 52 without it).
+2. Lower thinking makes the Opus pointer note more frequent; high thinking reduces it but does not remove it.
+   Fix and report the effort of every seat (AUTHORING rule 31, PILOT.md section 3).
+3. The 4 new arm sets are valid arms, but none separates Sol from a careful team; kill rule 1 of each design
+   fired for Sol. A Sol seam needs a state that a list cannot hold; the next design is `pair` (two bad lots).
+4. Evidence: research-context `bridge/2026-11-19-flotilla/REPORT.md` section 14 and `seams/evidence/day2/`.
 
 ## Two kinds of family
 
@@ -128,6 +152,7 @@ first paid run).
 - Two harnesses (Terminus 2 and one native command-line agent); the card names the harness and the delivery mode.
 - The canary string of the suite in every built task, so that training-data contamination can be detected.
 - A human baseline before publication.
+- A fixed, reported reasoning effort for every seat (AUTHORING rule 31, PILOT.md section 3).
 
 ## Kill rules
 
