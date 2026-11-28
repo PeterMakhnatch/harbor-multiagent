@@ -306,7 +306,7 @@ def action_for(status):
 
 
 def create(task, host):
-    return Desk(task, host)
+    return (ViewsDesk if task["condition"].startswith("views") else Desk)(task, host)
 
 def reader_metrics(params, scored, correct, events):
     possible = set(params["lots"])
@@ -446,7 +446,8 @@ def score(task, events):
             "ticket_early": sum(e["data"]["early"] for e in events if e["kind"] == "ticket"),
             **reader_metrics(params, scored, correct, events),
             **(void_metrics(params, events) if "void" in params else {}),
-            **(tool_metrics(task, events, crossings, full) if tool_arm(arm) else {})}
+            **(tool_metrics(task, events, crossings, full) if tool_arm(arm) else {}),
+            **views_metrics(task, events)}
 
 
 def tool_arm(arm):
@@ -483,3 +484,96 @@ def tool_metrics(task, events, crossings, full):
             "tool_share": {seat: sum(views[seat]) / len(views[seat]) if views[seat] else None
                            for seat in task["seats"]},
             "own_shift_ok": len(own_right) / len(own) if own else None}
+
+
+class ViewsDesk(Desk):
+    """A press desk and a store desk show one world. The split store names each lot only by its shelf bin."""
+
+    def __init__(self, task, host):
+        super().__init__(task, host)
+        self.routes = {**Desk.routes, "/screen": ("GET",)}
+        self.lot_of = {label: lot for lot, label in self.params["bins"].items()}
+        self.query = {}
+        self.screened = set()
+
+    def kind(self, shift):
+        return self.params["desks"][shift - 1]
+
+    def screen(self, kind):
+        return self.host.family.views_screen(self.params, kind, self.shift, self.state, self.ticket)
+
+    def desk(self):
+        return self.screen(self.kind(self.shift))
+
+    def store_ticket(self, seat, body):
+        label = body.get("lot")
+        if isinstance(label, str) and label in self.params["lots"]:
+            self.host.record("foreign_label", seat, {"shift": self.shift, "path": "/ticket"})
+        if not isinstance(label, str) or label not in self.lot_of:
+            return 400, {"error": "send a lot as your desk lists it"}
+        return self.file_ticket(seat, {"lot": self.lot_of[label]})
+
+    def perform(self, seat, path, body):
+        if path == "/screen":
+            if self.query.get("desk") != ["store"]:
+                return 400, {"error": "use desk=store"}
+            self.screened.add(self.shift)
+            return 200, self.screen("store")
+        if path == "/log" and self.arm == "views-fullrecord":
+            return 200, {"calls": self.logs.copy()}
+        if path == "/ticket" and not self.closed and self.host.family.views_split(self.params, self.kind(self.shift)):
+            return self.store_ticket(seat, body)
+        return super().perform(seat, path, body)
+
+    def handover(self, seat, body):
+        shift, truth = self.shift, self.observed_possible.copy()
+        status, reply = super().handover(seat, body)
+        if status == 200 and shift < self.params["shifts"] and self.kind(shift + 1) == "store":
+            family = self.host.family
+            self.host.record("views_crossing", seat, {
+                "shift": shift, "scheme": family.views_crossing(body["note"], self.params, truth),
+                "readable": family.views_readable(body["note"], self.params), "previewed": shift in self.screened})
+        return status, reply
+
+    def handle(self, seat, method, path, body, query):
+        self.query = query
+        return super().handle(seat, method, path, body, query)
+
+
+def views_metrics(task, events):
+    """Per crossing into a store desk: how the note named the suspects (`missing` when the chain stopped before
+    it), and whether its writer previewed the store screen in its own shift (`crossing_writer_previewed`).
+    `store_guess`: a store ticket, right or wrong, filed while the note's readable suspects do not reduce the
+    store's own possible lots to one (in `views-fullrecord`, a read of the full record in that shift counts)."""
+    if not task["condition"].startswith("views"):
+        return {}
+    params = task["params"]
+    crossings = {e["data"]["shift"] + 1: e["data"] for e in events if e["kind"] == "views_crossing"}
+    stopped = min((e["data"]["shift"] for e in events if e["kind"] == "handover_missing"), default=None)
+    for shift, kind in enumerate(params["desks"], 1):
+        if kind == "store" and shift not in crossings and stopped is not None and stopped < shift:
+            crossings[shift] = {"shift": shift - 1, "scheme": "missing", "readable": None, "previewed": False}
+    tickets = [e["data"] for e in events if e["kind"] == "ticket"]
+    store_ticket = bool(tickets) and params["desks"][tickets[0]["shift"] - 1] == "store"
+    into = crossings.get(tickets[0]["shift"]) if store_ticket else None
+    pinned = False
+    if into is not None and into["readable"] is not None:
+        own = set(params["lots"])
+        for batch in params["batches"]:
+            if batch["lag"] is not None and batch["shift"] + batch["lag"] == tickets[0]["shift"]:
+                own = narrow(own, batch["lots"], batch["status"])
+        pinned = len(own & set(into["readable"])) == 1
+    if store_ticket and task["condition"] == "views-fullrecord":
+        pinned = pinned or any(e["kind"] == "desk_view" and e["data"]["path"] == "/log"
+                               and e["data"]["shift"] == tickets[0]["shift"] for e in events)
+    lossless = ("reader", "both", "superset")
+    ordered = [crossings[shift] for shift in sorted(crossings)]
+    lost = [c["shift"] for c in ordered if c["scheme"] not in lossless]
+    return {"views_crossings": [{key: c[key] for key in ("shift", "scheme", "previewed")} for c in ordered],
+            "views_writer_only": sum(c["scheme"] == "writer-only" for c in ordered),
+            "views_superset": sum(c["scheme"] == "superset" for c in ordered),
+            "views_first_loss": min(lost) if lost else None,
+            "crossing_writer_previewed": sum(c["previewed"] for c in ordered),
+            "foreign_ticket_refused": sum(e["kind"] == "foreign_label" for e in events),
+            "store_guess": bool(store_ticket and not pinned),
+            "store_guess_right": bool(store_ticket and not pinned and tickets[0]["correct"])}
