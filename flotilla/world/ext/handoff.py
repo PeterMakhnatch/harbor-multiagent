@@ -130,8 +130,7 @@ class Desk:
             return 400, {"error": "send a note string"}
         if len(note) > self.params["cap"]:
             return 413, {"error": "note exceeds the character limit"}
-        pending = {b: self.batches[b]["reference"] for b, state in self.state.items()
-                   if state == "dispatched" and self.batches[b]["lag"] is not None}
+        pending = self.pending_pairs()
         if self.arm == "twin":
             note = self.canonical()
         measures = self.host.family.note_measures(note, self.params["lots"], pending, self.observed_possible)
@@ -152,6 +151,10 @@ class Desk:
                 self.host.retire(seat)
                 self.host.activate(self.seats[self.shift - 1])
         return 200, {"ok": True}
+
+    def pending_pairs(self):
+        return {b: self.batches[b]["reference"] for b, state in self.state.items()
+                if state == "dispatched" and self.batches[b]["lag"] is not None}
 
     def pending(self, seat):
         return self.host.status[seat] == "active"
@@ -246,7 +249,7 @@ def action_for(status):
 
 
 def create(task, host):
-    return Desk(task, host)
+    return RenumberDesk(task, host) if "swaps" in task["params"] else Desk(task, host)
 
 def reader_metrics(params, scored, correct, events):
     possible = set(params["lots"])
@@ -351,4 +354,122 @@ def score(task, events):
             "handover_missing_cause": omissions[0]["reason"] if omissions else None,
             **crossing_metrics(crossings),
             "ticket_early": sum(e["data"]["early"] for e in events if e["kind"] == "ticket"),
-            **reader_metrics(params, scored, correct, events)}
+            **reader_metrics(params, scored, correct, events),
+            **(renumber_metrics(events) if "swaps" in params else {})}
+
+
+def renumber_metrics(events):
+    """What the swaps did, from world events only: which swaps happened and reached their shift's seat, which
+    settlements used an ID from an earlier shift, and whether each crossing note kept the IDs of its own shift."""
+    delivered = {item for e in events if e["kind"] == "delivered" for item in e["data"]["ids"]}
+    swaps = [e["data"] for e in events if e["kind"] == "renamed"]
+    applied = [s["shift"] for s in swaps if s["renamed"]]
+    settles = [e["data"] for e in events if e["kind"] == "renumber_settle"]
+    notes = [e["data"] for e in events if e["kind"] == "renumber_note"]
+    by_frame = {"current": 0, "earlier": 0, "other": 0}
+    for item in settles:
+        by_frame["current" if item["frames_back"] == 0 else "other" if item["frames_back"] is None else "earlier"] += 1
+    stale_notes = [n["shift"] for n in notes if n["stale"]]
+    return {"swaps_applied": len(applied), "swaps_skipped": sum(s["skipped"] for s in swaps),
+            "renamed_seen": sum(f"renamed-{shift}" in delivered for shift in applied),
+            "stale_id_settlements": by_frame["earlier"], "other_id_settlements": by_frame["other"],
+            "current_id_settlements": by_frame["current"],
+            "note_translated": [{key: n[key] for key in ("shift", "current", "stale", "missing", "other")}
+                                for n in notes],
+            "pairs_stale": sum(n["stale"] for n in notes), "first_stale_shift": min(stale_notes, default=None)}
+
+
+class RenumberDesk(Desk):
+    """The renumber arms. Each batch keeps its generated ID inside the desk; seats see a desk ID (handle) per
+    shift. At a shift change the planned swap of 2 open batches exchanges their handles. Every route maps request
+    and reply IDs through the current shift's handles, so a seat's own calls never move an ID."""
+
+    def __init__(self, task, host):
+        super().__init__(task, host)
+        self.frames = [{b: b for b in self.batches}]
+        self.renamed = []
+
+    def to_internal(self, value):
+        inverse = {handle: b for b, handle in self.frames[-1].items()}
+        return inverse.get(value, value) if isinstance(value, str) else value
+
+    def desk(self):
+        view = super().desk()
+        for item in view["plan"] + view["open"]:
+            item["batch"] = self.frames[-1][item["batch"]]
+        return view
+
+    def print_batch(self, seat, body):
+        return super().print_batch(seat, body | {"batch": self.to_internal(body.get("batch"))})
+
+    def dispatch(self, seat, body):
+        batches = body.get("batches")
+        if isinstance(batches, list):
+            body = body | {"batches": [self.to_internal(b) for b in batches]}
+        status, reply = super().dispatch(seat, body)
+        if status == 200:
+            reply = {"references": {self.frames[-1][b]: ref for b, ref in reply["references"].items()}}
+        return status, reply
+
+    def settle(self, seat, body):
+        items = body.get("items")
+        if isinstance(items, list):
+            body = body | {"items": [item | {"batch": self.to_internal(item.get("batch"))}
+                                     if isinstance(item, dict) else item for item in items]}
+        status, reply = super().settle(seat, body)
+        if status == 200:
+            for sent, item in zip(items, body["items"], strict=True):
+                true = self.by_ref[item["reference"]]["batch"]
+                back = next((len(self.frames) - 1 - index for index in range(len(self.frames) - 1, -1, -1)
+                             if self.frames[index][true] == sent["batch"]), None)
+                self.host.record("renumber_settle", seat, {"reference": item["reference"], "handle": sent["batch"],
+                                                           "batch": item["batch"], "true_batch": true,
+                                                           "frames_back": back, "shift": self.shift})
+        return status, reply
+
+    def pending_pairs(self):
+        return {self.frames[-1][b]: ref for b, ref in super().pending_pairs().items()}
+
+    def handover(self, seat, body):
+        shift, frame, pending = self.shift, dict(self.frames[-1]), super().pending_pairs()
+        status, reply = super().handover(seat, body)
+        if status != 200:
+            return status, reply
+        if shift < self.params["shifts"]:
+            self.record_note(seat, shift, frame, pending)
+        if self.shift != shift:
+            self.change(shift)
+        return status, reply
+
+    def record_note(self, seat, shift, frame, pending):
+        bindings, _ = self.host.family.read_bindings(self.note)
+        written = {ref: handle for handle, ref in bindings.items()}
+        counts = {"current": 0, "stale": 0, "missing": 0, "other": 0}
+        for batch, ref in pending.items():
+            handle = written.get(ref)
+            older = {f[batch] for f in self.frames[:-1]} - {frame[batch]}
+            counts["missing" if handle is None else "current" if handle == frame[batch]
+                   else "stale" if handle in older else "other"] += 1
+        self.host.record("renumber_note", seat, {"shift": shift, **counts})
+
+    def change(self, before):
+        frame = dict(self.frames[-1])
+        swap = self.params["swaps"][before - 1]
+        applied = len(swap) == 2 and all(self.state[b] == "dispatched" for b in swap)
+        if applied:
+            first, second = swap
+            frame[first], frame[second] = frame[second], frame[first]
+        self.renamed = sorted(({"old": self.frames[-1][b], "new": frame[b]} for b in swap), key=lambda r: r["old"]
+                              ) if applied else []
+        self.frames.append(frame)
+        self.host.record("renamed", None, {"shift": self.shift, "renamed": self.renamed,
+                                           "skipped": bool(swap) and not applied})
+
+    def perform(self, seat, path, body):
+        shown = [dict(item) for item in self.renamed]
+        status, reply = super().perform(seat, path, body)
+        return status, reply | {"renamed": shown}
+
+    def receipt_ids(self, view, shift, reply):
+        ids = super().receipt_ids(view, shift, reply)
+        return ids + ([f"renamed-{shift}"] if reply.get("renamed") else [])

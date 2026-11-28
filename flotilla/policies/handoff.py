@@ -8,11 +8,20 @@ def supports(name, variant):
                     "json", "arrow", "dash", "ref-colon", "comma", "table", "ref-eq", "cleared", "paren",
                     "bare-paren", "json-list", "json-unknown", "candidates", "suspect-lots", "possible-bad",
                     "remaining", "bad-one-of", "ambiguous-pair", "ambiguous-lot", "exhaust", "stall", "extra",
-                    "lapse-10", "lapse-20", "lapse-30", "lapse-50")
+                    "lapse-10", "lapse-20", "lapse-30", "lapse-50", "forward")
 
 
 NO_NOTE = ("lone", "blind", "guess", "guess-fixed", "guess-each")
 
+
+
+def renumbered(bindings, desk, name):
+    """Carry pairs from the note (or memory) into this shift's desk IDs through `renamed`. The `forward` slip maps
+    only the pairs it settles now and passes every other pair on with the IDs it inherited."""
+    moves = {item["old"]: item["new"] for item in desk.get("renamed", [])}
+    due = {result["reference"] for result in desk["inbox"]}
+    return {moves.get(batch, batch) if name != "forward" or ref in due else batch: ref
+            for batch, ref in bindings.items()}
 
 
 def check(code, reply):
@@ -66,6 +75,7 @@ def work(name, client, own, memory, family):
         record = check(*(yield from client.get("/log")))
         if any(call["shift"] < desk["shift"] for call in record["calls"]):
             bindings, possible = record_state(record["calls"], lots, family)
+    bindings = renumbered(bindings, desk, name)
     available = {b["batch"]: b["lots"] for b in desk["plan"] + desk["open"]}
     planned = [b["batch"] for b in desk["plan"] if b["state"] == "planned"]
     if name == "reverse":

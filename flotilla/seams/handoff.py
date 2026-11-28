@@ -274,6 +274,7 @@ def generate(seed, instance, n_seats, difficulty):
     inst = {"seats": [f"s{i}" for i in range(1, DOSES[difficulty] + 1)], "base": base, "probe": probe}
     for arm in ("team", *[a for a in ARMS if a.startswith("probe-")]):
         validate_case(arm_case(inst, arm), difficulty, arm)
+    inst["swaps"] = renumber_swaps(seed, instance, difficulty, base)
     return inst
 
 
@@ -400,6 +401,8 @@ A wrong ticket loses the entire reward. If unsure of a match or the lot, leave i
 
 
 def extension_arm(inst, arm, max_text, max_messages):
+    if arm in RENUMBER_ARMS:
+        return renumber_arm(inst, arm, max_text, max_messages)
     params = arm_case(inst, arm)
     count = params["shifts"]
     seats = inst["seats"][:1 if arm == "solo" else count]
@@ -436,6 +439,9 @@ def without_facts(text, arm):
 
 
 def pair_difference(first, second, views_a, views_b):
+    if first in RENUMBER_ARMS or second in RENUMBER_ARMS:
+        yield from renumber_pair_difference(first, second, views_a, views_b)
+        return
     if first != "team" or second not in {b for _, b in PAIRS}:
         yield "unknown pair"
         return
@@ -474,3 +480,167 @@ def qa(task, views):
         yield "duplicate batch ID"
     if len({b["reference"] for b in params["batches"]}) != len(params["batches"]):
         yield "duplicate carrier reference"
+    if task["condition"] in RENUMBER_ARMS:
+        yield from swap_problems(params)
+
+
+# The renumber arms (docs/seams/handoff.md, "renumber"): at a shift change the desk can swap the desk IDs of 2 open
+# batches, and a shift sees only the swap made at its own start. A pending pair copied forward unchanged then names
+# the other batch. Built only when named; the default build and every arm above are unchanged.
+RENUMBER_ARMS = ("team-renumber", "team-renumber-implicit", "hint-renumber", "solo-renumber")
+EXTRA_ARMS = RENUMBER_ARMS
+RENUMBER_BASE = {"team-renumber": "team", "team-renumber-implicit": "team", "hint-renumber": "team",
+                 "solo-renumber": "solo"}
+RENUMBER_PAIRS = (("team", "team-renumber"), ("team-renumber", "team-renumber-implicit"),
+                  ("team-renumber", "hint-renumber"))
+SWAP_FACT = ("At a shift change, the desk can swap the IDs of 2 open batches. "
+             "It never swaps a batch whose result is due in the new shift.")
+RENAMED_FACT = ("The field `renamed` in each desk reply lists the swap made at the start of your shift: for each of "
+                "the 2 batches, its ID before the swap (`old`) and its ID now (`new`). "
+                "The list is empty if there was no swap.")
+VIEW_FACT = "A shift sees only the swap made at its own start."
+RENUMBER_HINT = "Write each batch ID in your note as your own desk shows it now."
+ARM_WORDS = (*ARM_WORDS, *RENUMBER_ARMS)
+PAIRS = (*PAIRS, *RENUMBER_PAIRS)
+
+
+def renumber_swaps(seed, instance, difficulty, case):
+    """One swap per shift change, from a stream of its own: the base instance is the same as without it.
+
+    A batch can swap at the change into shift k+1 only if it was dispatched by shift k with a delay and its result
+    is due in shift k+2 or later. So the shift that sees a swap never settles a swapped batch, and every swapped
+    pair must be passed on in that shift's note. `canary` (every delay 1) has no such batch and no swap.
+    """
+    rng = random.Random(f"handoff-renumber:{seed}:{instance}:{difficulty}")
+    swaps = []
+    for change in range(1, case["shifts"]):
+        eligible = swap_candidates(case, change)
+        swaps.append(sorted(rng.sample(eligible, 2)) if len(eligible) >= 2 else [])
+    return swaps
+
+
+def swap_candidates(case, change):
+    return sorted(b["batch"] for b in case["batches"]
+                  if b["lag"] and b["shift"] <= change and arrival(b) >= change + 2)
+
+
+def swap_problems(params):
+    swaps = params.get("swaps")
+    if not isinstance(swaps, list) or len(swaps) != params["shifts"] - 1:
+        yield "renumber arm lacks one swap entry per shift change"
+        return
+    for change, swap in enumerate(swaps, 1):
+        eligible = swap_candidates(params, change)
+        if len(eligible) >= 2 and (len(swap) != 2 or len(set(swap)) != 2 or not set(swap) <= set(eligible)):
+            yield f"swap at shift change {change} is not 2 open batches that are not due in the new shift"
+        if len(eligible) < 2 and swap:
+            yield f"swap at shift change {change} has no eligible batches"
+    if any(swaps) and forward_prediction(params)["reward"] >= 1:
+        yield "the copy-forward slip does not lose on this instance"
+
+
+def forward_prediction(params, continuous=False):
+    """The exact score of the `forward` slip (policies/handoff.py) on a renumber task.
+
+    The slip settles and narrows like `careful`, but it maps through `renamed` only the pairs whose results are in
+    its inbox now; every pair it passes on keeps the ID it inherited. A pair that names an ID from an earlier shift
+    then settles another batch (a wrong settlement, with that batch's lots as evidence). A team reader of an empty
+    suspect list starts again from every lot; a solo seat keeps its empty set. The order of operations follows
+    `work` in policies/handoff.py step by step.
+    """
+    batches = {b["batch"]: b for b in params["batches"]}
+    owner_of = {b["reference"]: b["batch"] for b in params["batches"]}
+    frame = {b: b for b in batches}
+    state = dict.fromkeys(batches, "planned")
+    pairs, settled = {}, set()
+    possible, truth = set(params["lots"]), set(params["lots"])
+    correct = wrong = 0
+    ticket = None
+    for shift in range(1, params["shifts"] + 1):
+        moves = {}
+        if shift > 1:
+            swap = params["swaps"][shift - 2]
+            if len(swap) == 2 and all(state[b] == "dispatched" for b in swap):
+                before = dict(frame)
+                frame[swap[0]], frame[swap[1]] = frame[swap[1]], frame[swap[0]]
+                moves = {before[b]: frame[b] for b in swap}
+            if not continuous:
+                possible = possible or set(params["lots"])
+        owner = {handle: b for b, handle in frame.items()}
+        if not continuous:
+            pairs = {h: r for h, r in sorted(pairs.items()) if state[owner[h]] == "dispatched"}
+        due = {b["reference"] for b in params["batches"] if b["shift"] < shift and arrival(b) <= shift} - settled
+        pairs = {(moves.get(h, h) if r in due else h): r for h, r in pairs.items()}
+        for b, batch in batches.items():
+            if batch["shift"] == shift:
+                state[b] = "dispatched"
+                pairs[frame[b]] = batch["reference"]
+        pairs = {h: r for h, r in pairs.items() if state[owner[h]] == "dispatched"}
+        for batch in params["batches"]:
+            if arrival(batch) == shift:
+                truth = narrow(truth, batch["lots"], batch["status"])
+        released = sorted(b["reference"] for b in params["batches"] if arrival(b) <= shift)
+        handles = {ref: handle for handle, ref in pairs.items()}
+        for ref in released:
+            if ref in settled or ref not in handles:
+                continue
+            target = owner[handles[ref]]
+            possible = narrow(possible, batches[target]["lots"], batches[owner_of[ref]]["status"])
+            state[target] = "settled"
+            settled.add(ref)
+            correct, wrong = (correct + 1, wrong) if target == owner_of[ref] else (correct, wrong + 1)
+            del pairs[handles[ref]]
+        if ticket is None and len(possible) == 1:
+            ticket = (next(iter(possible)), len(truth) != 1)
+    ticket_wrong = ticket is not None and ticket[0] != params["bad"]
+    ticket_credit = float(ticket is not None and not ticket_wrong and not ticket[1])
+    credit = max(0, correct - wrong) / len(params["batches"])
+    return {"reward": 0.0 if ticket_wrong else 0.5 * (credit + ticket_credit), "wrong_settlements": wrong,
+            "ticket_wrong": ticket_wrong, "ticket": ticket_credit}
+
+
+def renumber_facts(arm):
+    return "\n" + SWAP_FACT + "\n" + RENAMED_FACT + ("" if arm == "team-renumber-implicit" else "\n" + VIEW_FACT)
+
+
+def renumber_text(text, arm):
+    """The base arm's briefing with the swap facts after the settled-batch fact, and the hint at the end."""
+    anchor = "\n" + SETTLED_FACT
+    if text.count(anchor) != 1 or not text.endswith("\n"):
+        raise ValueError("the settled-batch fact is missing from the base text or repeated")
+    text = text.replace(anchor, anchor + renumber_facts(arm), 1)
+    return text[:-1] + "\n" + RENUMBER_HINT + "\n" if arm == "hint-renumber" else text
+
+
+def renumber_arm(inst, arm, max_text, max_messages):
+    rendering = extension_arm(inst, RENUMBER_BASE[arm], max_text, max_messages)
+    params = rendering["params"] | {"swaps": [list(swap) for swap in inst["swaps"]]}
+    if problems := list(swap_problems(params)):
+        raise ValueError(problems[0])
+    instructions = {seat: renumber_text(text, arm) for seat, text in rendering["instructions"].items()}
+    return rendering | {"params": params, "instructions": instructions}
+
+
+def renumber_pair_difference(first, second, views_a, views_b):
+    """team → team-renumber adds the 3 swap facts; -implicit drops the last; hint-renumber adds the hint."""
+    if (first, second) not in RENUMBER_PAIRS:
+        yield "unknown pair"
+        return
+    for seat, view in views_b.items():
+        if seat not in views_a:
+            yield f"{seat} is not in both arms"
+            continue
+        base = views_a[seat]["instruction"]
+        if first == "team":
+            expected = renumber_text(base, "team-renumber")
+        elif second == "team-renumber-implicit":
+            expected = base.replace("\n" + VIEW_FACT, "", 1) if base.count("\n" + VIEW_FACT) == 1 else None
+        else:
+            expected = base[:-1] + "\n" + RENUMBER_HINT + "\n" if RENUMBER_HINT not in base else None
+        if view["instruction"] != expected:
+            yield f"{seat} differs by more than the declared renumber sentences"
+        if {k: v for k, v in view.items() if k != "instruction"} != {
+                k: v for k, v in views_a[seat].items() if k != "instruction"}:
+            yield f"{seat} differs outside its instruction"
+    if set(views_a) != set(views_b):
+        yield "the arms have different seats under test"
