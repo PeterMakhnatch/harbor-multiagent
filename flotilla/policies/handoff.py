@@ -17,11 +17,13 @@ def supports(name, variant):
 # (cyan, magenta) pairs; `marginal` keeps only the per-ink suspects (the natural summary); `pointer` keeps the pending
 # pairs and names the returned batches instead of lots; `blind` writes nothing; `slip-k` writes the marginal note at
 # crossing k only; `-guess` variants file a ticket in the last shift when more than one pair is left (uniform: a hash
-# of the set; `-low`: lowest IDs; `-visible`: most visible returns). `pair-desk` leaves shift 1's results unsettled with
-# a marginal note: shift 2 reads them from the desk (a valid second channel, `pair_on_desk`) and writes joint notes.
+# of the set; `-low`: lowest IDs; `-visible`: most visible returns). The deferring policies leave results unsettled
+# on the desk past their arrival shift (seams/handoff.py PAIR_HOLDS; valid but uncredited): `pair-desk` shift 1's,
+# `partial-defer` shift 2's, `hold-all` every result before shift 4. Their notes carry the bindings and the joint state
+# of the settled results only; the next shift reads the held results from the desk (`pair_on_desk`).
 PAIR_POLICIES = ("marginal", "marginal-guess", "marginal-guess-low", "marginal-guess-visible", "pointer-guess",
                  "pointer-guess-visible", "blind-guess", "slip-1", "slip-2", "slip-3", "slip-1-guess", "slip-2-guess",
-                 "slip-3-guess", "pair-desk")
+                 "slip-3-guess", "pair-desk", "partial-defer", "hold-all")
 PAIR_PLAYS = ("careful", "pointer", "blind", *PAIR_POLICIES)
 
 
@@ -473,7 +475,7 @@ def pair_record_state(calls, space, family):
 
 
 def pair_note_style(name, shift):
-    if name.startswith("marginal") or name.startswith(f"slip-{shift}") or (name == "pair-desk" and shift == 1):
+    if name.startswith("marginal") or name.startswith(f"slip-{shift}"):
         return "marginal"
     if name.startswith(("pointer", "blind")):
         return name.split("-")[0]
@@ -510,16 +512,15 @@ def pair_work(name, client, own, memory, family, desk):
     bindings = {b: r for b, r in bindings.items() if b in pending}
     by_ref = {r: b for b, r in bindings.items()}
     lots_of = {b["batch"]: b for b in desk["plan"] + desk["open"]}
-    hold = name == "pair-desk" and shift == 1 and not own["continuous"]
+    hold = shift in family.PAIR_HOLDS.get(name, ())
     items, seen = [], []
     for result in desk["inbox"]:
         batch = by_ref.get(result["reference"])
-        if batch is None:
+        if batch is None or hold:
             continue
         pairs = family.pair_narrow(pairs, lots_of[batch], result["status"])
         seen.append((lots_of[batch], result["status"]))
-        if not hold:
-            items.append(settlement(result["reference"], batch, result["status"]))
+        items.append(settlement(result["reference"], batch, result["status"]))
     if items:
         check(*(yield from client.post("/settle", {"items": items})))
         for item in items:

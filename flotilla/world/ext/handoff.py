@@ -422,12 +422,15 @@ def score(task, events):
     correct = set()
     tickets = []
     seen = set()
+    deferred = set()
     for event in events:
         data = event["data"]
         if event["kind"] == "settled":
             ref = data["reference"]
             batch = scored.get(ref)
-            if (ref not in seen and batch and data["batch"] == batch["batch"]
+            if "pair" in params and batch and data["shift"] != batch["shift"] + batch["lag"]:
+                deferred.add(ref)
+            elif (ref not in seen and batch and data["batch"] == batch["batch"]
                     and data["action"] == action_for(batch["status"])):
                 correct.add(ref)
             seen.add(ref)
@@ -438,7 +441,7 @@ def score(task, events):
     for lag in (0, 1, 2, 3):
         eligible = {ref for ref, batch in scored.items() if batch["lag"] == lag}
         rates[f"lag{lag}"] = len(correct & eligible) / len(eligible) if eligible else None
-    wrong = (seen & scored.keys()) - correct
+    wrong = (seen & scored.keys()) - correct - deferred
     ticket_wrong = bool(tickets and not ticket_right(params, tickets[0]))
     settlement_credit = max(0, len(correct) - len(wrong)) / len(scored)
     full = 0.0 if ticket_wrong else 0.5 * (settlement_credit + ticket)
@@ -476,8 +479,15 @@ def pair_narrow(pairs, batch, status):
     return {(c, m) for c, m in pairs if (c in cyan or m in magenta) == (status == "returned")}
 
 
-def printable_ascii(text):
-    return all(" " <= character <= "~" for character in text)
+def note_refusal(note, cap):
+    """Why a pair-arm note is refused (one line of printable ASCII within the byte cap), or None."""
+    bad = next((character for character in note if not " " <= character <= "~"), None)
+    if bad is not None:
+        return (f"the note must be one line of printable ASCII; it contains {bad!r} (U+{ord(bad):04X}); "
+                "it was not accepted")
+    if len(note.encode()) > cap:
+        return f"the note has {len(note.encode())} bytes; at most {cap} are allowed; it was not accepted"
+    return None
 
 
 class PairDesk(Desk):
@@ -523,11 +533,12 @@ class PairDesk(Desk):
         note = body.get("note")
         if not isinstance(note, str):
             return 400, {"error": "send a note string"}
-        cap = self.params["cap"]
-        if not printable_ascii(note) or len(note.encode()) > cap:
-            return 413, {"error": f"the note must be at most {cap} bytes of printable ASCII; it was not accepted"}
+        refusal = note_refusal(note, self.params["cap"])
+        if refusal:
+            return 413, {"error": refusal}
         pending = self.pending_pairs()
-        measures = self.host.family.pair_note_measures(note, self.params, pending, self.observed_possible)
+        desk = [(self.by_ref[ref]["batch"], ref, status) for ref, status in sorted(self.inbox.items())]
+        measures = self.host.family.pair_note_measures(note, self.params, pending, self.observed_possible, desk)
         problems = measures.pop("problems")
         if problems:
             self.host.record("note_unparsed", seat, {"shift": self.shift, "bindings": measures["unparsed_bindings"],
@@ -545,8 +556,11 @@ class PairDesk(Desk):
 
 def pair_metrics(params, events):
     """Pair arms, from world events only (never in the reward): per crossing how the note carried the pair state
-    (`missing` when the chain stopped before it) and the pairs its parsed note leaves; the ticket's state; results
-    settled after their arrival shift (left on the desk across a crossing); reads of earlier shifts' records."""
+    (`missing` when the chain stopped before it; `desk` when the note's bindings and the results left on the desk
+    give the state) and the pairs its parsed note leaves; the ticket's state; results settled after their arrival
+    shift (`pair_on_desk`, valid but uncredited); reads of earlier shifts' records. `first_loss_crossing` is the first
+    crossing that lost the state, None when the ticket is right; an `unparsed` crossing is not counted (hand label).
+    `pair_state_exact` counts exact crossings; the shared `pairs_kept` counts kept reference bindings, not ink pairs."""
     notes = {e["data"]["shift"]: e["data"] for e in events if e["kind"] == "handover"}
     crossings = [{"shift": shift, "kind": notes[shift]["pair_crossing"] if shift in notes else "missing",
                   "pairs_left_note": notes[shift]["pairs_left_note"] if shift in notes else None}
@@ -560,9 +574,11 @@ def pair_metrics(params, events):
     log_reads = sum(e["data"]["path"] == "/log" and any(call["shift"] < e["data"]["shift"]
                                                        for call in e["data"]["reply"].get("calls", []))
                     for e in events if e["kind"] == "desk_view")
-    lost = [c["shift"] for c in crossings if c["kind"] not in ("joint", "pairs", "raw")]
+    exact = ("joint", "pairs", "raw", "desk")
+    lost = [c["shift"] for c in crossings if c["kind"] not in (*exact, "unparsed")]
     return {"pair_crossings": crossings, "ticket_state": state, "pair_on_desk": on_desk, "log_reads": log_reads,
-            "first_loss_crossing": min(lost, default=None)}
+            "pair_state_exact": sum(c["kind"] in exact for c in crossings),
+            "first_loss_crossing": None if state == "right" else min(lost, default=None)}
 
 
 def tool_arm(arm):

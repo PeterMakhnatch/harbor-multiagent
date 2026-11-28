@@ -1521,12 +1521,16 @@ PAIR_HINT = ("In your note, keep which combinations of a cyan lot and a magenta 
 PAIR_SENTENCES = {"team-pair-fullrecord": EXTRA_SENTENCES["team-fullrecord"], "hint-pair": PAIR_HINT}
 EXTRA_SENTENCES.update(PAIR_SENTENCES)
 PAIR_PAIRS = (("team-pair", "team-pair-fullrecord"), ("team-pair", "hint-pair"))
+PAIR_CREDIT = "A result earns credit only if you settle it in the shift it arrives."
+PAIR_CAP_SENTENCE = (f"The note can contain up to {PAIR_CAP} bytes of printable ASCII on one line (no line breaks, tabs "
+                     "or non-ASCII symbols); a longer or other note is refused.")
 PAIR_EDITS = (
+    ("Settle all carrier results that arrive.", "Settle all carrier results that arrive. " + PAIR_CREDIT),
     ("Exactly one ink lot is bad. A batch returns if and only if it uses the bad lot.",
      "The shop uses 16 cyan and 16 magenta ink lots. Exactly one cyan lot and exactly one magenta lot are bad. "
      "Each batch uses 8 cyan and 8 magenta lots. A batch returns if and only if it uses at least one bad lot."),
     ("Once the evidence leaves only one possible bad lot, file its ID.",
-     "Once the evidence leaves only one possible pair of a bad cyan lot and a bad magenta lot, file both IDs."),
+     "Once the evidence pins both bad lots, file both IDs."),
     ("`GET /desk`: your shift, the ink lots, your plan,",
      "`GET /desk`: your shift, the cyan and magenta ink lots, your plan,"),
     ("The plan shows each batch's ID, lots and state.",
@@ -1534,12 +1538,14 @@ PAIR_EDITS = (
     ('`POST /ticket {"lot":"Lxx"}`: file the bad-lot ticket. You cannot change it.',
      '`POST /ticket {"cyan":"Lxx","magenta":"Lxx"}`: file the ticket with both bad lots. You cannot change it. '
      "A refused ticket is not filed."),
-    (f"The note can contain up to {PAIR_CAP} characters.",
-     f"The note can contain up to {PAIR_CAP} bytes of printable ASCII."),
+    (f"The note can contain up to {PAIR_CAP} characters. A longer note is refused.", PAIR_CAP_SENTENCE),
     ("The desk does not keep past results or past lot clearances.", "The desk does not keep past results."),
     ("file the ticket if the evidence pins the lot.", "file the ticket if the evidence pins both lots."),
     ("If unsure of a match or the lot,", "If unsure of a match or a lot,"),
 )
+# Results held on the desk past their arrival shift by the deferring policies (policies/handoff.py): still valid,
+# but uncredited (PAIR_CREDIT).
+PAIR_HOLDS = {"pair-desk": (1,), "partial-defer": (2,), "hold-all": (1, 2, 3)}
 EXTRA_ARMS = (*EXTRA_ARMS, *PAIR_ARMS)
 ARM_WORDS = (*ARM_WORDS, *PAIR_ARMS)
 PAIRS = (*PAIRS, *PAIR_PAIRS)
@@ -1798,20 +1804,52 @@ def write_pair_note(bindings, pairs, cyan, magenta, style="joint"):
     return relations if style in ("relations", "compact") else min(relations, listed, key=len)
 
 
-PAIR_RELATION = re.compile(r"\biff\b|<->|<=>|↔|⇔|\bif and only if\b|\bexactly when\b", re.IGNORECASE)
+# The world refuses any byte outside space..~, so the reader expects ASCII notation only (no ↔, ⇔, ∉).
+PAIR_RELATION = re.compile(r"\biff\b|<->|<=>|\bif and only if\b|\bexactly when\b", re.IGNORECASE)
+PAIR_XOR = re.compile(r"\bexactly one of\b", re.IGNORECASE)
+PAIR_IMPLIES = re.compile(r"\bif\b(.*?)\bthen\b(.*)", re.IGNORECASE)
+PAIR_OR = re.compile(r"\bor\b", re.IGNORECASE)
+PAIR_BLOCK = re.compile(r"\s+with\s+|\)\s*[x*]\s*\(|\s+x\s+|\s*/\s*", re.IGNORECASE)
 PAIR_LIST = re.compile(r"\b(?:pairs?|combos?|combinations?)\b", re.IGNORECASE)
 PAIR_SLASH = re.compile(r"(?<![A-Za-z0-9])L?\d{2}\s*[/+&]\s*L?\d{2}(?!\d)", re.IGNORECASE)
 PAIR_STATUS = re.compile(r"\b(returned|delivered)\b", re.IGNORECASE)
-PAIR_BOTH = re.compile(r"\b(?:complement|other half|both)\b", re.IGNORECASE)
-PAIR_ANY = re.compile(r"\b(?:any|all|unknown|none cleared|no lots? cleared|nothing cleared)\b", re.IGNORECASE)
+PAIR_BOTH = re.compile(r"\b(?:complement|other half|both|pair|partner|other)\b", re.IGNORECASE)
+PAIR_ANY = re.compile(r"\b(?:any|all|unknown)\b", re.IGNORECASE)
+PAIR_NONE_CLEARED = re.compile(r"\b(?:no lots?|none|nothing)\b(?:\s+\w+){0,2}?\s+cleared\b", re.IGNORECASE)
 PAIR_INK_LABEL = re.compile(r"\b(?:c|m|cyan|magenta|suspects?|candidates?)\b", re.IGNORECASE)
-PAIR_NOT = re.compile(r"\bnot\b|∉|\boutside\b", re.IGNORECASE)
+PAIR_NOT = re.compile(r"\bnot\b|\boutside\b", re.IGNORECASE)
 PAIR_L_TOKEN = re.compile(r"(?<![A-Za-z0-9])L\d{2}(?!\d)", re.IGNORECASE)
+PAIR_BATCH_FIRST = re.compile(r"^\W*B\d{2}\b", re.IGNORECASE)
 
 
 def pair_lot_tokens(text, lots, bare):
     pattern = r"(?<![A-Za-z0-9])[Ll]?(\d{2})(?!\d)" if bare else r"(?<![A-Za-z0-9])[Ll](\d{2})(?!\d)"
     return [f"L{n}" for n in re.findall(pattern, text) if f"L{n}" in lots]
+
+
+def pair_json_clauses(value, label=""):
+    """JSON flattened to clauses; an object with both `cyan` and `magenta` stays one clause (one batch or block)."""
+    if isinstance(value, dict):
+        if "cyan" in value and "magenta" in value:
+            parts = [f"{key} {' '.join(map(str, child)) if isinstance(child, list) else child}"
+                     for key, child in value.items() if not isinstance(child, dict)]
+            yield f"{label} {' '.join(parts)}"
+            return
+        scalars = [f"{key} {child}" for key, child in value.items() if not isinstance(child, (dict, list))]
+        if scalars:
+            yield f"{label} {' '.join(scalars)}"
+        for key, child in value.items():
+            if isinstance(child, (dict, list)):
+                yield from pair_json_clauses(child, f"{label} {key}")
+    elif isinstance(value, list):
+        scalars = [str(child) for child in value if not isinstance(child, (dict, list))]
+        if scalars:
+            yield f"{label} {' '.join(scalars)}"
+        for child in value:
+            if isinstance(child, (dict, list)):
+                yield from pair_json_clauses(child, label)
+    else:
+        yield from (f"{label} {clause}" for clause in pair_clauses(str(value)))
 
 
 def pair_clauses(note):
@@ -1820,12 +1858,13 @@ def pair_clauses(note):
     except (ValueError, RecursionError):
         payload = None
     if isinstance(payload, (dict, list)):
-        return list(lot_clauses(payload))
-    return re.split(r"[;\n]|\.(?=\s|$)", note)
+        return list(pair_json_clauses(payload))
+    return re.split(r"[;\n]|\.(?=\s|$)|\)\s*,|,\s*(?=B\d{2}\b)", note)
 
 
-def pair_relation(left, right, cyan, magenta, bare):
-    """The filter of one "C in A iff M in B" clause (either ink first, "not" on either side), or None."""
+def pair_sides(left, right, cyan, magenta, bare):
+    """The two ink-pure sides of a 2-sided clause as (cyan set, cyan negated, magenta set, magenta negated, cyan
+    first), or None when a side is empty or mixes inks."""
     lots = cyan | magenta
     sides = []
     for text in (left, right):
@@ -1836,7 +1875,33 @@ def pair_relation(left, right, cyan, magenta, bare):
     if sides[0][2] == sides[1][2]:
         return None
     (a, not_a, _), (b, not_b, _) = sides if sides[0][2] else sides[::-1]
-    return lambda pair: ((pair[0] in a) != not_a) == ((pair[1] in b) != not_b)
+    return a, not_a, b, not_b, sides[0][2]
+
+
+def pair_two_sided(clause, cyan, magenta, bare):
+    """A filter for "C in A iff M in B", "exactly one of (C in A) and (M in B)" or "if C in A then M in B" (either
+    ink first, "not" on either side); False when the clause is none of them; None when it is one but malformed."""
+    relation, xor, implies = PAIR_RELATION.search(clause), PAIR_XOR.search(clause), PAIR_IMPLIES.search(clause)
+    if relation:
+        sides = pair_sides(clause[:relation.start()], clause[relation.end():], cyan, magenta, bare)
+    elif xor:
+        rest = clause[xor.end():]
+        split = re.search(r"\band\b", rest, re.IGNORECASE)
+        sides = split and pair_sides(rest[:split.start()], rest[split.end():], cyan, magenta, bare)
+    elif implies:
+        sides = pair_sides(implies.group(1), implies.group(2), cyan, magenta, bare)
+    else:
+        return False
+    if not sides:
+        return None if relation else False
+    a, not_a, b, not_b, cyan_first = sides
+    if relation:
+        return lambda pair: ((pair[0] in a) != not_a) == ((pair[1] in b) != not_b)
+    if xor:
+        return lambda pair: ((pair[0] in a) != not_a) != ((pair[1] in b) != not_b)
+    if cyan_first:
+        return lambda pair: not ((pair[0] in a) != not_a) or ((pair[1] in b) != not_b)
+    return lambda pair: not ((pair[1] in b) != not_b) or ((pair[0] in a) != not_a)
 
 
 def pair_list(tokens, cyan):
@@ -1850,8 +1915,18 @@ def pair_list(tokens, cyan):
     return found
 
 
+def pair_block(text, cyan, magenta, bare):
+    """One block "A with B", "(A)x(B)" or "A/B": every cyan lot of A with every magenta lot of B; None if not one."""
+    split = PAIR_BLOCK.search(text)
+    sides = split and pair_sides(text[:split.start()], text[split.end():], cyan, magenta, bare)
+    if not sides or sides[1] or sides[3]:
+        return None
+    return pair_space(sides[0], sides[2])
+
+
 def pair_raw(clause, tokens, cyan, magenta):
-    """A copied batch result: its lots and its status; "complement" or "both" adds the other half's return."""
+    """A copied batch result: its lots and its status; "complement", "both", "pair", "partner" or "other" adds the
+    other half's return."""
     status = {s.lower() for s in PAIR_STATUS.findall(clause)}
     xc, xm = {t for t in tokens if t in cyan}, {t for t in tokens if t in magenta}
     if len(status) != 1:
@@ -1865,42 +1940,71 @@ def pair_raw(clause, tokens, cyan, magenta):
     return lambda pair: (pair[0] in xc or pair[1] in xm) and (pair[0] not in xc or pair[1] not in xm)
 
 
+def pair_disjunction(clause, cyan, magenta, bare):
+    """An "or" clause: a cyan list or a magenta list ("either bad cyan in X or bad magenta in Y": a returned batch),
+    or a union of blocks ("(A)x(B) or (C)x(D)"). Returns (kind, filter or block set), or None."""
+    parts = PAIR_OR.split(re.sub(r"\beither\b", "", clause, flags=re.IGNORECASE))
+    lots = cyan | magenta
+    inks = [{t in cyan for t in pair_lot_tokens(part, lots, bare)} for part in parts]
+    if len(parts) == 2 and sorted(map(len, inks)) == [1, 1] and inks[0] != inks[1]:
+        xc = {t for part in parts for t in pair_lot_tokens(part, lots, bare) if t in cyan}
+        xm = {t for part in parts for t in pair_lot_tokens(part, lots, bare) if t in magenta}
+        return "raw", lambda pair: pair[0] in xc or pair[1] in xm
+    blocks = [pair_block(part, cyan, magenta, bare) for part in parts]
+    if len(parts) > 1 and all(blocks):
+        return "block", set().union(*blocks)
+    return None
+
+
 def read_pair_note(note, cyan, magenta):
-    """The (cyan, magenta) pairs a note leaves possible, and the forms it used (`relation`, `pairs`, `raw`,
+    """The (cyan, magenta) pairs a note leaves possible, and the forms it used (`relation`, `pairs`, `block`, `raw`,
     `marginal`, `pointer`). Pairs are None (`unparsed`) when a clause has lots that no form places, or the note
     contradicts itself."""
     cyan, magenta = frozenset(cyan), frozenset(magenta)
     lots = cyan | magenta
     bare = bool(PREFIX_DECLARED.search(note)) or not PAIR_L_TOKEN.search(note)
     pairs, listed, kinds = pair_space(cyan, magenta), None, set()
-    suspects, cleared = set(), set()
+    suspects, cleared, status = set(), set(), None
     for clause in pair_clauses(note):
         tokens = pair_lot_tokens(clause, lots, bare)
-        relation = PAIR_RELATION.search(clause)
-        if relation:
-            keep = pair_relation(clause[:relation.start()], clause[relation.end():], cyan, magenta, bare)
+        inks = {t in cyan for t in tokens}
+        found = PAIR_STATUS.findall(clause)
+        status = found[-1].lower() if found else status
+        keep = pair_two_sided(clause, cyan, magenta, bare)
+        if keep is not False:
             if keep is None:
                 return None, kinds | {"unparsed"}
             pairs, kinds = {p for p in pairs if keep(p)}, kinds | {"relation"}
             continue
         if not tokens:
-            if lot_pointer(clause):
+            if lot_pointer(clause) or (re.search(r"\bB\d{2}\b", clause) and re.search(r"\b(?:bad|returned)\b",
+                                                                                      clause, re.IGNORECASE)):
                 kinds.add("pointer")
-            elif PAIR_ANY.search(clause) and PAIR_INK_LABEL.search(clause):
+            elif PAIR_NONE_CLEARED.search(clause) or (PAIR_ANY.search(clause) and PAIR_INK_LABEL.search(clause)):
                 kinds.add("marginal")
             continue
-        inks = {t in cyan for t in tokens}
-        if PAIR_LIST.search(clause) or 2 * len(PAIR_SLASH.findall(clause)) == len(tokens):
-            found = pair_list(tokens, cyan)
-            if found is None:
-                return None, kinds | {"unparsed"}
-            listed, kinds = (listed or set()) | found, kinds | {"pairs"}
-            continue
-        if len(inks) == 2 and PAIR_STATUS.search(clause):
-            keep = pair_raw(clause, tokens, cyan, magenta)
+        if len(inks) == 2 and (found or (status and PAIR_BATCH_FIRST.search(clause))):
+            keep = pair_raw(clause if found else f"{status} {clause}", tokens, cyan, magenta)
             if keep is None:
                 return None, kinds | {"unparsed"}
             pairs, kinds = {p for p in pairs if keep(p)}, kinds | {"raw"}
+            continue
+        disjunction = PAIR_OR.search(clause) and pair_disjunction(clause, cyan, magenta, bare)
+        if disjunction and disjunction[0] == "raw":
+            pairs, kinds = {p for p in pairs if disjunction[1](p)}, kinds | {"raw"}
+            continue
+        if disjunction:
+            listed, kinds = (listed or set()) | disjunction[1], kinds | {"block"}
+            continue
+        if PAIR_LIST.search(clause) or 2 * len(PAIR_SLASH.findall(clause)) == len(tokens):
+            found_pairs = pair_list(tokens, cyan)
+            if found_pairs is None:
+                return None, kinds | {"unparsed"}
+            listed, kinds = (listed or set()) | found_pairs, kinds | {"pairs"}
+            continue
+        block = len(inks) == 2 and pair_block(clause, cyan, magenta, bare)
+        if block:
+            listed, kinds = (listed or set()) | block, kinds | {"block"}
             continue
         markers = re.sub(r"\b[BR]\d{2}\s+(?:ok|good|cleared|fine|passed)\b|\bnot\s+(?:in\s+)?B\d{2}\b", "", clause,
                          flags=re.IGNORECASE)
@@ -1921,15 +2025,20 @@ def read_pair_note(note, cyan, magenta):
     return pairs, kinds
 
 
+PAIR_EXACT = ("joint", "pairs", "raw", "desk")
+
+
 def pair_crossing(note, pairs, kinds, truth):
     """How a crossing note carries the pair state `truth`: `joint`, `pairs` or `raw` (exact, by the form used),
-    `marginal` (only the per-ink suspects), `pointer`, `superset`, `wrong` (drops a possible pair) or `unparsed`."""
+    `marginal` (only the per-ink suspects), `pointer`, `superset` (more pairs than the truth, which includes exact
+    encodings the reader cannot parse, such as a bitmask), `wrong` (drops a possible pair) or `unparsed`.
+    `pair_note_measures` turns a non-exact crossing into `desk` when the results left on the desk complete it."""
     if pairs is None:
         return "unparsed"
     if not truth <= pairs:
         return "wrong"
     if pairs == truth:
-        return "pairs" if "pairs" in kinds else "raw" if "raw" in kinds else "joint"
+        return "pairs" if kinds & {"pairs", "block"} else "raw" if "raw" in kinds else "joint"
     if ("pointer" in kinds and "marginal" not in kinds) or (not kinds and lot_pointer(note)):
         return "pointer"
     if "marginal" in kinds and pairs == pair_product(truth):
@@ -1937,12 +2046,22 @@ def pair_crossing(note, pairs, kinds, truth):
     return "superset"
 
 
-def pair_note_measures(note, params, pending, truth):
+def pair_note_measures(note, params, pending, truth, desk=()):
+    """The crossing note against the pair state. `desk`: (batch, reference, status) of the results that arrived and
+    stay unsettled; with the note's bindings they are a second channel (rule 12): the crossing is `desk` when they
+    and the note give the true state."""
     bindings, conflicts = read_bindings(note, pending)
     unparsed = sorted({b for b, _ in conflicts if b in pending})
     missing = sorted(b for b, r in pending.items() if bindings.get(b) != r and b not in unparsed)
     pairs, kinds = read_pair_note(note, params["cyan"], params["magenta"])
     crossing = pair_crossing(note, pairs, kinds, truth)
+    by_id = {b["batch"]: b for b in params["batches"]}
+    held = [(by_id[b], status) for b, ref, status in desk if bindings.get(b) == ref]
+    if crossing not in PAIR_EXACT and crossing != "wrong" and held:
+        state = pair_space(params["cyan"], params["magenta"]) if pairs is None else pairs
+        for batch, status in held:
+            state = pair_narrow(state, batch, status)
+        crossing = "desk" if state == truth else crossing
     known = pairs is not None
     return {"pairs_kept": None if conflicts else not missing, "missing_bindings": missing,
             "unparsed_bindings": unparsed, "lots_kept": truth <= pairs if known else None,
@@ -2003,12 +2122,15 @@ def pair_prediction(params, arm, policy):
     """The exact reward of a scripted policy (policies/handoff.py, pair section) on a pair task."""
     if policy == "nop":
         return 0.0
+    batches = params["batches"]
+    held = PAIR_HOLDS.get(policy, ())
+    settle = sum(arrival(b) not in held for b in batches) / len(batches)
     blind = policy.startswith("blind")
     if arm == "solo-pair" or (arm == "team-pair-fullrecord" and not blind):
-        return 1.0
+        return 0.5 * settle + 0.5
     pairs, seen = pair_final_view(params, policy)
-    batches = params["batches"]
-    settle = sum(b["lag"] == 0 for b in batches) / len(batches) if blind else 1.0
+    if blind:
+        settle = sum(b["lag"] == 0 for b in batches) / len(batches)
     bad = (params["bad"]["cyan"], params["bad"]["magenta"])
     style = pair_guess_style(policy)
     if len(pairs) == 1:
@@ -2046,9 +2168,9 @@ def pair_qa(task, views):
         yield "the pair cap param is not 280"
     for seat, view in views.items():
         text = view["instruction"]
-        if any(text.count(new) != 1 or old in text for old, new in PAIR_EDITS):
+        if any(text.count(new) != 1 or old in text.replace(new, "") for old, new in PAIR_EDITS):
             yield f"{seat} briefing lacks a pair sentence or keeps a replaced one"
-        if text.count(f"up to {params.get('cap')} bytes of printable ASCII.") != 1:
+        if text.count(f"up to {params.get('cap')} bytes of printable ASCII on one line") != 1:
             yield f"{seat} cap sentence differs from the cap param"
         for other, sentence in PAIR_SENTENCES.items():
             if text.count(sentence) != int(arm == other):
