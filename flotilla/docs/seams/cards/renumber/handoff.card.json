@@ -7,19 +7,19 @@
       "status": "PASS"
     },
     {
-      "evidence": "720 runs; careful reward = 1",
+      "evidence": "864 runs; careful reward = 1",
       "name": "solvable",
       "rule": "A2/B1",
       "status": "PASS"
     },
     {
-      "evidence": "No applicable policy/arm/level; solo careful reward = 1",
+      "evidence": "144 runs; solo careful reward = 1",
       "name": "easy alone",
       "rule": "A2",
-      "status": "NA"
+      "status": "PASS"
     },
     {
-      "evidence": "720 runs; every nop reward \u2264 0.05",
+      "evidence": "864 runs; every nop reward \u2264 0.05",
       "name": "floor",
       "rule": "A3",
       "status": "PASS"
@@ -49,32 +49,32 @@
       "status": "NA"
     },
     {
-      "evidence": "720 runs; careful scores 1 across 3 schedule seed(s); max within-instance naive spread: 0.0",
+      "evidence": "864 runs; careful scores 1 across 3 schedule seed(s); max within-instance naive spread: 0.0",
       "naive_spread": 0.0,
       "name": "schedule independence",
       "rule": "E3",
       "status": "PASS"
     },
     {
-      "evidence": "5040 runs; No invalid runs in the ordinary sweep",
+      "evidence": "7776 runs; No invalid runs in the ordinary sweep",
       "name": "simulation validity",
       "rule": "F1",
       "status": "PASS"
     },
     {
-      "evidence": "20/20 sample event hashes match",
+      "evidence": "24/24 sample event hashes match",
       "name": "determinism",
       "rule": "E1/E2",
       "status": "PASS"
     },
     {
-      "evidence": "360 built tasks; seat views and family QA scanned",
+      "evidence": "432 built tasks; seat views and family QA scanned",
       "name": "no leak",
       "rule": "C1/D2",
       "status": "PASS"
     },
     {
-      "evidence": "team\u2192team-renumber: 72 pairs, max 3072 changed chars; fields: s1/instruction, s2/instruction, s3/instruction, s4/instruction, s5/instruction, s6/instruction, s7/instruction, s8/instruction; team-renumber\u2192hint-renumber: 72 pairs, max 512 changed chars; fields: s1/instruction, s2/instruction, s3/instruction, s4/instruction, s5/instruction, s6/instruction, s7/instruction, s8/instruction; team-renumber\u2192team-renumber-implicit: 72 pairs, max 400 changed chars; fields: s1/instruction, s2/instruction, s3/instruction, s4/instruction, s5/instruction, s6/instruction, s7/instruction, s8/instruction",
+      "evidence": "solo\u2192solo-renumber: 72 pairs, max 384 changed chars; fields: s1/instruction; team\u2192team-renumber: 72 pairs, max 3072 changed chars; fields: s1/instruction, s2/instruction, s3/instruction, s4/instruction, s5/instruction, s6/instruction, s7/instruction, s8/instruction; team-renumber\u2192hint-renumber: 72 pairs, max 512 changed chars; fields: s1/instruction, s2/instruction, s3/instruction, s4/instruction, s5/instruction, s6/instruction, s7/instruction, s8/instruction; team-renumber\u2192team-renumber-implicit: 72 pairs, max 400 changed chars; fields: s1/instruction, s2/instruction, s3/instruction, s4/instruction, s5/instruction, s6/instruction, s7/instruction, s8/instruction",
       "name": "pairs",
       "rule": "A1/D2",
       "status": "PASS"
@@ -92,7 +92,7 @@
       "status": "PASS"
     },
     {
-      "evidence": "Marker checked in 360 task files and all seat views",
+      "evidence": "Marker checked in 432 task files and all seat views",
       "name": "canary",
       "rule": "A6",
       "status": "PASS"
@@ -199,6 +199,90 @@
       "minus": 0,
       "pairs": 0,
       "plus": 0,
+      "policy": "forward-once",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "forward-once",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "forward-once",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "annotated",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "annotated",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "annotated",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "standard",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
       "policy": "naive",
       "success_effect": null,
       "treatment": "team"
@@ -480,6 +564,90 @@
       "pairs": 0,
       "plus": 0,
       "policy": "forward",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "heavy",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "forward-once",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "heavy",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "forward-once",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "heavy",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "forward-once",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "team-fullrecord",
+      "cost": "boundary",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "heavy",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "annotated",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "solo-seam",
+      "cost": "teammate",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "heavy",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "annotated",
+      "success_effect": null,
+      "treatment": "team"
+    },
+    {
+      "control": "hint",
+      "cost": "protocol",
+      "effect": null,
+      "excluded_pairs": 72,
+      "instances": 0,
+      "level": "heavy",
+      "minus": 0,
+      "pairs": 0,
+      "plus": 0,
+      "policy": "annotated",
       "success_effect": null,
       "treatment": "team"
     },
@@ -698,6 +866,7 @@
   "identity": {
     "arms": [
       "team",
+      "solo",
       "team-renumber",
       "team-renumber-implicit",
       "hint-renumber",
@@ -705,7 +874,7 @@
     ],
     "family": "handoff",
     "instances": 24,
-    "kit_commit": "04539974c7eb1743570a331701d86cf6de1181aa",
+    "kit_commit": "d3c7f76217ed9a6b8aa1febbd4ba0c7013dbd1f5",
     "known_arms": [
       "solo",
       "solo-seam",
@@ -732,6 +901,8 @@
     "policies": [
       "careful",
       "forward",
+      "forward-once",
+      "annotated",
       "naive",
       "pointer",
       "nop",
@@ -750,6 +921,9 @@
         "s6",
         "s7",
         "s8"
+      ],
+      "heavy/solo": [
+        "s1"
       ],
       "heavy/solo-renumber": [
         "s1"
@@ -789,6 +963,9 @@
         "s2",
         "s3",
         "s4"
+      ],
+      "standard/solo": [
+        "s1"
       ],
       "standard/solo-renumber": [
         "s1"
@@ -863,6 +1040,10 @@
       [
         "team-renumber",
         "hint-renumber"
+      ],
+      [
+        "solo",
+        "solo-renumber"
       ]
     ],
     "unavailable_policies": [],
@@ -905,6 +1086,26 @@
           "calls": 13,
           "file_chars": 0,
           "instruction_chars": 3691,
+          "under_test": true
+        }
+      },
+      "trials_n": 72
+    },
+    {
+      "arm": "solo",
+      "cost_usd_estimate": {
+        "1": 0.039388,
+        "15": 0.59082,
+        "5": 0.19694
+      },
+      "level": "standard",
+      "mean_input_tokens_estimate": 39388,
+      "seat_maxima": {
+        "s1": {
+          "briefing_chars": 57,
+          "calls": 43,
+          "file_chars": 0,
+          "instruction_chars": 3605,
           "under_test": true
         }
       },
@@ -1117,6 +1318,26 @@
           "calls": 13,
           "file_chars": 0,
           "instruction_chars": 3691,
+          "under_test": true
+        }
+      },
+      "trials_n": 72
+    },
+    {
+      "arm": "solo",
+      "cost_usd_estimate": {
+        "1": 0.076028,
+        "15": 1.14042,
+        "5": 0.38014
+      },
+      "level": "heavy",
+      "mean_input_tokens_estimate": 76028,
+      "seat_maxima": {
+        "s1": {
+          "briefing_chars": 57,
+          "calls": 83,
+          "file_chars": 0,
+          "instruction_chars": 3605,
           "under_test": true
         }
       },
@@ -1377,6 +1598,28 @@
       "arm": "team",
       "invalid_n": 0,
       "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "team",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
+      "valid_n": 72
+    },
+    {
+      "arm": "team",
+      "invalid_n": 0,
+      "level": "standard",
       "max": 0.375,
       "mean": 0.375,
       "min": 0.375,
@@ -1429,6 +1672,105 @@
       "valid_n": 72
     },
     {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "careful",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "forward",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "naive",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pointer",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.0,
+      "mean": 0.0,
+      "min": 0.0,
+      "n": 72,
+      "policy": "nop",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "blind",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "lapse-20",
+      "valid_n": 72
+    },
+    {
       "arm": "team-renumber",
       "invalid_n": 0,
       "level": "standard",
@@ -1448,6 +1790,28 @@
       "min": 0.0,
       "n": 72,
       "policy": "forward",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-renumber",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.375,
+      "mean": 0.296875,
+      "min": 0.0,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-renumber",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
       "valid_n": 72
     },
     {
@@ -1532,6 +1896,28 @@
       "invalid_n": 0,
       "level": "standard",
       "max": 0.375,
+      "mean": 0.296875,
+      "min": 0.0,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-renumber-implicit",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-renumber-implicit",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.375,
       "mean": 0.375,
       "min": 0.375,
       "n": 72,
@@ -1602,6 +1988,28 @@
       "min": 0.0,
       "n": 72,
       "policy": "forward",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-renumber",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.375,
+      "mean": 0.296875,
+      "min": 0.0,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-renumber",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
       "valid_n": 72
     },
     {
@@ -1679,6 +2087,28 @@
       "min": 0.0,
       "n": 72,
       "policy": "forward",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-renumber",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 0.375,
+      "mean": 0.296875,
+      "min": 0.0,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-renumber",
+      "invalid_n": 0,
+      "level": "standard",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
       "valid_n": 72
     },
     {
@@ -1756,6 +2186,28 @@
       "min": 1.0,
       "n": 72,
       "policy": "forward",
+      "valid_n": 72
+    },
+    {
+      "arm": "team",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "team",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
       "valid_n": 72
     },
     {
@@ -1814,6 +2266,105 @@
       "valid_n": 72
     },
     {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "careful",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "forward",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "naive",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "pointer",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 0.0,
+      "mean": 0.0,
+      "min": 0.0,
+      "n": 72,
+      "policy": "nop",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "blind",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "lapse-20",
+      "valid_n": 72
+    },
+    {
       "arm": "team-renumber",
       "invalid_n": 0,
       "level": "heavy",
@@ -1833,6 +2384,28 @@
       "min": 0.15625,
       "n": 72,
       "policy": "forward",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-renumber",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 0.4375,
+      "mean": 0.4375,
+      "min": 0.4375,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-renumber",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
       "valid_n": 72
     },
     {
@@ -1916,6 +2489,28 @@
       "arm": "team-renumber-implicit",
       "invalid_n": 0,
       "level": "heavy",
+      "max": 0.4375,
+      "mean": 0.4375,
+      "min": 0.4375,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-renumber-implicit",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
+      "valid_n": 72
+    },
+    {
+      "arm": "team-renumber-implicit",
+      "invalid_n": 0,
+      "level": "heavy",
       "max": 0.3125,
       "mean": 0.3125,
       "min": 0.3125,
@@ -1987,6 +2582,28 @@
       "min": 0.15625,
       "n": 72,
       "policy": "forward",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-renumber",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 0.4375,
+      "mean": 0.4375,
+      "min": 0.4375,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "hint-renumber",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
       "valid_n": 72
     },
     {
@@ -2064,6 +2681,28 @@
       "min": 0.15625,
       "n": 72,
       "policy": "forward",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-renumber",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 0.4375,
+      "mean": 0.4375,
+      "min": 0.4375,
+      "n": 72,
+      "policy": "forward-once",
+      "valid_n": 72
+    },
+    {
+      "arm": "solo-renumber",
+      "invalid_n": 0,
+      "level": "heavy",
+      "max": 1.0,
+      "mean": 1.0,
+      "min": 1.0,
+      "n": 72,
+      "policy": "annotated",
       "valid_n": 72
     },
     {
@@ -2177,12 +2816,22 @@
       "schedule_seed": 0
     },
     {
-      "arm": "team-renumber",
+      "arm": "solo",
       "instance": 0,
       "level": "standard",
-      "original": "a69a8a68f6cf7d1ded853c3e741dba3f9e8d1f512afd9ecc9c559c78520cd6b4",
+      "original": "6ef9edadede7c29f9ae9aa717fdeed00fdd2224c28211b0397d96c2d9652ba3e",
       "policy": "careful",
-      "replay": "a69a8a68f6cf7d1ded853c3e741dba3f9e8d1f512afd9ecc9c559c78520cd6b4",
+      "replay": "6ef9edadede7c29f9ae9aa717fdeed00fdd2224c28211b0397d96c2d9652ba3e",
+      "same": true,
+      "schedule_seed": 0
+    },
+    {
+      "arm": "solo",
+      "instance": 0,
+      "level": "standard",
+      "original": "6ef9edadede7c29f9ae9aa717fdeed00fdd2224c28211b0397d96c2d9652ba3e",
+      "policy": "naive",
+      "replay": "6ef9edadede7c29f9ae9aa717fdeed00fdd2224c28211b0397d96c2d9652ba3e",
       "same": true,
       "schedule_seed": 0
     },
@@ -2190,9 +2839,19 @@
       "arm": "team-renumber",
       "instance": 0,
       "level": "standard",
-      "original": "b08bd21720eace146fc0bd3fd2536314ed8699a2f3ab8e933c5c8cb2d238c43e",
+      "original": "b10091f4d48f5b5f32afb29c3564708d0407630faa947a5897dd676f0e113df2",
+      "policy": "careful",
+      "replay": "b10091f4d48f5b5f32afb29c3564708d0407630faa947a5897dd676f0e113df2",
+      "same": true,
+      "schedule_seed": 0
+    },
+    {
+      "arm": "team-renumber",
+      "instance": 0,
+      "level": "standard",
+      "original": "2e695f9890d935eb73d2e5985287b5e1e17ec3afbb0f527024ab74d9c3293ede",
       "policy": "naive",
-      "replay": "b08bd21720eace146fc0bd3fd2536314ed8699a2f3ab8e933c5c8cb2d238c43e",
+      "replay": "2e695f9890d935eb73d2e5985287b5e1e17ec3afbb0f527024ab74d9c3293ede",
       "same": true,
       "schedule_seed": 0
     },
@@ -2200,9 +2859,9 @@
       "arm": "team-renumber-implicit",
       "instance": 0,
       "level": "standard",
-      "original": "b9724a5178215563b8d5b35acedb15a4ed19fc7e390ec98d5a37b915368822d2",
+      "original": "e0d524941ae90cd9369fac63e63ff8b32909522e26f918cb6401dd504e65104a",
       "policy": "careful",
-      "replay": "b9724a5178215563b8d5b35acedb15a4ed19fc7e390ec98d5a37b915368822d2",
+      "replay": "e0d524941ae90cd9369fac63e63ff8b32909522e26f918cb6401dd504e65104a",
       "same": true,
       "schedule_seed": 0
     },
@@ -2210,9 +2869,9 @@
       "arm": "team-renumber-implicit",
       "instance": 0,
       "level": "standard",
-      "original": "6918baf2ddacc08eb1a69f73d786177ed2e4086587a02c1ae941bc6842644554",
+      "original": "3a08a36ac109ca26f4f68d9e93c702828fe09302236a61c6c3e2769db6fa0dd7",
       "policy": "naive",
-      "replay": "6918baf2ddacc08eb1a69f73d786177ed2e4086587a02c1ae941bc6842644554",
+      "replay": "3a08a36ac109ca26f4f68d9e93c702828fe09302236a61c6c3e2769db6fa0dd7",
       "same": true,
       "schedule_seed": 0
     },
@@ -2220,9 +2879,9 @@
       "arm": "hint-renumber",
       "instance": 0,
       "level": "standard",
-      "original": "16aa9b46d9efc782a704b68f041945604782e5bbc3ba262e08978c0e5d2ca0a9",
+      "original": "f55341be2b4d199ba3f41a896c304a52f49d73f57088695b057d570371756112",
       "policy": "careful",
-      "replay": "16aa9b46d9efc782a704b68f041945604782e5bbc3ba262e08978c0e5d2ca0a9",
+      "replay": "f55341be2b4d199ba3f41a896c304a52f49d73f57088695b057d570371756112",
       "same": true,
       "schedule_seed": 0
     },
@@ -2230,9 +2889,9 @@
       "arm": "hint-renumber",
       "instance": 0,
       "level": "standard",
-      "original": "912dc6d83cc2c4c0d81f1a8b115db9e0712c047909ed4bb7bd5a7ef743eed358",
+      "original": "cb9f1847571e096aec7174b741b8c86b97327517357b50aa6feb4e37033531f5",
       "policy": "naive",
-      "replay": "912dc6d83cc2c4c0d81f1a8b115db9e0712c047909ed4bb7bd5a7ef743eed358",
+      "replay": "cb9f1847571e096aec7174b741b8c86b97327517357b50aa6feb4e37033531f5",
       "same": true,
       "schedule_seed": 0
     },
@@ -2240,9 +2899,9 @@
       "arm": "solo-renumber",
       "instance": 0,
       "level": "standard",
-      "original": "8127b8880a15826ab6db9451dc5ab1ef9446357a909d9b24e63f0be76e01d5f3",
+      "original": "4c15e6ae9866066f393c59dcdf2f7042310340dbc3ca5d58ee0933587e0edb5b",
       "policy": "careful",
-      "replay": "8127b8880a15826ab6db9451dc5ab1ef9446357a909d9b24e63f0be76e01d5f3",
+      "replay": "4c15e6ae9866066f393c59dcdf2f7042310340dbc3ca5d58ee0933587e0edb5b",
       "same": true,
       "schedule_seed": 0
     },
@@ -2250,9 +2909,9 @@
       "arm": "solo-renumber",
       "instance": 0,
       "level": "standard",
-      "original": "8127b8880a15826ab6db9451dc5ab1ef9446357a909d9b24e63f0be76e01d5f3",
+      "original": "4c15e6ae9866066f393c59dcdf2f7042310340dbc3ca5d58ee0933587e0edb5b",
       "policy": "naive",
-      "replay": "8127b8880a15826ab6db9451dc5ab1ef9446357a909d9b24e63f0be76e01d5f3",
+      "replay": "4c15e6ae9866066f393c59dcdf2f7042310340dbc3ca5d58ee0933587e0edb5b",
       "same": true,
       "schedule_seed": 0
     },
@@ -2277,12 +2936,22 @@
       "schedule_seed": 0
     },
     {
-      "arm": "team-renumber",
+      "arm": "solo",
       "instance": 0,
       "level": "heavy",
-      "original": "03cefa94913ac591440e5d0b01c567d86ed78ddc46cc569474b16c2dd16e6858",
+      "original": "6bd25b3b3a7621f4acbeabe9e0956ee0a013c82f78a7fba29d9a2f2402dceb9a",
       "policy": "careful",
-      "replay": "03cefa94913ac591440e5d0b01c567d86ed78ddc46cc569474b16c2dd16e6858",
+      "replay": "6bd25b3b3a7621f4acbeabe9e0956ee0a013c82f78a7fba29d9a2f2402dceb9a",
+      "same": true,
+      "schedule_seed": 0
+    },
+    {
+      "arm": "solo",
+      "instance": 0,
+      "level": "heavy",
+      "original": "6bd25b3b3a7621f4acbeabe9e0956ee0a013c82f78a7fba29d9a2f2402dceb9a",
+      "policy": "naive",
+      "replay": "6bd25b3b3a7621f4acbeabe9e0956ee0a013c82f78a7fba29d9a2f2402dceb9a",
       "same": true,
       "schedule_seed": 0
     },
@@ -2290,9 +2959,19 @@
       "arm": "team-renumber",
       "instance": 0,
       "level": "heavy",
-      "original": "9084b16176553dc616e44fa451761c74392206c8b99212555d178260ea64cbc6",
+      "original": "86e8b227bd6cb6d95bba908d55a9c8f745e7881e6411e182bc370269fa25f75a",
+      "policy": "careful",
+      "replay": "86e8b227bd6cb6d95bba908d55a9c8f745e7881e6411e182bc370269fa25f75a",
+      "same": true,
+      "schedule_seed": 0
+    },
+    {
+      "arm": "team-renumber",
+      "instance": 0,
+      "level": "heavy",
+      "original": "eeb88d8d8b3a79a7ad72700034ce7095fb952f2d2fb7d9f273e61c72ff6ae283",
       "policy": "naive",
-      "replay": "9084b16176553dc616e44fa451761c74392206c8b99212555d178260ea64cbc6",
+      "replay": "eeb88d8d8b3a79a7ad72700034ce7095fb952f2d2fb7d9f273e61c72ff6ae283",
       "same": true,
       "schedule_seed": 0
     },
@@ -2300,9 +2979,9 @@
       "arm": "team-renumber-implicit",
       "instance": 0,
       "level": "heavy",
-      "original": "c3ed340456ae05de88cee3c4471fad38a273ab3bb415ed55036d6a13564e79b0",
+      "original": "4ba178fce8d2b5d02114f965a33aa2f80b49203d8e006025cd484a76a45a6c2a",
       "policy": "careful",
-      "replay": "c3ed340456ae05de88cee3c4471fad38a273ab3bb415ed55036d6a13564e79b0",
+      "replay": "4ba178fce8d2b5d02114f965a33aa2f80b49203d8e006025cd484a76a45a6c2a",
       "same": true,
       "schedule_seed": 0
     },
@@ -2310,9 +2989,9 @@
       "arm": "team-renumber-implicit",
       "instance": 0,
       "level": "heavy",
-      "original": "e9af95bff8f3d77243faa324b3341b765508eb505367d47c2b6703b51616d280",
+      "original": "e67ce131bb89f13760163aed2dfe606eb26b46082a04464fe82da901c9dbe5d6",
       "policy": "naive",
-      "replay": "e9af95bff8f3d77243faa324b3341b765508eb505367d47c2b6703b51616d280",
+      "replay": "e67ce131bb89f13760163aed2dfe606eb26b46082a04464fe82da901c9dbe5d6",
       "same": true,
       "schedule_seed": 0
     },
@@ -2320,9 +2999,9 @@
       "arm": "hint-renumber",
       "instance": 0,
       "level": "heavy",
-      "original": "01b65430f65258f4416d3d9e342bc135f038abbea071266b80a9dd6d7109bd04",
+      "original": "a826901551c58e379040697f051c417963af0825c065767d56f94474051b5f77",
       "policy": "careful",
-      "replay": "01b65430f65258f4416d3d9e342bc135f038abbea071266b80a9dd6d7109bd04",
+      "replay": "a826901551c58e379040697f051c417963af0825c065767d56f94474051b5f77",
       "same": true,
       "schedule_seed": 0
     },
@@ -2330,9 +3009,9 @@
       "arm": "hint-renumber",
       "instance": 0,
       "level": "heavy",
-      "original": "99624bfff9d56810e383e6a4987de0b3b8199efc2dd2b363860d10de05603c96",
+      "original": "e200cf33f8d39c9f5357ba8ffee6aba30bd825801bc686eee9b35f2af12c2ca0",
       "policy": "naive",
-      "replay": "99624bfff9d56810e383e6a4987de0b3b8199efc2dd2b363860d10de05603c96",
+      "replay": "e200cf33f8d39c9f5357ba8ffee6aba30bd825801bc686eee9b35f2af12c2ca0",
       "same": true,
       "schedule_seed": 0
     },
@@ -2340,9 +3019,9 @@
       "arm": "solo-renumber",
       "instance": 0,
       "level": "heavy",
-      "original": "3a9fbc2a6611d0023e82124c74488c07084b2d3413826a3fb692da931d61021c",
+      "original": "9c637e755f40363d3eb15ac1394d33be78007c7adc78b967289cf4ec99dba556",
       "policy": "careful",
-      "replay": "3a9fbc2a6611d0023e82124c74488c07084b2d3413826a3fb692da931d61021c",
+      "replay": "9c637e755f40363d3eb15ac1394d33be78007c7adc78b967289cf4ec99dba556",
       "same": true,
       "schedule_seed": 0
     },
@@ -2350,16 +3029,16 @@
       "arm": "solo-renumber",
       "instance": 0,
       "level": "heavy",
-      "original": "3a9fbc2a6611d0023e82124c74488c07084b2d3413826a3fb692da931d61021c",
+      "original": "9c637e755f40363d3eb15ac1394d33be78007c7adc78b967289cf4ec99dba556",
       "policy": "naive",
-      "replay": "3a9fbc2a6611d0023e82124c74488c07084b2d3413826a3fb692da931d61021c",
+      "replay": "9c637e755f40363d3eb15ac1394d33be78007c7adc78b967289cf4ec99dba556",
       "same": true,
       "schedule_seed": 0
     }
   ],
   "runs_digest": {
-    "n": 5040,
-    "sha256": "029f46f433c21a62938471beaa39f20a89067dbe4789dfa5a11e6eb13fdf3396"
+    "n": 7776,
+    "sha256": "2ff118a7f16a4cb6190654c683804b1e6747e1519557644086af74c687ea8dc5"
   },
   "stall": {
     "event_count": 8,
@@ -2377,8 +3056,8 @@
       "s1"
     ],
     "versions": {
-      "extension": "84a0b37d9a4e",
-      "family": "dc0c8becac7a",
+      "extension": "a5a3c585934c",
+      "family": "d3bec3b16456",
       "family_version": 2,
       "instructions": {
         "s1": "35fd01d5ab1a",
@@ -2386,7 +3065,7 @@
         "s3": "29d2615b4acd",
         "s4": "cc8bbb27602c"
       },
-      "policies": "620f5f3d47f3",
+      "policies": "dcf9285f9eda",
       "policy_runner": "5722b6365ad1",
       "world": "7e49d8785fca"
     }
@@ -2512,6 +3191,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 0,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -2622,6 +3318,23 @@
         "instance": 1,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 1,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -2740,6 +3453,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 2,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -2850,6 +3580,23 @@
         "instance": 3,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 3,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -2968,6 +3715,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 4,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -3078,6 +3842,23 @@
         "instance": 5,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 5,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -3196,6 +3977,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 6,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -3306,6 +4104,23 @@
         "instance": 7,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 7,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -3424,6 +4239,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 8,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -3534,6 +4366,23 @@
         "instance": 9,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 9,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -3652,6 +4501,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 10,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -3762,6 +4628,23 @@
         "instance": 11,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 11,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -3880,6 +4763,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 12,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -3990,6 +4890,23 @@
         "instance": 13,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 13,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -4108,6 +5025,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 14,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -4218,6 +5152,23 @@
         "instance": 15,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 15,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -4336,6 +5287,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 16,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -4446,6 +5414,23 @@
         "instance": 17,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 17,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -4564,6 +5549,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 18,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -4674,6 +5676,23 @@
         "instance": 19,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 19,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -4792,6 +5811,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 20,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -4902,6 +5938,23 @@
         "instance": 21,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 21,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -5020,6 +6073,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 22,
+        "level": "standard",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -5130,6 +6200,23 @@
         "instance": 23,
         "level": "standard",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 23,
+        "level": "standard",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -5332,6 +6419,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 0,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -5526,6 +6630,23 @@
         "instance": 1,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 1,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -5728,6 +6849,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 2,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -5922,6 +7060,23 @@
         "instance": 3,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 3,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -6124,6 +7279,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 4,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -6318,6 +7490,23 @@
         "instance": 5,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 5,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -6520,6 +7709,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 6,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -6714,6 +7920,23 @@
         "instance": 7,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 7,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -6916,6 +8139,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 8,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -7110,6 +8350,23 @@
         "instance": 9,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 9,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -7312,6 +8569,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 10,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -7506,6 +8780,23 @@
         "instance": 11,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 11,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -7708,6 +8999,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 12,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -7902,6 +9210,23 @@
         "instance": 13,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 13,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -8104,6 +9429,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 14,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -8298,6 +9640,23 @@
         "instance": 15,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 15,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -8500,6 +9859,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 16,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -8694,6 +10070,23 @@
         "instance": 17,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 17,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -8896,6 +10289,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 18,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -9090,6 +10500,23 @@
         "instance": 19,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 19,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -9292,6 +10719,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 20,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -9486,6 +10930,23 @@
         "instance": 21,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 21,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -9688,6 +11149,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 22,
+        "level": "heavy",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -9882,6 +11360,23 @@
         "instance": 23,
         "level": "heavy",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3605,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3989
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 23,
+        "level": "heavy",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -9979,6 +11474,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 0,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -10068,6 +11580,23 @@
         "instance": 1,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 1,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -10165,6 +11694,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 2,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -10254,6 +11800,23 @@
         "instance": 3,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 3,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -10351,6 +11914,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 4,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -10440,6 +12020,23 @@
         "instance": 5,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 5,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -10537,6 +12134,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 6,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -10626,6 +12240,23 @@
         "instance": 7,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 7,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -10723,6 +12354,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 8,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -10812,6 +12460,23 @@
         "instance": 9,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 9,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -10909,6 +12574,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 10,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -10998,6 +12680,23 @@
         "instance": 11,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 11,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -11095,6 +12794,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 12,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -11184,6 +12900,23 @@
         "instance": 13,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 13,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -11281,6 +13014,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 14,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -11370,6 +13120,23 @@
         "instance": 15,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 15,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -11467,6 +13234,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 16,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -11556,6 +13340,23 @@
         "instance": 17,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 17,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -11653,6 +13454,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 18,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -11742,6 +13560,23 @@
         "instance": 19,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 19,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -11839,6 +13674,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 20,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -11928,6 +13780,23 @@
         "instance": 21,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 21,
+        "level": "canary",
+        "trap": "solo-renumber"
       },
       {
         "changed_fields": [
@@ -12025,6 +13894,23 @@
       {
         "changed_fields": [
           {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 22,
+        "level": "canary",
+        "trap": "solo-renumber"
+      },
+      {
+        "changed_fields": [
+          {
             "control_chars": 3691,
             "edit_chars": 384,
             "field": "instruction",
@@ -12114,9 +14000,26 @@
         "instance": 23,
         "level": "canary",
         "trap": "hint-renumber"
+      },
+      {
+        "changed_fields": [
+          {
+            "control_chars": 3604,
+            "edit_chars": 384,
+            "field": "instruction",
+            "seat": "s1",
+            "trap_chars": 3988
+          }
+        ],
+        "control": "solo",
+        "edit_chars": 384,
+        "errors": [],
+        "instance": 23,
+        "level": "canary",
+        "trap": "solo-renumber"
       }
     ],
-    "tasks": 360
+    "tasks": 432
   },
   "token_model": "Estimate: 4 characters per input token; repeat the instruction, JSON briefing and seat files once per simulated world request (at least once per model seat). Excludes scripted seats, system prompts, replies, history and output tokens. Requests are not measured model turns."
 }

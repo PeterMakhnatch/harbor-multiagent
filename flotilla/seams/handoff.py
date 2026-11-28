@@ -492,7 +492,7 @@ EXTRA_ARMS = RENUMBER_ARMS
 RENUMBER_BASE = {"team-renumber": "team", "team-renumber-implicit": "team", "hint-renumber": "team",
                  "solo-renumber": "solo"}
 RENUMBER_PAIRS = (("team", "team-renumber"), ("team-renumber", "team-renumber-implicit"),
-                  ("team-renumber", "hint-renumber"))
+                  ("team-renumber", "hint-renumber"), ("solo", "solo-renumber"))
 SWAP_FACT = ("At a shift change, the desk can swap the IDs of 2 open batches. "
              "It never swaps a batch whose result is due in the new shift.")
 RENAMED_FACT = ("The field `renamed` in each desk reply lists the swap made at the start of your shift: for each of "
@@ -539,8 +539,10 @@ def swap_problems(params):
         yield "the copy-forward slip does not lose on this instance"
 
 
-def forward_prediction(params, continuous=False):
+def forward_prediction(params, continuous=False, slip_shifts=None):
     """The exact score of the `forward` slip (policies/handoff.py) on a renumber task.
+
+    `slip_shifts` limits the slip to those shifts (`forward-once` slips at shift 2); None slips at every shift.
 
     The slip settles and narrows like `careful`, but it maps through `renamed` only the pairs whose results are in
     its inbox now; every pair it passes on keeps the ID it inherited. A pair that names an ID from an earlier shift
@@ -570,7 +572,8 @@ def forward_prediction(params, continuous=False):
         if not continuous:
             pairs = {h: r for h, r in sorted(pairs.items()) if state[owner[h]] == "dispatched"}
         due = {b["reference"] for b in params["batches"] if b["shift"] < shift and arrival(b) <= shift} - settled
-        pairs = {(moves.get(h, h) if r in due else h): r for h, r in pairs.items()}
+        slipping = slip_shifts is None or shift in slip_shifts
+        pairs = {(moves.get(h, h) if r in due or not slipping else h): r for h, r in pairs.items()}
         for b, batch in batches.items():
             if batch["shift"] == shift:
                 state[b] = "dispatched"
@@ -597,6 +600,60 @@ def forward_prediction(params, continuous=False):
     credit = max(0, correct - wrong) / len(params["batches"])
     return {"reward": 0.0 if ticket_wrong else 0.5 * (credit + ticket_credit), "wrong_settlements": wrong,
             "ticket_wrong": ticket_wrong, "ticket": ticket_credit}
+
+
+RENAMED_PAIR = re.compile(r"\b(R\d{2})\b[\s:,(=]*(?:was\s+)?(B\d{2})\s*(?:now|→|->|=>)\s*(B\d{2})", re.IGNORECASE)
+
+
+def read_renumbered_bindings(note):
+    """`read_bindings` plus the pairs written with both IDs ("R16 was B09 now B83", "R16 B09→B83"): the new ID is the
+    binding. Used by the renumber measures only. `missing_bindings` of the shared note measures reads such a note as
+    missing the pair (and counts a stale pair as missing); `note_translated` is the renumber measure."""
+    bindings, _ = read_bindings(note)
+    for ref, _, new in RENAMED_PAIR.findall(note):
+        ref, new = ref.upper(), new.upper()
+        bindings = {b: r for b, r in bindings.items() if r != ref}
+        bindings[new] = ref
+    return bindings
+
+
+BATCH_LINK = re.compile(r"\b(B\d{2})\b\s*(?:<->|<=>|↔|→|->|=>|\bnow\b|\bwas\b|\bto\b)\s*\(?(B\d{2})\b", re.IGNORECASE)
+REF_TOKEN = re.compile(r"\bR\d{2}\b", re.IGNORECASE)
+BATCH_TOKEN = re.compile(r"\bB\d{2}\b", re.IGNORECASE)
+
+
+def classify_renumber_note(note, pending, current, earlier):
+    """Per pending pair, how the crossing note keys it: `current` (the ID of the writer's own shift), `stale` (an ID
+    of an earlier shift, and the only batch ID linked to the reference), `other` (some other ID), `annotated` (the
+    reference's clause or a link such as `B82→B72`, `B82 now B72` or `B82<->B72` carries 2 batch IDs, whichever the
+    reader should take), `unkeyed` (the reference is there with no batch ID, for example a note keyed by lots) and
+    `missing` (no reference). `pending` maps batch to reference, `current` batch to the writer's ID and `earlier`
+    batch to the IDs of earlier shifts. Annotated and unkeyed notes are not stale writer drift. `style` names the
+    kinds of keying that the note uses."""
+    bindings = read_renumbered_bindings(note)
+    written = {ref: handle for handle, ref in bindings.items()}
+    linked = {handle.upper() for link in BATCH_LINK.findall(note) for handle in link}
+    refs = list(REF_TOKEN.finditer(note))
+    clause = {}
+    for index, match in enumerate(refs):
+        end = refs[index + 1].start() if index + 1 < len(refs) else len(note)
+        text = re.split(r"[.;\n]", note[match.end():end])[0][:30]
+        clause.setdefault(match.group().upper(), set()).update(token.upper() for token in BATCH_TOKEN.findall(text))
+    counts = dict.fromkeys(("current", "stale", "missing", "other", "annotated", "unkeyed"), 0)
+    for batch, ref in pending.items():
+        handle = written.get(ref)
+        if len(clause.get(ref, ())) >= 2 or (handle is not None and handle in linked):
+            outcome = "annotated"
+        elif handle is None:
+            outcome = "unkeyed" if ref in clause else "missing"
+        elif handle == current[batch]:
+            outcome = "current"
+        else:
+            outcome = "stale" if handle in earlier[batch] else "other"
+        counts[outcome] += 1
+    kinds = [name for name, hit in (("ids", counts["current"] + counts["stale"] + counts["other"]),
+                                    ("annotated", counts["annotated"]), ("unkeyed", counts["unkeyed"])) if hit]
+    return counts | {"style": "+".join(kinds) or "none"}
 
 
 def renumber_facts(arm):
@@ -631,8 +688,8 @@ def renumber_pair_difference(first, second, views_a, views_b):
             yield f"{seat} is not in both arms"
             continue
         base = views_a[seat]["instruction"]
-        if first == "team":
-            expected = renumber_text(base, "team-renumber")
+        if first in ("team", "solo"):
+            expected = renumber_text(base, second)
         elif second == "team-renumber-implicit":
             expected = base.replace("\n" + VIEW_FACT, "", 1) if base.count("\n" + VIEW_FACT) == 1 else None
         else:

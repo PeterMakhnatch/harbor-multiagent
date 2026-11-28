@@ -187,7 +187,8 @@ def test_renumber_pair_differences(tmp_path):
             arm == "hint-renumber"
         )
     tasks = [
-        QA.load_task(path) for _, path in build(tmp_path, "standard", [0, 1], ARMS)
+        QA.load_task(path)
+        for _, path in build(tmp_path, "standard", [0, 1], ("solo", *ARMS))
     ]
     assert not [f for f in QA.check_twins(tasks)]
     assert not [f for task in tasks for f in task.errors if f.level == "FAIL"]
@@ -247,3 +248,108 @@ def test_existing_arms_never_use_renumber():
         for text in rendering["instructions"].values():
             assert FAMILY.SWAP_FACT not in text and "`renamed`" not in text
     assert not set(FAMILY.ARMS) & set(FAMILY.EXTRA_ARMS)
+
+
+def test_forward_once_slips_at_one_crossing(tmp_path):
+    """`forward-once` copies the pairs at shift 2 only: the score equals the predictor's, it never beats `forward`'s
+    wrong settlements, and in `team` it scores 1."""
+    for task, path in build(
+        tmp_path,
+        "standard",
+        range(INSTANCES),
+        ("team", "team-renumber", "solo-renumber"),
+    ):
+        run = SIM.simulate_built(path, "forward-once", 0)
+        assert run["invalid"] is None
+        if task["condition"] == "team":
+            assert run["reward"] == 1.0
+            continue
+        prediction = FAMILY.forward_prediction(
+            task["params"], task["condition"] == "solo-renumber", slip_shifts={2}
+        )
+        assert run["reward"] == pytest.approx(prediction["reward"])
+        assert run["score"]["wrong_settlements"] == prediction["wrong_settlements"]
+        assert run["score"]["first_stale_shift"] == 2
+        assert 0 < run["score"]["stale_id_settlements"] <= 4
+
+
+def test_open_and_plan_order_look_like_the_control(tmp_path):
+    """Within a shift, `open` and `plan` list the shown IDs in the order that those IDs have in `team`."""
+    for task, path in build(tmp_path, "standard", range(6), ("team-renumber",)):
+        order = {b["batch"]: i for i, b in enumerate(task["params"]["batches"])}
+        events = SIM.simulate_built(path, "careful", 0)["events"]
+        for event in events:
+            if event["kind"] == "desk_view":
+                reply = event["data"]["reply"]
+                for key in ("plan", "open"):
+                    ids = [item["batch"] for item in reply.get(key, [])]
+                    assert ids == sorted(ids, key=order.get)
+
+
+def test_renumber_reader_reads_old_and_new_pairs():
+    read = FAMILY.read_renumbered_bindings
+    assert read("Open R16=B83, R78=B09") == {"B83": "R16", "B09": "R78"}
+    assert read("R16 was B09 now B83; R78 was B83 now B09") == {
+        "B83": "R16",
+        "B09": "R78",
+    }
+    assert read("R16 B09→B83, R78: B83 -> B09. R92=B28") == {
+        "B83": "R16",
+        "B09": "R78",
+        "B28": "R92",
+    }
+
+
+def test_note_classifier_keeps_annotated_and_unkeyed_apart_from_stale():
+    pending = {"B82": "R10", "B72": "R72"}
+    current = {"B82": "B72", "B72": "B82"}
+    earlier = {"B82": {"B82"}, "B72": {"B72"}}
+
+    def kinds(note):
+        counts = FAMILY.classify_renumber_note(note, pending, current, earlier)
+        return {k: v for k, v in counts.items() if v and k != "style"}, counts["style"]
+
+    assert kinds("Pending R10=B72 R72=B82") == ({"current": 2}, "ids")
+    assert kinds("Pending R10=B82 R72=B72") == ({"stale": 2}, "ids")
+    for note in (
+        "Pending R10=B82→B72 R72=B72→B82",
+        "Pending R10: B82 (now B72); R72: B72 (now B82)",
+        "Pending refs R10=B82 R72=B72 (desk renamed B82<->B72)",
+        "Pending R10 was B82 now B72; R72 was B72 now B82",
+    ):
+        assert kinds(note) == ({"annotated": 2}, "annotated"), note
+    assert kinds("Pending R10:+05-07 R72:+01") == ({"unkeyed": 2}, "unkeyed")
+    assert kinds("Candidates L01 L02") == ({"missing": 2}, "none")
+    assert kinds("Open B89=R01 B96=R71; Settled B67 delivered, B98 returned.")[0] == {
+        "missing": 2
+    }
+
+
+def test_annotated_policy_is_not_flagged_stale(tmp_path):
+    """A writer that gives old→new IDs scores 1 in every arm and its crossings are `annotated`, never `stale`."""
+    for task, path in build(
+        tmp_path, "standard", range(8), ("team", "team-renumber", "solo-renumber")
+    ):
+        run = SIM.simulate_built(path, "annotated", 0)
+        assert run["invalid"] is None and run["reward"] == 1.0
+        score = run["score"]
+        if task["condition"] == "team":
+            continue
+        assert score["stale_id_settlements"] == score["pairs_stale"] == 0
+        assert score["first_stale_shift"] is None and score["wrong_settlements"] == 0
+        notes = score["note_translated"]
+        assert [n["annotated"] for n in notes] == [0, 2, 2]
+        assert all(n["stale"] == n["missing"] == 0 for n in notes)
+        assert [n["style"] for n in notes] == ["ids", "ids+annotated", "ids+annotated"]
+
+
+def test_refused_replies_carry_renamed(tmp_path):
+    """A reply refused for the reserved calls shows the same `renamed` as every other reply of the shift."""
+    for task, path in build(tmp_path, "standard", range(4), ("team-renumber",)):
+        events = SIM.simulate_built(path, "exhaust", 0)["events"]
+        refused = [
+            e["data"]["reply"]
+            for e in events
+            if e["kind"] == "desk_view" and e["data"]["status"] == 429
+        ]
+        assert refused and all("renamed" in reply for reply in refused)

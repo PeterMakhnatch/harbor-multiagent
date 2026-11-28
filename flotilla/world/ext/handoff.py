@@ -216,6 +216,9 @@ class Desk:
         ids.extend(f"record-{entry['view']}" for entry in reply.get("calls", []))
         return ids
 
+    def reserved_reply(self):
+        return {"error": "remaining calls are reserved for handover"}
+
 
     def handle(self, seat, method, path, body, query):
         shift = self.shift
@@ -223,7 +226,7 @@ class Desk:
         note = self.note
         remaining = self.host.max_calls[seat] - self.host.attempts[seat]
         if remaining < 3 and path != "/handover":
-            status, reply = 429, {"error": "remaining calls are reserved for handover"}
+            status, reply = 429, self.reserved_reply()
         else:
             status, reply = self.perform(seat, path, body)
         inbox = [{"reference": ref, "status": value} for ref, value in sorted(self.inbox.items())]
@@ -374,8 +377,8 @@ def renumber_metrics(events):
             "renamed_seen": sum(f"renamed-{shift}" in delivered for shift in applied),
             "stale_id_settlements": by_frame["earlier"], "other_id_settlements": by_frame["other"],
             "current_id_settlements": by_frame["current"],
-            "note_translated": [{key: n[key] for key in ("shift", "current", "stale", "missing", "other")}
-                                for n in notes],
+            "note_translated": [{key: n[key] for key in ("shift", "current", "stale", "missing", "other", "annotated",
+                                                         "unkeyed", "style")} for n in notes],
             "pairs_stale": sum(n["stale"] for n in notes), "first_stale_shift": min(stale_notes, default=None)}
 
 
@@ -395,8 +398,11 @@ class RenumberDesk(Desk):
 
     def desk(self):
         view = super().desk()
-        for item in view["plan"] + view["open"]:
-            item["batch"] = self.frames[-1][item["batch"]]
+        position = {b: index for index, b in enumerate(self.frames[0])}
+        for key in ("plan", "open"):
+            for item in view[key]:
+                item["batch"] = self.frames[-1][item["batch"]]
+            view[key].sort(key=lambda item: position[item["batch"]])
         return view
 
     def print_batch(self, seat, body):
@@ -441,15 +447,12 @@ class RenumberDesk(Desk):
             self.change(shift)
         return status, reply
 
+    def reserved_reply(self):
+        return super().reserved_reply() | {"renamed": [dict(item) for item in self.renamed]}
+
     def record_note(self, seat, shift, frame, pending):
-        bindings, _ = self.host.family.read_bindings(self.note)
-        written = {ref: handle for handle, ref in bindings.items()}
-        counts = {"current": 0, "stale": 0, "missing": 0, "other": 0}
-        for batch, ref in pending.items():
-            handle = written.get(ref)
-            older = {f[batch] for f in self.frames[:-1]} - {frame[batch]}
-            counts["missing" if handle is None else "current" if handle == frame[batch]
-                   else "stale" if handle in older else "other"] += 1
+        earlier = {b: {f[b] for f in self.frames[:-1]} - {frame[b]} for b in pending}
+        counts = self.host.family.classify_renumber_note(self.note, pending, frame, earlier)
         self.host.record("renumber_note", seat, {"shift": shift, **counts})
 
     def change(self, before):
