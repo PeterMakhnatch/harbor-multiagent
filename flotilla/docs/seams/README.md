@@ -57,11 +57,11 @@ The first reading, with the limits of a playtest:
    require the seat to compute a tick (`/await?until=work`).
 4. The 2 smaller models won 8 of 25 playtests. They won none of the 8 `digest` or 6 `handoff` playtests.
 
-### Day 2 (2026-11-28): 4 new `handoff` arm sets, 3 more seat routes, and reasoning effort
+### Day 2 (2026-11-28): 5 new `handoff` arm sets, 3 more seat routes, and reasoning effort
 
 Seats now run through 4 routes: Claude Code, the Codex CLI, omp (Opus, Grok and Sol, with a thinking level)
 and the Antigravity CLI (Gemini). Each new arm set had 2 independent reviews (robustness and clarity) before
-its results were read; the reviews found 1 BLOCKER and 13 MAJOR findings, all fixed.
+its results were read; the reviews found 1 BLOCKER and 17 MAJOR findings, all fixed.
 
 | Run | Route and effort | Result (wins / playtests) |
 |---|---|---|
@@ -70,6 +70,7 @@ its results were read; the reviews found 1 BLOCKER and 13 MAJOR findings, all fi
 | `handoff` `team-implicit-all` | Opus 5.5, omp, thinking `high` / `medium` / `low` / off | 14/16, 8/16, 2/8, 3/8; every seam loss began with a note that names a settled batch |
 | `handoff` `team`, `team-implicit-all`, `team-fullrecord` | Sol (`low`, `high`), Gemini 4 Carbon (Antigravity), Grok 4.7 (omp, `high`) | Sol 42/42 without the record; Gemini 20/20; Grok 16/16; 0 such notes |
 | `void` v2 and `renumber`, Opus at thinking `low` | Opus 5.5, omp | `void` 6/8 against 6/8 in its control; `renumber` 5/8 against 7/8 (1 stale-ID loss) |
+| `pair` v2 (two bad lots; the note must keep a relation) | Sol, Codex CLI (`low`); Opus 5.5, omp (`high`, `medium`) | Sol 14/14; Opus `high` 12/13 (1 seam loss), `medium` 7/8 (1 wrong relation) |
 
 The reading, with the limits of a playtest:
 
@@ -77,8 +78,10 @@ The reading, with the limits of a playtest:
    seat can open it (10 of 17 first notes with the full record, 0 of 52 without it).
 2. Lower thinking makes the Opus pointer note more frequent; high thinking reduces it but does not remove it.
    Fix and report the effort of every seat (AUTHORING rule 31, PILOT.md section 3).
-3. The 4 new arm sets are valid arms, but none separates Sol from a careful team; kill rule 1 of each design
-   fired for Sol. A Sol seam needs a state that a list cannot hold; the next design is `pair` (two bad lots).
+3. The 5 new arm sets are valid arms, but none separates Sol from a careful team; kill rule 1 of each design
+   fired for Sol. Even in `pair`, where no per-ink list can hold the state, Sol kept the exact relation at
+   24/24 crossings. The `pair` note reader misses most live forms (block products, XOR rules, hex masks), so
+   read `pair` results from hand labels until its corpus holds the live notes (AUTHORING rule 30).
 4. Evidence: research-context `bridge/2026-11-19-flotilla/REPORT.md` section 14 and `seams/evidence/day2/`.
 
 ## Two kinds of family
