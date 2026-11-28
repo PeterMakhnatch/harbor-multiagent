@@ -83,7 +83,9 @@ not cover the `instructions/` directory or file permissions.
 16. Exposure and announcement detection accepts a paraphrase. A measure that is constant in an arm is not
     reported for that arm.
 17. Count a size cap in bytes of printable ASCII. A cap in Unicode characters lets a seat pack a compressed copy
-    of the source into the note.
+    of the source into the note. Known violation: the base `handoff` world counts characters (`len(note)`, "up to
+    200 characters"). No live seat used it; all 224 day-2 ceiling notes were ASCII. Fixing it changes the briefing
+    of every arm, so it waits for the next family version.
 
 ## The independent review (step 5)
 
@@ -160,7 +162,28 @@ with `--pair` the matched instances of two arms with an exact McNemar test, n al
     uvx --quiet --python 3.12 --with pyyaml python flotilla/live_wave.py run plan.json --run-dir /tmp/wave1
     uvx --quiet --python 3.12 python flotilla/live_wave.py report /tmp/wave1 --pair team team-implicit
 
-## What the first reviews found (2026-11-25)
+## Rules for references, guesses and readers (2026-11-28)
+
+28. Count a reference (a batch ID, a file name, a pointer to `/log`) as a loss only when the next seat cannot
+    open what it names. Report pointers to hidden referents apart from pointers to visible ones.
+    Evidence: Sol named a batch instead of its lots in 10 of 17 `handoff` first notes when `GET /log` existed and
+    in 0 of 52 when it did not (p = 5.7e-8). All 10 named `/log`, and all 10 won.
+29. Compute ticket credit from evidence the team still holds at filing, or make a guess lose. Otherwise a guess
+    after a lapse breaks even or pays. Evidence: 3 independent reviews of day-2 arm builds (`void`, `views`,
+    `toolfile`) each found a policy that lapses and then guesses and scores at least as well as one that keeps
+    the evidence.
+30. Give every note reader an `unparsed` outcome and a regression corpus of live notes, with bare numbers,
+    braces, "L prefix omitted" and "Candidates=B78 lots" forms. Evidence: at 76822a39 the `handoff` pointer
+    reader was wrong on 11 of 103 first notes; a corpus of 381 hand-labelled notes drove the repair
+    (`test_handoff_reader_cases.py`).
+31. Fix the reasoning effort and the harness of every live seat, and report both. Evidence: the `handoff` pointer
+    loss appeared under Claude Code's default and under omp with thinking `low` (Opus 6 of 8 first notes, all
+    lost). It almost vanished with thinking `high` (1 of 8, p = 0.041).
+32. A stated fact that names a category the writer should keep acts as a hint. Evidence: in `void`, Sol labelled
+    "Firm" sets from shift 1; in `toolfile`, the stated "no journal" named what to keep. State what the other
+    seat will see (rule 27), and check the wording against `hint` before you call the arm implicit.
+
+## What the reviews found (2026-11-25 and 2026-11-28)
 
 | Family | Finding | Rule |
 |---|---|---|
@@ -174,3 +197,9 @@ with `--pair` the matched instances of two arms with an exact McNemar test, n al
 | `digest` | A compressed copy of the manual fitted the cap in Unicode characters | 17 |
 | `week` | One carrier satisfied every rule, so a silent team scored 0.84 | 5 |
 | `week`, `digest` | A play that ran out of time was dropped as invalid, which hides the weakest teams | 9, 14 |
+| `handoff` (11-28) | A pointer counted as a loss even when the next shift could open the batch through `/log` | 28 |
+| `handoff` arms `void`, `views`, `toolfile` (11-28) | A guess after a lapse broke even or paid, because ticket credit ignored lost evidence | 29, 6 |
+| `handoff` (11-28) | The note reader missed bare, braced and "=Bxx lots" forms: 11 of 103 first notes wrong | 30, 16 |
+| `handoff` (11-28) | The pointer loss depended on reasoning effort and harness; the effort was not fixed or recorded | 31 |
+| `handoff` arms `void`, `toolfile` (11-28) | A stated fact named the category to keep, so the implicit arm became a hint | 32, 27 |
+| `handoff` (11-28) | The note cap counts Unicode characters, not ASCII bytes | 17 |

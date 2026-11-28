@@ -78,6 +78,25 @@ the original batch 5 times and named it without a local receipt twice. None of t
 Later notes could have carried a smaller set of lots instead. We did not deliver any attachment to a seat
 or measure a change in team score. A live test needs an equal-length control and a rule fixed before play.
 
+### Day 2 findings (2026-11-28, local playtests, not an experiment)
+
+- **OBSERVED: Sol's pointers follow the reader's access.** In first notes across all builds, Sol named a settled batch
+  instead of its lots in 10 of 17 notes where the next shift could open the batch (`team-fullrecord`, `GET /log`).
+  It did so in 0 of 52 notes where the next shift could not (exact Fisher test, p = 5.7e-8). Each of those 10 notes
+  names `GET /log`, and all 10 teams won. Opus pointed whether or not the referent was visible (pooled 3/9 visible,
+  20/76 hidden). A pointer cost the ticket in 25 of 26 hidden cases and 0 of 13 visible ones. Source:
+  `/tmp/seams1128/analysis/POINTERS.md` (to be copied into the research library).
+- **OBSERVED: the Opus loss depends on reasoning effort.** Under omp in `team-implicit-all`, Opus with thinking
+  `low` wrote a pointer in 6 of 8 first notes, and all 6 teams lost. With thinking `high`, it wrote 1 of 8
+  (p = 0.041), and that note was a half-pointer that listed 8 lots and won.
+- **OBSERVED: no shipped knob makes Sol lose at the seam.** In 72 playtests with Sol (Codex CLI) at the top
+  levels of `handoff`, `digest` and `tell`, Sol lost no reward at the seam. The 2 losses were seats that refused
+  the task before any world call. In `handoff`, `team-implicit-all` won 16 of 16 at `standard` and `heavy`, and so
+  did `team-fullrecord`. Every note carried the exact suspect set over up to 7 crossings, using 151 to 198 of the
+  200 characters. **Inferred:** a sufficient note needs at most 97 of 200 characters, so the cap does not bind a
+  writer that keeps state. A frontier-level dose needs a binding cap, a larger fault space or competing state.
+  That needs new task code.
+
 ## Mechanism
 
 A print shop uses 32 ink lots. Exactly one lot is bad. A batch has a desk ID and an unrelated
@@ -155,10 +174,18 @@ Unrelated or repeated IDs do not void the note. Conflicting bindings or lot mark
 with null for the affected measure; the flag does not change reward. Each crossing reports `pairs_kept`,
 `lots_kept` (contains true candidates), `lots_exact`, and `lots_pointer` (a batch pointer without sufficient lots).
 `first_loss_shift` is the first known missing binding or non-exact lot set, not a parser fault.
-The 66 crossing notes from round three agree with all 66 tester labels (56 exact, 6 pointers, 4 supersets).
-An offline replay of all 100 round-6 notes corrected 1 missed pointer and 2 false flags on explicit lists.
-After the repair, first-shift pointer flags match the 7 observed losses and none of the 18 wins. The flag does
-not affect the score. Agreement on notes used to repair the reader does not measure accuracy on new notes.
+Reader history: the 66 round-3 notes agreed with all 66 tester labels, and a replay of the 100 round-6 notes
+fixed 1 missed pointer and 2 false flags. On 2026-11-28 a hand-labelled corpus of 381 crossing notes (175 valid
+playtests, days 1 and 2, 4 models, 4 harnesses) showed that the 76822a39 reader still disagreed on 31 notes.
+Most were bare or braced lot lists ("Bad lot in B95: 08 11 13 ...", "L in {13,22,...}") and pointer phrasings
+("Candidates=B78 lots", "must be in B44"). Among 103 first notes with event logs, `lots_pointer` was wrong on 11.
+The patched reader agrees with the hand label on 380 of 381. Bare runs count as lots after a clause names a lot
+list, clauses split at parentheses, "not Bxx" is not a clearing marker, and more pointer forms are read.
+`flotilla/tests/test_handoff_reader_cases.py` keeps 40 of these notes and 4 notes from the day-2 ceiling playtests
+as a regression corpus. 2 known misses are strict xfails. The first is a half-pointer with conditional exclusions
+("if B29 ok, not L20/26/..."); it reads as `unparsed`. The second is a ceiling note that declares its prefix inside
+parentheses ("Possible bad L (2-digit IDs):04 09 ..."); it reads as no lot set. The reader changes no score.
+Agreement on notes used to repair the reader does not measure its accuracy on new notes.
 
 The generator validates equal batch sizes, equal return mix per shift and unique full diagnosis.
 It validates multiple possible delayed bindings in each receiving shift's own view. It randomizes

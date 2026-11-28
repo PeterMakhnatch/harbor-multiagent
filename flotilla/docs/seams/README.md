@@ -119,7 +119,7 @@ The rules are the same at every level. The load sits on the seam: per-seat turns
 
 A family is 3 files that the kit discovers: `flotilla/seams/<family>.py` (generator, arms, instruction text,
 metadata), `flotilla/world/ext/<family>.py` (the rules and the score) and `flotilla/policies/<family>.py`. See
-CONTRACT.md section 22, AUTHORING.md (how to write a family, 27 rules) and PILOT.md (the protocol draft for a
+CONTRACT.md section 22, AUTHORING.md (how to write a family, 32 rules) and PILOT.md (the protocol draft for a
 first paid run).
 
 ## What a number needs before anyone should trust it
