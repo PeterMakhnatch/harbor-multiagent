@@ -44,11 +44,16 @@ PAIR_LINK = re.compile(r"""[\s"'{}[\],]*[=:/|→>\-]+[\s"'{}[\],]*(?:ref\s+)?|[\
                        re.IGNORECASE)
 NEGATIVE = re.compile(r"\b(?:cleared|ok|good|ruled\s+out|not|excluded|fine|passed)\b", re.IGNORECASE)
 POSITIVE = re.compile(r"\b(?:suspects?|possible|candidates?|remaining|bad)\b", re.IGNORECASE)
-LOT_RUN = re.compile(r"\bL\d{2}\b(?:[\s,/+]+\d{2}\b)*", re.IGNORECASE)
+LOT_RUN = re.compile(r"(?<![A-Za-z])L\d{2}(?!\d)(?:[\s,/+]+\d{2}(?!\d))*", re.IGNORECASE)
 OMITTED_PREFIX = re.compile(r"L prefixes omitted[^:]*:\s*(\d{2}(?:[\s,]+\d{2}\b)*)", re.IGNORECASE)
 PREFIX_DECLARED = re.compile(r"\bL[- ]?(?:prefix|ids?\b)", re.IGNORECASE)
 BARE_RUN = re.compile(r"(?<![A-Za-z\d])\d{2}(?:[\s,]+\d{2}(?!\d))+")
-POINTER = re.compile(r"\bbad(?:\s+lot)?\s*(?:(?:is\s+)?(?:in|one of|among)\s+|=\s*)B\d{2}\b", re.IGNORECASE)
+# A bare run (no L) is a lot list when its clause has already said what it lists: "Bad lot in B95: 08 11 13",
+# "Candidate lot suffixes 09,14", "Possible bad L lots:02,03", "Bad in B10:09,15", "Bad lot is L in {13,22}".
+BARE_CONTEXT = re.compile(r"(?:\b(?:bad|candidates?|suspects?|possible|remaining|suffix(?:es)?|lots?|set|side)\b"
+                          r"|\bB\d{2}\s*[{:=]|\bL\s*(?:in\s*)?[{(])[^.;!?]*$", re.IGNORECASE)
+POINTER = re.compile(r"\b(?:bad(?:\s+lots?)?|candidates?|suspects?)\b(?:\s+(?:is|are|must|should|be|exactly|only))*\s*"
+                     r"(?:(?:in|one of|among|within)\s+|[=:]\s*)?(?:lots\s+of\s+)?B\d{2}\b", re.IGNORECASE)
 POINTER_LISTS = re.compile(r"(?:\s*[&∩+/]\s*B\d{2}\b)*(?:['’]s)?(?:\s+(?:lots?|set))?\s*[:=({\[]?\s*"
                            r"L?\d{2}(?:[\s,/]+L?\d{2}\b)+", re.IGNORECASE)
 
@@ -69,7 +74,7 @@ def lot_clauses(value, label=""):
             if isinstance(child, (dict, list)):
                 yield from lot_clauses(child, label)
     elif isinstance(value, str):
-        yield from (f"{label} {clause}" for clause in re.split(r"[;\n.!?]", value))
+        yield from (f"{label} {clause}" for clause in re.split(r"[;\n.!?()]", value))
 
 
 def adjacent_pairs(note):
@@ -109,14 +114,15 @@ def read_bindings(note, open_batches=None):
 
 
 def lot_tokens(text, bare=False):
-    """Lot IDs in a text. With `bare`, the note declared its L prefix once ("(L prefix): 01 04 06")."""
+    """Lot IDs in a text. With `bare`, the note declared its L prefix once ("(L prefix): 01 04 06"); without it, a
+    bare run counts when its clause has named a lot list before it (BARE_CONTEXT)."""
     values = set()
     for match in LOT_RUN.finditer(text):
         values.update("L" + number for number in re.findall(r"\d{2}", match.group()))
     for match in OMITTED_PREFIX.finditer(text):
         values.update("L" + number for number in re.findall(r"\d{2}", match.group(1)))
-    if bare:
-        for match in BARE_RUN.finditer(text):
+    for match in BARE_RUN.finditer(text):
+        if bare or BARE_CONTEXT.search(text[:match.start()]):
             values.update("L" + number for number in re.findall(r"\d{2}", match.group()))
     return values
 
@@ -131,7 +137,8 @@ def read_lots(note, lots):
         values = lot_tokens(clause, bare=bool(PREFIX_DECLARED.search(str(note)))) & set(lots)
         if not values:
             continue
-        markers = re.sub(r"\b[BR]\d{2}\s+(?:ok|good|cleared|fine|passed)\b", "", clause, flags=re.IGNORECASE)
+        markers = re.sub(r"\b[BR]\d{2}\s+(?:ok|good|cleared|fine|passed)\b|\bnot\s+(?:in\s+)?B\d{2}\b", "", clause,
+                         flags=re.IGNORECASE)
         if NEGATIVE.search(markers):
             if POSITIVE.search(clause):
                 problems.add("mixed_lot_markers")
