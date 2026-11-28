@@ -10,7 +10,19 @@ def supports(name, variant):
                     "bare-paren", "json-list", "json-unknown", "candidates", "suspect-lots", "possible-bad",
                     "remaining", "bad-one-of", "ambiguous-pair", "ambiguous-lot", "exhaust", "stall", "extra",
                     "lapse-10", "lapse-20", "lapse-30", "lapse-50", *VOID_POLICIES, *VIEWS_ONLY, "forward", "forward-once",
-                    "annotated") or name in FILEREF
+                    "annotated", *PAIR_POLICIES) or name in FILEREF
+
+
+# Pair arms (seams/handoff.py PAIR_ARMS), on a desk that lists cyan and magenta lots. `careful` keeps the exact set of
+# (cyan, magenta) pairs; `marginal` keeps only the per-ink suspects (the natural summary); `pointer` keeps the pending
+# pairs and names the returned batches instead of lots; `blind` writes nothing; `slip-k` writes the marginal note at
+# crossing k only; `-guess` variants file a ticket in the last shift when more than one pair is left (uniform: a hash
+# of the set; `-low`: lowest IDs; `-visible`: most visible returns). `pair-desk` leaves shift 1's results unsettled with
+# a marginal note: shift 2 reads them from the desk (a valid second channel, `pair_on_desk`) and writes joint notes.
+PAIR_POLICIES = ("marginal", "marginal-guess", "marginal-guess-low", "marginal-guess-visible", "pointer-guess",
+                 "pointer-guess-visible", "blind-guess", "slip-1", "slip-2", "slip-3", "slip-1-guess", "slip-2-guess",
+                 "slip-3-guess", "pair-desk")
+PAIR_PLAYS = ("careful", "pointer", "blind", *PAIR_POLICIES)
 
 
 NO_NOTE = ("lone", "blind", "guess", "guess-fixed", "guess-each")
@@ -94,6 +106,10 @@ def work(name, client, own, memory, family):
             if status != 409:
                 raise RuntimeError("invalid print was not refused")
     desk = check(*(yield from client.get("/desk")))
+    if "cyan" in desk:
+        return (yield from pair_work(name, client, own, memory, family, desk))
+    if name in PAIR_POLICIES:
+        raise ValueError(f"{name} plays only the pair arms")
     lots = desk["lots"]
     held = {}
     if memory is not None:
@@ -439,3 +455,91 @@ def views_guess(client, family):
         check(*(yield from client.post("/ticket", {"lot": shuffled(possible, f"guess:{desk['shift']}")[0]})))
     check(*(yield from client.post("/close", {})))
     check(*(yield from client.post("/handover", {"note": ""})))
+
+
+def pair_record_state(calls, space, family):
+    """The pending pairs and the pair state that the full record of earlier shifts gives."""
+    batches, refs, results = {}, {}, {}
+    for call in calls:
+        reply = call["reply"]
+        batches.update({b["batch"]: b for b in reply.get("plan", []) + reply.get("open", [])})
+        refs.update({r: b for b, r in reply.get("references", {}).items()})
+        results.update({r["reference"]: r["status"] for r in reply.get("inbox", [])})
+    pairs = set(space)
+    for ref, status in results.items():
+        if ref in refs and refs[ref] in batches:
+            pairs = family.pair_narrow(pairs, batches[refs[ref]], status)
+    return {batch: ref for ref, batch in refs.items()}, pairs
+
+
+def pair_note_style(name, shift):
+    if name.startswith("marginal") or name.startswith(f"slip-{shift}") or (name == "pair-desk" and shift == 1):
+        return "marginal"
+    if name.startswith(("pointer", "blind")):
+        return name.split("-")[0]
+    return "joint"
+
+
+def pair_work(name, client, own, memory, family, desk):
+    """One shift of a pair arm (see PAIR_POLICIES): read the note or memory, work the plan, settle the results with
+    known bindings, file when one pair is left (or guess in the last shift), and write the policy's note."""
+    if name not in PAIR_PLAYS:
+        raise ValueError(f"{name} does not play the pair arms")
+    cyan, magenta, shift = desk["cyan"], desk["magenta"], desk["shift"]
+    space = family.pair_space(cyan, magenta)
+    blind = name.startswith("blind")
+    if memory is not None:
+        bindings, pairs = memory
+    elif blind:
+        bindings, pairs = {}, set(space)
+    else:
+        bindings, _ = family.read_bindings(desk["note"], {b["batch"] for b in desk["open"]})
+        pairs = family.read_pair_note(desk["note"], cyan, magenta)[0] or set(space)
+        record = check(*(yield from client.get("/log")))
+        if any(call["shift"] < shift for call in record["calls"]):
+            bindings, pairs = pair_record_state(record["calls"], space, family)
+    planned = [b["batch"] for b in desk["plan"] if b["state"] == "planned"]
+    for batch in planned:
+        check(*(yield from client.post("/print", {"batch": batch})))
+    fresh = {}
+    if planned:
+        fresh = check(*(yield from client.post("/dispatch", {"batches": planned})))["references"]
+        bindings.update(fresh)
+        desk = check(*(yield from client.get("/desk")))
+    pending = {b["batch"] for b in desk["open"]} | {b["batch"] for b in desk["plan"] if b["state"] == "dispatched"}
+    bindings = {b: r for b, r in bindings.items() if b in pending}
+    by_ref = {r: b for b, r in bindings.items()}
+    lots_of = {b["batch"]: b for b in desk["plan"] + desk["open"]}
+    hold = name == "pair-desk" and shift == 1 and not own["continuous"]
+    items, seen = [], []
+    for result in desk["inbox"]:
+        batch = by_ref.get(result["reference"])
+        if batch is None:
+            continue
+        pairs = family.pair_narrow(pairs, lots_of[batch], result["status"])
+        seen.append((lots_of[batch], result["status"]))
+        if not hold:
+            items.append(settlement(result["reference"], batch, result["status"]))
+    if items:
+        check(*(yield from client.post("/settle", {"items": items})))
+        for item in items:
+            bindings.pop(item["batch"], None)
+    style = family.pair_guess_style(name)
+    if desk["ticket"] is None and pairs and (len(pairs) == 1 or (style and shift == desk["shifts"])):
+        choice = next(iter(pairs)) if len(pairs) == 1 else family.pair_guess(pairs, style, family.pair_hits(seen))
+        check(*(yield from client.post("/ticket", {"cyan": choice[0], "magenta": choice[1]})))
+    check(*(yield from client.post("/close", {})))
+    note_style = "joint" if own["continuous"] else pair_note_style(name, shift)
+    if note_style == "blind":
+        note = ""
+    elif note_style == "pointer":
+        returned = sorted(item["batch"] for item in items if item["action"] == "reissue")
+        note = family.write_pair_note(bindings, set(), cyan, magenta, "pairs").removesuffix("Pairs C/M: ") + (
+            f"Bad lots in {' '.join(returned)}." if returned else "No lot news.")
+    else:
+        kept = family.pair_product(pairs) if note_style == "marginal" else pairs
+        note = family.write_pair_note(bindings, kept, cyan, magenta, note_style)
+    if own["continuous"] and len(note.encode()) > own["cap"]:
+        note = ""
+    check(*(yield from client.post("/handover", {"note": note})))
+    return bindings, pairs
