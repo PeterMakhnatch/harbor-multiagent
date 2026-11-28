@@ -1,0 +1,28 @@
+schema_version = "1.4"
+
+[task]
+name = "harbor/mindustry-supply"
+description = "Two seats cooperate to deliver the current supply order through a Mindustry conveyor before a shared simulation deadline."
+keywords = ["seats", "docker-compose", "multi-agent", "mindustry", "logistics"]
+
+[metadata]
+difficulty = "easy"
+category = "example"
+tags = ["seats", "logistics"]
+
+[verifier]
+timeout_sec = 120.0
+
+[agent]
+timeout_sec = 600.0
+
+[environment]
+build_timeout_sec = 600.0
+
+[environment.env]
+SUPPLY_CASE = "0"
+SUPPLY_TICKET = "standalone"
+
+[agents.orders]
+
+[agents.routes]

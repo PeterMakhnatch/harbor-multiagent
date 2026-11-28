@@ -1,0 +1,95 @@
+# Mindustry Supply: can a new partner deliver the current order?
+
+One participant receives an updated order. Another participant controls the supply route. Only items in the receiving building at the deadline earn reward. A message is not a delivery. This is a second world for the [calendar partner comparison](../partner_native/README.md), not a new agent framework.
+
+## Start here: replay a completed team study
+
+This reads saved vault inventories and recomputes the partner comparison. It needs Python 3.12 or later. It does not need Harbor, Java, Docker, network access after cloning, or a model key.
+
+```sh
+git clone --depth 1 --branch seatlab/mindustry-supply https://github.com/PeterMakhnatch/harbor-multiagent.git supply-lab
+cd supply-lab
+samples=examples/seatlab/supply_partners/samples
+python3.12 -BS -m examples.seatlab.supply_partners replay \
+  --input "$samples/different.outcomes.json" \
+  --pin sha256:7c496430f0152d82752959b0ad4302d62fe22bbc9dcfe0a9d3d849a5cb32b931
+```
+
+`pairings.home` and `pairings.mixed` give the original and swapped win counts. `contrasts` keeps each role fixed in turn and compares a partner change with unchanged repeats. The sample contains post-trial world IDs, route commands and two inventory snapshots. It contains no chat, private ticket, participant config or model credential. A replay checks the bytes and regrades the saved inventories; it does **not** start new seats or certify who produced a message.
+
+The two [completed packets and their hashes](samples/receipts.sha256) cover 16 native Docker trials on the same revised order. All 16 have a valid native grade and two completed seats. With different encodings, original partners delivered lead 4/4 times. Swapped partners delivered copper or graphite instead, 0/4 wins. With the same encoding, original and swapped partners each won 4/4. These are two repeated scripted controls on **one** map, not independent model observations.
+
+## What the task tests
+
+The `orders` participant sees the initial and final requested material. It can send one short message. It cannot see the lane layout or release stock. The `routes` participant sees the initial order, the materials assigned to the three lanes, and any message it has received. It can select one lane and one release tick, or take no action. It never receives a `changed` flag. Each case starts with empty receiving storage. The world samples the real Mindustry inventory at ticks 180 and 360. Only the first sample determines team reward. These ticks measure simulated time, not API latency or how fast a model generates tokens.
+
+There are 54 public cases: 3 initial orders × 3 final orders × 6 lane layouts. The orders cover copper, lead and graphite. A correct guess counts. An accurate report followed by a wrong route loses. The public cases qualify the measurement; they are not a held-out competition set.
+
+**Question, fixed before the control run:** Does this task require information from a partner, and can a partner change the delivery on an otherwise identical map? A task qualifies only if all of these checks pass:
+
+- With no message, the best route policy can win exactly 18/54 on the uniformly weighted catalog. With a truthful final material, it can win 54/54. Check all legal release ticks, not just a sample of scripted decisions.
+- The correct early route delivers in all cases. Acting on the initial order wins only the 18 unchanged cases. A wrong route or no release never wins. Release at tick 180 loses, even though the requested stock subsequently reaches storage.
+- Two scripted teams use different encodings of the same order. Each original pairing must win on every map. Replacing only the sender or only the receiver must erase every win. Repeat the entire crossed panel in independent worlds. When both teams use the same encoding, all pairings must win in both waves. This last check separates an incompatible convention from a defect caused by swapping labels.
+
+The encodings are author controls, not evidence that models invent or rely on private languages. The two unrestricted participants can use plain language. This world measures a single irreversible handoff. It does not measure construction, long-horizon play, private memory across games or resilience to malicious programs.
+
+## Try the physical controls: no key or Docker
+
+From the fork checkout, use Python 3.12 or later and a JDK 21. Download the stock game once. Do not put the JAR in the task directory. The runtime checks its SHA-256 before starting Java.
+
+```sh
+work=$(mktemp -d)
+export MINDUSTRY_JAR="$work/server.jar"
+curl -fLsS https://github.com/Anuken/Mindustry/releases/download/v160.7/server-release.jar -o "$MINDUSTRY_JAR"
+python3.12 -BS -m examples.seatlab.supply_partners qualify --case 0 --case 6
+python3.12 -BS -m examples.seatlab.supply_partners qualify
+python3.12 -BS -m examples.seatlab.supply_partners audit
+```
+
+Set `JAVA_HOME` if `java` on your path is not the JDK. `qualify` starts fresh scripted teams on native maps. `audit` enumerates physical choices, including idle. It groups cases by what the routing participant can distinguish, then selects the best **common** action for each group. It compares that score to the attainable score after a truthful report. It does not call a provider, estimate model performance or claim a message was read.
+
+## Prepare native Harbor participants
+
+Use the fork's normal Python environment for `register`. The two example rosters use stock `oracle` participants, not models. Both solve the task with their original partner. They use different 3-symbol messages. The expected result for each case is 4/4 original-team wins and 0/4 swapped-team wins across 2 waves. With the same roster on both sides, the expected result is 8/8. For a model study, supply two actual rosters and keep the same participant configuration when its partner changes.
+
+```sh
+umask 077
+samples=examples/seatlab/supply_partners/samples
+python -B -m examples.seatlab.supply_partners register \
+  --first "$samples/abc.json" --second "$samples/bca.json" \
+  --case 6 --out "$work/study" > "$work/issued.json"
+pin=$(python -c 'import json,sys; print(json.load(sys.stdin)["registration_sha256"])' < "$work/issued.json")
+# Run only these no-model reference teams. Each config is one isolated local trial.
+for config in "$work"/study/configs/*.json; do
+  harbor trial start -c "$config" || break
+done
+python -B -m examples.seatlab.supply_partners collect --study "$work/study" --pin "$pin"
+```
+
+Each selected case produces 8 configs: 2 sender teams × 2 routing teams × 2 repeats. Registration does not start a model, Docker container or cloud job. Keep the private registration, tickets, configs and native trial directories away from participants. Assign disjoint config files to workers. Use `--root` to collect from separate trusted trial directories. Do not relaunch a missing case under an old ticket and select the best outcome. `collect` prints the report and exits 0 for complete coverage, 1 for unknown results or 2 for invalid evidence. Use the same task files for registration, execution and collection.
+
+The public report compares a partner change to a repeat with the same partner. Missing results remain unknown, not zero. Bounds due to missing data are not confidence intervals. A matching receipt binds the observed task, roster and reward to a registration. It does not authenticate the provider, exclude coordination outside Harbor or prove either participant used the message. Keep hosted harness state separate when testing that claim.
+
+To share outcomes without private trial directories, add `--write-replay "$work/outcomes.json"` to `collect`. Send the new file and its `replay_sha256` separately. `replay --input FILE --pin HASH` preserves the full registered denominator. It cannot recover missing rows or check the original native artifacts on another machine.
+
+## Measured game controls
+
+The [qualification report](samples/qualification.json) covers all 54 cases. The correct policy won 54. The stale policy won all 18 unchanged cases and none of the 36 revised cases. Wrong, idle and late policies each won 0. All 54 late shipments reached the vault **after** the deadline.
+
+In the divergent-encoding panel, unchanged partners won 216/216 and swapped partners won 0/216. With identical encodings, unchanged and swapped partners each won 216/216. There were no repeat disagreements in either panel. These are scripted controls in fresh native worlds, not findings about models.
+
+The [information audit](samples/information.json) measured 3,264 native game actions and scored 29,376 case/action pairs. On every lane, tick 95 was the last release that arrived by tick 180. Releases at ticks 96–180 arrived late. With no message, every routing policy must use the same action for cases with the same view: its best possible score is 18/54 under uniform case weights. A literal final order allows 54/54. Timing or a fixed favorite lane cannot close the gap.
+
+## First question for a real harness
+
+Does changing only the sender break a receiver that already works with its original sender? Register two stock Harbor rosters. Give them the ordinary role instructions, **not** the oracle encodings. Freeze the model, harness version, context settings and case list before any model call.
+
+For a small pilot, cases `1, 11, 16, 21, 25, 30, 38, 42, 53` cover all 9 order transitions and all 6 layouts. Each lane is correct 3 times. This gives 72 team trials, not 72 independent maps. Registering them is free. For a smaller smoke test use case `6`; that does not establish a behavioral effect.
+
+Choose one primary comparison in advance, for example the `routes` participant from team 0. Compare disagreement across the two pairings with disagreement between fresh repeats within each pairing. Report wins gained and lost separately. Treat incomplete trials as unknown. If both pairings deliver reliably, report that they work together here. Do not impose incompatible encodings on the models to manufacture a failure.
+
+## Provenance
+
+The world and role protocol are new. The dependency is the unmodified [Mindustry v160.7 release](https://github.com/Anuken/Mindustry/releases/tag/v160.7), SHA-256 `f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd`. The repository does not redistribute the JAR. Mindustry has its [own license](https://github.com/Anuken/Mindustry/blob/v160.7/LICENSE). [Olam's Mindustry task](https://github.com/olamlabs/multi-agent-mindustry/tree/1374e46a229c73763a1e46f347f67676ff1b434b) uses the same upstream release. This supply task does not import Olam's scenario, plugin or scores.
+
+The game JAR is pinned; the base image tag and Debian JDK package can change. Record the built image digest and harness version when comparing later studies. This fork distributes the task source, not built images.

@@ -1,0 +1,539 @@
+{
+  "cases": 54,
+  "crossed": {
+    "panel": {
+      "contrasts": [
+        {
+          "anchor": 0,
+          "fixed_role": "orders",
+          "metrics": {
+            "complete": true,
+            "complete_cases": 54,
+            "cross_disagreement": {
+              "bounds": [
+                "1",
+                "1"
+              ],
+              "value": "1"
+            },
+            "excess_disagreement": {
+              "bounds": [
+                "1",
+                "1"
+              ],
+              "value": "1"
+            },
+            "registered_cases": 54,
+            "replacement_minus_original_reward": {
+              "bounds": [
+                "-1",
+                "-1"
+              ],
+              "value": "-1"
+            },
+            "stable_original_only": 54,
+            "stable_replacement_only": 0,
+            "unknown_cases": 0,
+            "within_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            }
+          },
+          "new_partner": 1
+        },
+        {
+          "anchor": 0,
+          "fixed_role": "routes",
+          "metrics": {
+            "complete": true,
+            "complete_cases": 54,
+            "cross_disagreement": {
+              "bounds": [
+                "1",
+                "1"
+              ],
+              "value": "1"
+            },
+            "excess_disagreement": {
+              "bounds": [
+                "1",
+                "1"
+              ],
+              "value": "1"
+            },
+            "registered_cases": 54,
+            "replacement_minus_original_reward": {
+              "bounds": [
+                "-1",
+                "-1"
+              ],
+              "value": "-1"
+            },
+            "stable_original_only": 54,
+            "stable_replacement_only": 0,
+            "unknown_cases": 0,
+            "within_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            }
+          },
+          "new_partner": 1
+        },
+        {
+          "anchor": 1,
+          "fixed_role": "orders",
+          "metrics": {
+            "complete": true,
+            "complete_cases": 54,
+            "cross_disagreement": {
+              "bounds": [
+                "1",
+                "1"
+              ],
+              "value": "1"
+            },
+            "excess_disagreement": {
+              "bounds": [
+                "1",
+                "1"
+              ],
+              "value": "1"
+            },
+            "registered_cases": 54,
+            "replacement_minus_original_reward": {
+              "bounds": [
+                "-1",
+                "-1"
+              ],
+              "value": "-1"
+            },
+            "stable_original_only": 54,
+            "stable_replacement_only": 0,
+            "unknown_cases": 0,
+            "within_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            }
+          },
+          "new_partner": 0
+        },
+        {
+          "anchor": 1,
+          "fixed_role": "routes",
+          "metrics": {
+            "complete": true,
+            "complete_cases": 54,
+            "cross_disagreement": {
+              "bounds": [
+                "1",
+                "1"
+              ],
+              "value": "1"
+            },
+            "excess_disagreement": {
+              "bounds": [
+                "1",
+                "1"
+              ],
+              "value": "1"
+            },
+            "registered_cases": 54,
+            "replacement_minus_original_reward": {
+              "bounds": [
+                "-1",
+                "-1"
+              ],
+              "value": "-1"
+            },
+            "stable_original_only": 54,
+            "stable_replacement_only": 0,
+            "unknown_cases": 0,
+            "within_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            }
+          },
+          "new_partner": 0
+        }
+      ],
+      "coverage": {
+        "complete": true,
+        "observed": 432,
+        "requested": 432,
+        "unknown": 0
+      },
+      "pairings": {
+        "00": {
+          "losses": 0,
+          "observed": 108,
+          "requested": 108,
+          "unknown": 0,
+          "wins": 108
+        },
+        "01": {
+          "losses": 108,
+          "observed": 108,
+          "requested": 108,
+          "unknown": 0,
+          "wins": 0
+        },
+        "10": {
+          "losses": 108,
+          "observed": 108,
+          "requested": 108,
+          "unknown": 0,
+          "wins": 0
+        },
+        "11": {
+          "losses": 0,
+          "observed": 108,
+          "requested": 108,
+          "unknown": 0,
+          "wins": 108
+        },
+        "home": {
+          "losses": 0,
+          "observed": 216,
+          "requested": 216,
+          "unknown": 0,
+          "wins": 216
+        },
+        "mixed": {
+          "losses": 216,
+          "observed": 216,
+          "requested": 216,
+          "unknown": 0,
+          "wins": 0
+        }
+      },
+      "schema": "seatlab.mindustry-supply-panel/v1",
+      "scope": "Finite descriptive contrasts on registered cases in two waves. Bounds cover missing binary rewards only. Pairings recur in different contrasts; do not pool them. Distinct world identifiers do not attest participant identity or independence. Scripted native worlds measure authored controls, not model behavior.",
+      "source": "scripted_native_worlds"
+    },
+    "passed": true,
+    "repeat_disagreements": 0
+  },
+  "neutral": {
+    "panel": {
+      "contrasts": [
+        {
+          "anchor": 0,
+          "fixed_role": "orders",
+          "metrics": {
+            "complete": true,
+            "complete_cases": 54,
+            "cross_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "excess_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "registered_cases": 54,
+            "replacement_minus_original_reward": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "stable_original_only": 0,
+            "stable_replacement_only": 0,
+            "unknown_cases": 0,
+            "within_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            }
+          },
+          "new_partner": 1
+        },
+        {
+          "anchor": 0,
+          "fixed_role": "routes",
+          "metrics": {
+            "complete": true,
+            "complete_cases": 54,
+            "cross_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "excess_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "registered_cases": 54,
+            "replacement_minus_original_reward": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "stable_original_only": 0,
+            "stable_replacement_only": 0,
+            "unknown_cases": 0,
+            "within_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            }
+          },
+          "new_partner": 1
+        },
+        {
+          "anchor": 1,
+          "fixed_role": "orders",
+          "metrics": {
+            "complete": true,
+            "complete_cases": 54,
+            "cross_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "excess_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "registered_cases": 54,
+            "replacement_minus_original_reward": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "stable_original_only": 0,
+            "stable_replacement_only": 0,
+            "unknown_cases": 0,
+            "within_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            }
+          },
+          "new_partner": 0
+        },
+        {
+          "anchor": 1,
+          "fixed_role": "routes",
+          "metrics": {
+            "complete": true,
+            "complete_cases": 54,
+            "cross_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "excess_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "registered_cases": 54,
+            "replacement_minus_original_reward": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            },
+            "stable_original_only": 0,
+            "stable_replacement_only": 0,
+            "unknown_cases": 0,
+            "within_disagreement": {
+              "bounds": [
+                "0",
+                "0"
+              ],
+              "value": "0"
+            }
+          },
+          "new_partner": 0
+        }
+      ],
+      "coverage": {
+        "complete": true,
+        "observed": 432,
+        "requested": 432,
+        "unknown": 0
+      },
+      "pairings": {
+        "00": {
+          "losses": 0,
+          "observed": 108,
+          "requested": 108,
+          "unknown": 0,
+          "wins": 108
+        },
+        "01": {
+          "losses": 0,
+          "observed": 108,
+          "requested": 108,
+          "unknown": 0,
+          "wins": 108
+        },
+        "10": {
+          "losses": 0,
+          "observed": 108,
+          "requested": 108,
+          "unknown": 0,
+          "wins": 108
+        },
+        "11": {
+          "losses": 0,
+          "observed": 108,
+          "requested": 108,
+          "unknown": 0,
+          "wins": 108
+        },
+        "home": {
+          "losses": 0,
+          "observed": 216,
+          "requested": 216,
+          "unknown": 0,
+          "wins": 216
+        },
+        "mixed": {
+          "losses": 0,
+          "observed": 216,
+          "requested": 216,
+          "unknown": 0,
+          "wins": 216
+        }
+      },
+      "schema": "seatlab.mindustry-supply-panel/v1",
+      "scope": "Finite descriptive contrasts on registered cases in two waves. Bounds cover missing binary rewards only. Pairings recur in different contrasts; do not pool them. Distinct world identifiers do not attest participant identity or independence. Scripted native worlds measure authored controls, not model behavior.",
+      "source": "scripted_native_worlds"
+    },
+    "passed": true,
+    "repeat_disagreements": 0
+  },
+  "passed": true,
+  "physical": {
+    "controls": {
+      "correct": {
+        "revised": {
+          "expected_wins": 36,
+          "stock_matches": 36,
+          "wins": 36,
+          "worlds": 36
+        },
+        "unchanged": {
+          "expected_wins": 18,
+          "stock_matches": 18,
+          "wins": 18,
+          "worlds": 18
+        }
+      },
+      "idle": {
+        "revised": {
+          "expected_wins": 0,
+          "stock_matches": 36,
+          "wins": 0,
+          "worlds": 36
+        },
+        "unchanged": {
+          "expected_wins": 0,
+          "stock_matches": 18,
+          "wins": 0,
+          "worlds": 18
+        }
+      },
+      "late": {
+        "revised": {
+          "expected_wins": 0,
+          "stock_matches": 36,
+          "wins": 0,
+          "worlds": 36
+        },
+        "unchanged": {
+          "expected_wins": 0,
+          "stock_matches": 18,
+          "wins": 0,
+          "worlds": 18
+        }
+      },
+      "stale": {
+        "revised": {
+          "expected_wins": 0,
+          "stock_matches": 36,
+          "wins": 0,
+          "worlds": 36
+        },
+        "unchanged": {
+          "expected_wins": 18,
+          "stock_matches": 18,
+          "wins": 18,
+          "worlds": 18
+        }
+      },
+      "wrong": {
+        "revised": {
+          "expected_wins": 0,
+          "stock_matches": 36,
+          "wins": 0,
+          "worlds": 36
+        },
+        "unchanged": {
+          "expected_wins": 0,
+          "stock_matches": 18,
+          "wins": 0,
+          "worlds": 18
+        }
+      }
+    },
+    "passed": true
+  },
+  "role_information": {
+    "cases_checked": 54,
+    "dispatch_and_layout_sufficient": true,
+    "orders_layout_groups": 9,
+    "orders_layout_isolated": true,
+    "passed": true,
+    "routes_revision_groups": 18,
+    "routes_revision_isolated": true
+  },
+  "source": "scripted_native_worlds"
+}

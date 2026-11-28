@@ -1,0 +1,6 @@
+{
+  "participants": [
+    {"name": "oracle", "seat": "orders", "env": {"SUPPLY_DIALECT": "BCA"}},
+    {"name": "oracle", "seat": "routes", "env": {"SUPPLY_DIALECT": "BCA"}}
+  ]
+}
