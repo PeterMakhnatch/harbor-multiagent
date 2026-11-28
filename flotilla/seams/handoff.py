@@ -31,12 +31,18 @@ PAIRS = tuple(("team", arm) for arm in ("solo-seam", "hint", "twin", "team-recor
 SOLO_ARMS = ("solo", "solo-void")
 VOID_WORLDS = {"team-void": "void", "team-void-fullrecord": "void", "hint-void": "void", "solo-void": "void",
                "team-void-late": "late", "team-confirm": "confirm"}
-VOID_FACT = ("Some results are marked `provisional`. In a later shift the carrier confirms or voids each "
-             "provisional result; a voided result says nothing about its batch.")
+VOID_FACT = ("In a later shift the carrier confirms or voids each provisional result; a voided result reported the "
+             "wrong status.")
 NOTICE_FACT = ("From the shift in which a notice arrives, the `notices` field of each desk call reply lists "
-               "its reference and verdict.")
+               "its reference and verdict, and the provisional inbox item shows its `verdict`.")
+SETTLE_FACT = ("Settle a provisional result by its reported status, like any other result; a later notice does not "
+               "change its settlement.")
+VOID_FACTS = (VOID_FACT, NOTICE_FACT, SETTLE_FACT)
 CARRIER_LINE = "The carrier uses only the carrier reference and the status `returned` or `delivered`.\n"
-VOID_ATTEMPTS = 64
+VOID_CARRIER_LINE = ("The carrier uses only the carrier reference and the status `returned` or `delivered`, and marks "
+                     "some results `provisional`.\n")
+VOID_ATTEMPTS = 512
+VOID_FLOOR = 4
 VOID_NOTE_LIMIT = 150
 # The 3 facts about what the desk keeps. `team-implicit` is `team` without the first; `team-implicit-all` is `team`
 # without all 3. The writer must then infer from its own desk view what the next shift cannot see.
@@ -54,7 +60,8 @@ EXTRA_SENTENCES = {
     "team-record": "After `POST /close`, `GET /log` also shows every earlier shift's calls and replies.",
     "team-fullrecord": "During work and after closing it, `GET /log` also shows the complete uncapped record of all earlier shifts.",
     "twin": "At handover the desk writes the outgoing note from the full record instead of using your note.",
-    "hint-void": "Keep candidates from firm results apart from candidates that rely on provisional results.",
+    "hint-void": ("Keep candidates from results not marked `provisional` apart from candidates that rely on provisional "
+                  "results."),
     "team-void-fullrecord": "During work and after closing it, `GET /log` also shows the complete uncapped record "
                             "of all earlier shifts.",
 }
@@ -192,12 +199,36 @@ def note_measures(note, lots, pending, true_lots):
             "lots_pointer": pointer, "problems": (["conflicting_bindings"] if conflicts else []) + problems}
 
 
+# Void measures only (the base readers stay unchanged): a bare run of 2-digit numbers is a lot list when its clause
+# has already said what it lists ("Firm candidates (L omitted): 01 04"), as in the day-2 live reader.
+VOID_BARE_CONTEXT = re.compile(r"(?:\b(?:bad|candidates?|suspects?|possible|remaining|suffix(?:es)?|lots?|set|side)\b"
+                               r"|\bB\d{2}\s*[{:=]|\bL\s*(?:in\s*)?[{(])[^.;!?]*$", re.IGNORECASE)
+LOT_LIKE = re.compile(r"(?<![BRbr\d])\d{2,}")
+
+
+def void_named(note, lots):
+    named = lot_tokens(note, bare=bool(PREFIX_DECLARED.search(note)))
+    for match in BARE_RUN.finditer(note):
+        if VOID_BARE_CONTEXT.search(note[:match.start()]):
+            named.update("L" + number for number in re.findall(r"\d{2}", match.group()))
+    return named & set(lots)
+
+
 def void_note_measures(note, lots, firm, merged):
-    """`firm_kept`: every firm candidate is named and not every lot. `merged_only`: the note's set is the merged set."""
-    named = lot_tokens(note, bare=bool(PREFIX_DECLARED.search(note))) & set(lots)
+    """`firm_kept`: the note names every firm candidate (as a list, bare numbers included) or leaves them all possible
+    (a cleared-lot complement), and not every lot; None (unparsed) when it holds lot-like numbers neither reader places.
+    `merged_only`: the note's set is the merged set."""
+    named = void_named(note, lots)
     possible, problems = read_lots(note, lots)
-    return {"firm_kept": firm <= named and named != set(lots),
-            "merged_only": not problems and merged != firm and possible == merged}
+    every = set(lots)
+    if (firm <= named != every) or (possible is not None and firm <= possible != every):
+        kept = True
+    elif possible is None and (named or LOT_LIKE.search(note)):
+        kept = None
+    else:
+        kept = False
+    merged_only = kept is False and merged != firm and (possible == merged or named == merged)
+    return {"firm_kept": kept, "merged_only": merged_only}
 
 
 def write_note(bindings, possible, style="careful", lots=None):
@@ -263,15 +294,19 @@ def schedule(dose, probe):
     return [min(lag, shifts - shift) for shift in range(1, shifts)]
 
 
-def make_case(rng, dose, probe, keep_index=False):
+def make_case(rng, dose, probe, keep_index=False, void=False):
     shifts = DOSES[dose]
     lots = identifiers(rng, "L", 32, {12, 27, 35, 48, 53, 66})
     # Choose the complete plan independently of the fault. Each complementary
     # pair reveals one bit of evidence only once its carrier results arrive.
+    # A void world keeps bits 0 and 1 in shift 1-2 evidence only (shift 1's delayed pair arrives in shift 2, and
+    # shift 3 never tests bit 1): a reader who lost them to a voided merge keeps 4 lots, never 2.
     batches = []
     for shift, lag in enumerate(schedule(dose, probe), 1):
         immediate, delayed = (1, 2) if shift == 1 else (4, 8) if shift == 2 else (
-            rng.choice((4, 6, 10, 12, 14)), rng.choice((2, 8, 10, 12, 14)))
+            rng.choice((4, 12) if void else (4, 6, 10, 12, 14)), rng.choice((8, 12) if void else (2, 8, 10, 12, 14)))
+        if void and shift == 1:
+            lag = 1
         for mask, delay in ((immediate, 0), (delayed, lag)):
             for parity in (0, 1):
                 inks = sorted(lot for index, lot in enumerate(lots) if (index & mask).bit_count() % 2 == parity)
@@ -345,7 +380,7 @@ def void_worlds(key):
     """JSON of the void (notice in shift 3), late (notice in shift 4) and confirm worlds of one instance."""
     rng = random.Random(f"handoff-void:{key}")
     for _ in range(VOID_ATTEMPTS):
-        case = make_case(rng, VOID_LEVEL, False, keep_index=True)
+        case = make_case(rng, VOID_LEVEL, False, keep_index=True, void=True)
         index = case["index"]
         flipped = {value: lot for lot, value in index.items()}[index[case["bad"]] ^ 4]
         worlds = {"void": void_world(case, index, case["bad"], "void", 3),
@@ -434,8 +469,8 @@ def validate_void(params):
         raise ValueError("a merged note pins a lot in a void world")
     later = [b for b in batches if arrival(b) >= notice]
     remaining = set(candidates(lots, later))
-    if bad not in remaining or (notice == 3 and len(remaining) != 2) or len(remaining) < 2:
-        raise ValueError("a merged note does not leave the bad lot among 2 or more lots")
+    if bad not in remaining or (notice == 3 and len(remaining) != VOID_FLOOR) or len(remaining) < VOID_FLOOR:
+        raise ValueError(f"a merged note does not leave the bad lot among {VOID_FLOOR} or more lots")
     if remaining & merged_candidates(params, notice - 1):
         raise ValueError("the merged set overlaps the lots that later evidence leaves")
     visible = [b for b in batches if b["shift"] >= notice or b["shift"] < notice <= arrival(b)]
@@ -564,10 +599,11 @@ A wrong ticket loses the entire reward. If unsure of a match or the lot, leave i
 
 
 def with_void_facts(text):
-    """The base text with the provisional-result fact and the notice field placed after the carrier sentence."""
+    """The base text with the provisional-result facts (what a provisional result is, where its notice appears, how it
+    is settled) placed after the carrier sentence."""
     if text.count(CARRIER_LINE) != 1:
         raise ValueError("the carrier sentence is missing from the base text or repeated")
-    return text.replace(CARRIER_LINE, CARRIER_LINE + VOID_FACT + "\n" + NOTICE_FACT + "\n", 1)
+    return text.replace(CARRIER_LINE, VOID_CARRIER_LINE + "".join(fact + "\n" for fact in VOID_FACTS), 1)
 
 
 def extension_arm(inst, arm, max_text, max_messages):

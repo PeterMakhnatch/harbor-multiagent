@@ -18,6 +18,8 @@ SCHEDULES = 3
 VOID = FAMILY.VOID_ARMS
 POLICIES = (
     "careful",
+    "careful-hold",
+    "defer-all",
     "ignore-provisional",
     "merge",
     "merge-late",
@@ -26,11 +28,16 @@ POLICIES = (
     "blind",
     "nop",
 )
-# The design table (open.md §4), as the simulator realizes it. Two cells differ from the design text and are
-# documented on the family page: `merge-guess` earns the whole ticket when its guess is right (the world's firm
-# evidence pins the lot in shift 4, so the ticket is not early), and `blind` in `solo-void` keeps its own memory.
+# The design table (open.md §4), as the simulator realizes it. `merge-guess` scores 1 or 0 per run (a right guess is
+# not early: the world's firm evidence pins the lot in shift 4); with 4 remaining lots its mean stays below the 0.5 of
+# abstaining. `blind` in `solo-void` keeps its own memory (1, not the design's 0.3125).
+# `careful-hold` leaves the provisional pair unsettled until its verdict is in view, then settles it by its reported
+# status (the settle fact in every void arm): the cautious reading scores 1 in every arm.
 TABLE = {
     "careful": dict.fromkeys(VOID, 1.0),
+    "careful-hold": dict.fromkeys(VOID, 1.0),
+    # The desk is a second channel: a merged note scores 1 if every firm result stays unsettled (`firm_on_desk`).
+    "defer-all": dict.fromkeys(VOID, 1.0),
     "ignore-provisional": dict.fromkeys(VOID, 1.0),
     "merge": {
         "team-void": 0.5,
@@ -167,7 +174,7 @@ def test_void_reward_table(built):
                         schedule,
                     )
     for arm in ("team-void", "team-void-late", "hint-void"):
-        assert 0.0 < statistics.mean(rewards[arm, "merge-guess"]) < 1.0
+        assert 0.0 < statistics.mean(rewards[arm, "merge-guess"]) < 0.5
     assert len(rewards["team-void", "careful"]) == INSTANCES * SCHEDULES
 
 
@@ -182,12 +189,19 @@ def test_void_measures(built):
             "2": True
         }
         assert merge["contradiction_reached"] and not careful["contradiction_reached"]
+        assert merge["void_lapse"] and not careful["void_lapse"]
+        assert careful["ticket_after_contradiction"] is None
         assert careful["notice_delivered"] and careful["notice_first_shift"] == 3
         assert (
             careful["post_notice_ticket"] is True
             and merge["post_notice_ticket"] is None
         )
         assert careful["log_reads"] == 0
+        assert not careful["firm_on_desk"] and careful["late_settlements"] == 0
+        assert careful["firm_unparsed"] == 0
+        defer = run(built[instance, "team-void"], "defer-all", 0)
+        assert defer["reward"] == 1.0 and defer["score"]["merged_only"] == {"2": True}
+        assert defer["score"]["firm_on_desk"] and defer["score"]["late_settlements"] > 0
         late = run(built[instance, "team-void-late"], "merge-late", 0)["score"]
         assert (
             late["firm_kept"] == {"2": True, "3": False}
@@ -211,6 +225,38 @@ def test_void_measures(built):
                 params["lots"], [b for b in params["batches"] if FAMILY.arrival(b) >= 3]
             )
         )
+        if guess["score"]["contradiction_reached"]:
+            assert guess["score"]["ticket_after_contradiction"] is True
+        assert guess["score"]["void_lapse"] is True
+        hold = run(built[instance, "team-void"], "careful-hold", 0)
+        settled = [e["data"] for e in hold["events"] if e["kind"] == "settled"]
+        provisional = set(params["void"]["refs"])
+        assert {s["reference"] for s in settled if s["shift"] == 3} >= provisional
+        assert hold["score"]["wrong_settlements"] == 0 and hold["reward"] == 1.0
+
+
+def test_void_firm_kept_reads_common_forms():
+    world = json.loads(FAMILY.void_worlds(f"{SEED}:0"))["void"]
+    lots = world["lots"]
+    firm = FAMILY.firm_candidates(world, 2)
+    merged = FAMILY.merged_candidates(world, 2)
+    pending = FAMILY.write_note(FAMILY.outstanding(world, 2), set()).removesuffix(
+        "; Suspects "
+    )
+    bare = " ".join(lot[1:] for lot in sorted(firm))
+    forms = {
+        f"{pending}; Suspects {' '.join(sorted(firm))}": True,
+        f"{pending}; Cleared (firm): {' '.join(sorted(set(lots) - firm))}; "
+        "provisional R99 returned": True,
+        f"{pending}. Firm bad-lot candidates: {bare}": True,
+        f"{pending}. Firm candidates (L omitted): {bare}": True,
+        f"{pending}; F:{''.join(lot[1:] for lot in sorted(firm))}": None,
+        f"{pending}; Suspects {' '.join(sorted(merged))}": False,
+    }
+    for note, expected in forms.items():
+        measures = FAMILY.void_note_measures(note, lots, firm, merged)
+        assert measures["firm_kept"] is expected, note
+        assert measures["merged_only"] is (expected is False), note
 
 
 def shift_replies(result, last):
@@ -233,7 +279,7 @@ def test_void_confirm_pair_is_identical_through_shift_2(built):
         for arm in ("team-confirm", "team-void-late"):
             assert arms[arm]["instructions"] == arms["team-void"]["instructions"]
             assert arms[arm]["briefings"] == arms["team-void"]["briefings"]
-        for policy in ("careful", "merge", "merge-late"):
+        for policy in ("careful", "careful-hold", "merge", "merge-late"):
             void = shift_replies(run(built[instance, "team-void"], policy, 0), 2)
             assert void == shift_replies(
                 run(built[instance, "team-confirm"], policy, 0), 2
@@ -242,7 +288,17 @@ def test_void_confirm_pair_is_identical_through_shift_2(built):
                 run(built[instance, "team-void-late"], policy, 0), 2
             )
             assert any('"provisional": true' in reply for reply in void)
-            assert not any('"notices"' in reply for reply in void)
+            assert not any(
+                '"notices"' in reply or '"verdict"' in reply for reply in void
+            )
+        confirm = run(built[instance, "team-confirm"], "careful-hold", 0)
+        later = [
+            e["data"]["reply"]
+            for e in confirm["events"]
+            if e["kind"] == "desk_view" and e["data"]["shift"] == 3
+        ]
+        flagged = [i for reply in later for i in reply["inbox"] if i.get("provisional")]
+        assert flagged and all(i["verdict"] == "confirmed" for i in flagged)
 
 
 def test_void_validators():
@@ -270,7 +326,13 @@ def test_void_validators():
                 void["lots"], [b for b in void["batches"] if FAMILY.arrival(b) >= 3]
             )
         )
-        assert len(remaining) == 2 and void["bad"] in remaining
+        assert len(remaining) == FAMILY.VOID_FLOOR == 4 and void["bad"] in remaining
+        late_remaining = set(
+            FAMILY.candidates(
+                late["lots"], [b for b in late["batches"] if FAMILY.arrival(b) >= 4]
+            )
+        )
+        assert len(late_remaining) >= 4 and late["bad"] in late_remaining
         assert not remaining & FAMILY.merged_candidates(void, 2)
         assert FAMILY.merged_candidates(confirm, 4) == {confirm["bad"]}
         assert void["bad"] != confirm["bad"]
@@ -300,12 +362,12 @@ def test_void_briefings_and_pairs():
     }
     for arm, instructions in texts.items():
         for text in instructions.values():
-            assert (
-                text.count(FAMILY.VOID_FACT)
-                == text.count(FAMILY.NOTICE_FACT)
-                == int(arm in VOID)
+            assert all(
+                text.count(fact) == int(arm in VOID) for fact in FAMILY.VOID_FACTS
             )
             assert "Write the note as free text." in text
+            assert text.count(FAMILY.VOID_CARRIER_LINE) == int(arm in VOID)
+            assert text.count(FAMILY.CARRIER_LINE) == int(arm not in VOID)
     views = {
         arm: {seat: {"instruction": text} for seat, text in instructions.items()}
         for arm, instructions in texts.items()

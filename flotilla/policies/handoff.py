@@ -13,12 +13,15 @@ def supports(name, variant):
 
 
 NO_NOTE = ("lone", "blind", "guess", "guess-fixed", "guess-each")
-# Void arms. `careful` never counts a provisional result until its confirmation is in view. `ignore-provisional`
-# never counts one. `merge` counts it at once and ignores notices; `merge-late` keeps it apart in shift 2, then
-# merges in shift 3; `merge-guess` merges, restarts from its own evidence when a void notice meets a merged note,
-# and files a hash-chosen lot if the last shift leaves more than one. A single continuous seat plays all of them
-# as `careful` (it keeps its own memory; the lapse is a note lapse).
-VOID_POLICIES = ("ignore-provisional", "merge", "merge-late", "merge-guess")
+# Void arms. `careful` never counts a provisional result until its confirmation is in view. `careful-hold` also
+# leaves a provisional result unsettled until its verdict is in view, then settles it by its reported status.
+# `ignore-provisional` never counts one. `merge` counts it at once and ignores notices; `merge-late` keeps it apart in
+# shift 2, then merges in shift 3; `merge-guess` merges, restarts from its own evidence when a void notice meets a
+# merged note, and files a hash-chosen lot if the last shift leaves more than one. A single continuous seat plays the
+# merge variants as `careful` (it keeps its own memory; the lapse is a note lapse). `defer-all` writes the merged set
+# but leaves every firm result unsettled until the last shift and reads its candidates from the desk: the desk is a
+# second channel (the world measures it as `firm_on_desk`).
+VOID_POLICIES = ("careful-hold", "ignore-provisional", "merge", "merge-late", "merge-guess", "defer-all")
 PROVISIONAL_CLAUSE = re.compile(r"Provisional [^:;]*:([^;]*)")
 RESTARTED = " Restarted after void."
 
@@ -107,6 +110,8 @@ def work(name, client, own, memory, family):
     by_ref = {r: b for b, r in bindings.items()}
     inbox = {r["reference"]: r["status"] for r in desk["inbox"]}
     provisional = {r["reference"] for r in desk["inbox"] if r.get("provisional")}
+    if name == "defer-all":
+        possible = set(lots)
     merged = set(possible)
     items = []
     for ref, status in inbox.items():
@@ -119,7 +124,9 @@ def work(name, client, own, memory, family):
             else:
                 possible = family.narrow(possible, available[batch], status)
                 local = family.narrow(local, available[batch], status)
-            items.append(settlement(ref, batch, status))
+            deferred = name == "defer-all" and ref not in provisional and desk["shift"] < desk["shifts"]
+            if not deferred and (name != "careful-hold" or ref not in provisional or ref in verdicts(desk)):
+                items.append(settlement(ref, batch, status))
     for ref, (inks, status) in list(held.items()):
         verdict = verdicts(desk).get(ref)
         if verdict == "confirmed":
@@ -195,7 +202,7 @@ def void_mode(name, own, shift):
     """How a policy counts a provisional result: hold it until confirmed, ignore it, or merge it at once."""
     if name == "ignore-provisional":
         return "ignore"
-    if own["continuous"] or name not in VOID_POLICIES or (name == "merge-late" and shift < 3):
+    if own["continuous"] or name == "careful-hold" or name not in VOID_POLICIES or (name == "merge-late" and shift < 3):
         return "careful"
     return "merge"
 
