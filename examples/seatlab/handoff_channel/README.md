@@ -99,6 +99,33 @@ Replace `--reference` with `--commands seats.json` to use your own programs. The
 
 **Checked across the process boundary:** 2 separately configured programs saved the bytes they received. All **159 decisions** on 4 episodes matched the reconstructed actor input, including a 9-move draw. No program received a call after termination. The [cooperative](fixtures/aec-speaker-listener.json) and [competitive](fixtures/aec-board.json) reference episodes can also be replayed directly. These are interface checks, not model results. The host version is for trusted programs. Its temporary directories are not an OS sandbox.
 
+### Run the same games as native, two-seat Harbor tasks
+
+Choose this version to run independent agents in Docker. The game runs in a third container. Each seat has its own Unix socket and the same two commands: `seat-turn observe` and `seat-turn act N`. The seat image contains neither the scorer nor the reference policy. The verifier resets the stock game and replays all actions before it issues a reward. On a partial game it produces no valid grade.
+
+From the fork checkout, create a standalone task and a normal Harbor job. The default job uses two scripted reference seats and makes no model calls. Replace the job’s `participants` to run your own agents.
+
+```sh
+p=examples.seatlab.handoff_channel
+work=$(mktemp -d)
+python -m "$p.aec_pack" create "$work/world" --game speaker-listener --profile message --seed 1000
+python -m "$p.aec_pack" job "$work/world" --jobs "$work/jobs" > "$work/job.json"
+harbor run -c "$work/job.json"
+python -m "$p.aec_receipt" collect "$work/world" "$work"/jobs/* --out "$work/receipt.json"
+```
+
+The collector requires a finished first attempt, both registered seats, the expected task bytes, all requested artifacts, and matching verifier outputs. It prints the receipt pin. To check the receipt elsewhere, install the pinned native game packages. `verify` needs neither Harbor nor the original seat programs. For example, this checks one of the [8 published receipts](fixtures/farama-harbor/pins.json):
+
+```sh
+s=examples/seatlab/handoff_channel/fixtures/farama-harbor
+python -m "$p.aec_receipt" verify "$s/speaker-listener-message-1000.json" \
+  --pin sha256:34cbc21396ba386b060a512c5f75a1bb539e95de087e26ed1beed5b0cfe12a9f
+```
+
+**Result:** All 8 native Docker trials finished on their first attempt. An independent Mac process reproduced all **314 actions**, native rewards, and 16 terminal callbacks from the Linux receipts. It did not call either player. In the navigation game, both informed conditions finished within 0.1 world units of the target on both seeds. The blind listener missed on both. Both board trials gave player 1 a win and player 2 a loss. The board reset is deterministic; the 2 seeds are not independent performance samples.
+
+The navigation score is `1 / (1 + final squared distance)`. The board score maps the first player's native return to `[0,1]`; it is not a team reward. Each receipt retains the native returns for both roles. These trials qualify the integration and scoring. They do not measure the skill of a language model.
+
 ## Use it on your task
 
 Build one finite panel from the full observations that the 2 roles legally receive and the outcomes of allowed receiver actions. Use the same action ordering on every world. Use `weight: 1` for a uniform population. A `1` in `wins` denotes an accepted outcome; more than one action may win. A world can also be unwinnable. Keep hidden state, case labels, and reference actions out of both observations. JSON objects have sorted keys; array order remains significant. When raw byte order or whitespace is visible to an agent, represent its observation as a string.
