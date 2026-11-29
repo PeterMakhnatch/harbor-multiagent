@@ -10,6 +10,7 @@ from .. import run_panel
 from ..visibility import calendar_driver
 
 ARMS = ("raw", "guarded")
+POLICIES = (*ARMS, "routed")
 ROLES = ("inventory", "dispatch")
 AGENT = "examples.seatlab.dispatch_guard.live_seat:LiveSeat"
 
@@ -36,7 +37,7 @@ def inputs(seed: int, episodes: int, condition: str) -> dict[str, bytes]:
 
 
 def config(root: Path, arm: str, episodes: int) -> dict[str, Any]:
-    if arm not in ARMS:
+    if arm not in POLICIES:
         raise ValueError("unknown commit policy")
     tag = hashlib.sha256(os.fsencode(root)).hexdigest()[:20]
     return {
@@ -59,6 +60,11 @@ def config(root: Path, arm: str, episodes: int) -> dict[str, Any]:
                     "role": role,
                     "guarded": arm == "guarded" and role == "dispatch",
                     "episodes": episodes,
+                    **(
+                        {"trust_current_reports": True}
+                        if arm == "routed" and role == "dispatch"
+                        else {}
+                    ),
                 },
             }
             for role in ROLES
@@ -135,7 +141,7 @@ def main() -> int:
     sub = p.add_subparsers(dest="op", required=True)
     create = sub.add_parser("stage")
     create.add_argument("directory", type=Path)
-    create.add_argument("--arm", choices=ARMS, required=True)
+    create.add_argument("--arm", choices=POLICIES, required=True)
     create.add_argument("--seed", type=int, required=True)
     create.add_argument("--episodes", type=int, default=8)
     create.add_argument(

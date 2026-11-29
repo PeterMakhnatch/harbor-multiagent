@@ -14,6 +14,7 @@ from . import action, live
 TRIAL = "seatlab.dispatch-native-commit/v1"
 PANEL = "seatlab.dispatch-commit-panel/v1"
 HEX = re.compile(r"[0-9a-f]{64}")
+ROUTE_SOURCE = "decision_source"
 
 
 def seal(value: object) -> str:
@@ -73,13 +74,14 @@ def replay(row: e.Record) -> e.Record:
             "native_world_sha256",
             "reward",
         }
+        | ({ROUTE_SOURCE} if row.get("arm") == "routed" else set())
         and row["schema"] == TRIAL,
         "invalid native action record",
     )
     scenario = settings(row["seed"], row["episodes"], row["condition"])
     arm, inv, draft = row["arm"], row["inventory"], row["draft"]
     e.require(
-        arm in live.ARMS and e.canonical_uuid(row["id"], 4),
+        arm in live.POLICIES and e.canonical_uuid(row["id"], 4),
         "invalid native arm or trial ID",
     )
     e.require(
@@ -95,6 +97,13 @@ def replay(row: e.Record) -> e.Record:
         e.same(row["acks"], acks),
         "observations are not bound by both native participants",
     )
+    if arm == "routed":
+        direct = action.route_current(views["dispatch"])
+        source = "seat_command" if direct is None else "current_report_rule"
+        e.require(
+            row[ROUTE_SOURCE] == source and (direct is None or e.same(direct, draft)),
+            "receiver source or deterministic allocation differs from its exact native view",
+        )
     checked, changes = action.apply(views["dispatch"], draft)
     submitted = checked if arm == "guarded" else draft
     e.require(
@@ -192,6 +201,11 @@ def collect(root: Path) -> e.Record:
                 "view_sha256",
                 "changed",
             }
+            | (
+                {ROUTE_SOURCE}
+                if expected_params[role].get("trust_current_reports") is True
+                else set()
+            )
             and meta["schema"] == "seatlab.dispatch-commit/v1"
             and meta["phase"] == "committed"
             and meta["role"] == role
@@ -219,6 +233,7 @@ def collect(root: Path) -> e.Record:
         "native_result_sha256": sha256(nd).hexdigest(),
         "native_world_sha256": sha256(wd).hexdigest(),
         "reward": native["verifier_result"]["rewards"]["reward"],
+        **({ROUTE_SOURCE: disp[ROUTE_SOURCE]} if design["arm"] == "routed" else {}),
     }
     replay(row)
     world = _world(dossier["settings"], row["inventory"])
@@ -256,6 +271,7 @@ def report(
             row["episodes"] == episodes
             and row["condition"] == condition
             and key[0] in seeds
+            and key[1] in live.ARMS
             and key not in found,
             "foreign or duplicate trial",
         )

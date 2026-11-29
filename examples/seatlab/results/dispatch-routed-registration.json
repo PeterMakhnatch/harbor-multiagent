@@ -1,0 +1,270 @@
+{
+  "ceil_usd": "0.10",
+  "cells": {
+    "913001-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913001
+    },
+    "913001-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913001
+    },
+    "913002-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913002
+    },
+    "913002-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913002
+    },
+    "913003-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913003
+    },
+    "913003-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913003
+    },
+    "913004-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913004
+    },
+    "913004-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913004
+    },
+    "913005-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913005
+    },
+    "913005-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913005
+    },
+    "913006-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913006
+    },
+    "913006-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913006
+    },
+    "913007-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913007
+    },
+    "913007-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913007
+    },
+    "913008-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913008
+    },
+    "913008-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913008
+    },
+    "913009-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913009
+    },
+    "913009-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913009
+    },
+    "913010-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913010
+    },
+    "913010-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913010
+    },
+    "913011-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913011
+    },
+    "913011-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913011
+    },
+    "913012-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913012
+    },
+    "913012-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913012
+    },
+    "913013-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913013
+    },
+    "913013-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913013
+    },
+    "913014-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913014
+    },
+    "913014-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913014
+    },
+    "913015-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913015
+    },
+    "913015-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913015
+    },
+    "913016-raw": {
+      "arm": "raw",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913016
+    },
+    "913016-routed": {
+      "arm": "routed",
+      "condition": "reordered",
+      "episodes": 8,
+      "seed": 913016
+    }
+  },
+  "confirmed_controls": [
+    {
+      "condition": "reordered",
+      "decision_source": "current_report_rule",
+      "id": "7ccaac6b-eb36-47e4-aa39-8557cd32ab6d",
+      "reward": 1.0
+    },
+    {
+      "condition": "stale",
+      "decision_source": "seat_command",
+      "id": "d85d5540-8989-4646-a458-c35817a04e06",
+      "reward": 0.375
+    },
+    {
+      "condition": "silent",
+      "decision_source": "seat_command",
+      "id": "5b9d6712-10f1-47f4-958a-5b127afaa350",
+      "reward": 0.375
+    }
+  ],
+  "gate": "All 32 independent first attempts complete. The routed teams have fewer provider calls, lower metered aggregate USD, and no less stock reward than the baseline on each of 16 matched seeds. All native actions bind to their visible input and source. Do not claim an expected reward or generalization result. Incomplete or unknown charges cannot pass.",
+  "max_tokens": 768,
+  "model": "xiaomi/mimo-v2.6-flash",
+  "no_retries": true,
+  "primary": "direct per-seed stock score, paid calls and token charges by arm",
+  "provider": "cohere/fp8",
+  "provider_worker_sha256": "0600ea6d8b25347299bf5da33988ca7f70cb4c98feb3d63a5edef9e17d33fc17",
+  "question": "Can the native dispatcher avoid its model call on complete revision-2 reports, reduce provider cost, and perform no worse per seed than the two-model baseline?",
+  "registered_utc": "2026-11-29T09:49:17.425060+00:00",
+  "schema": "seatlab.prospective-current-report-routing/v1",
+  "seat_worker_sha256": "a68bc23549b02251f62d628fa7b09bc2c4eb03ff0e3c50dc65a27d59da15e0e2",
+  "sequence": [
+    "913001-raw",
+    "913001-routed",
+    "913002-routed",
+    "913002-raw",
+    "913003-raw",
+    "913003-routed",
+    "913004-routed",
+    "913004-raw",
+    "913005-raw",
+    "913005-routed",
+    "913006-routed",
+    "913006-raw",
+    "913007-raw",
+    "913007-routed",
+    "913008-routed",
+    "913008-raw",
+    "913009-raw",
+    "913009-routed",
+    "913010-routed",
+    "913010-raw",
+    "913011-raw",
+    "913011-routed",
+    "913012-routed",
+    "913012-raw",
+    "913013-raw",
+    "913013-routed",
+    "913014-routed",
+    "913014-raw",
+    "913015-raw",
+    "913015-routed",
+    "913016-routed",
+    "913016-raw"
+  ],
+  "source_sha256": {
+    "examples/seatlab/dispatch_guard/action.py": "923a3ee9c747852f3b89fddfa6ac5b31f8b99fb00d9cedba3286e992c209210d",
+    "examples/seatlab/dispatch_guard/live.py": "7f1d82861548c2a033f3af42bb6695372da4aa3bf788abf43a9a41cffbcb9228",
+    "examples/seatlab/dispatch_guard/live_proof.py": "84732e6d0f9818afffc60353d2ec778d42dbbc6d886a047e13ec3ec96247c886",
+    "examples/seatlab/dispatch_guard/live_seat.py": "ea7656b5a3e006bdb2dd94103c9e75c3b10b38640d00a30ff318de45f8427e39"
+  },
+  "temperature": 0.7,
+  "turns": 64
+}

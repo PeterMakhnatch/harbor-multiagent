@@ -114,6 +114,13 @@ def observe(view: object) -> dict[int, Shipment]:
     return batch
 
 
+def route_current(view: object) -> dict[str, Any] | None:
+    batch = observe(view)
+    if any(row.revision != 2 or row.best_reported is None for row in batch.values()):
+        return None
+    return {"rows": [{"id": i, "bay": batch[i].best_reported} for i in sorted(batch)]}
+
+
 def apply(view: object, draft: object) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     batch = observe(view)
     if (

@@ -36,12 +36,15 @@ class LiveSeat(BaseAgent):
         role: str,
         guarded: bool,
         episodes: int,
+        trust_current_reports: bool = False,
         **kwargs: Any,
     ) -> None:
         if (
             role not in ROLES
             or type(guarded) is not bool
             or (guarded and role != "dispatch")
+            or type(trust_current_reports) is not bool
+            or (trust_current_reports and (role != "dispatch" or guarded))
             or type(episodes) is not int
             or not 1 <= episodes <= 256
             or model_name is not None
@@ -50,6 +53,7 @@ class LiveSeat(BaseAgent):
             raise ValueError("invalid command seat configuration")
         super().__init__(logs_dir=logs_dir, model_name=None, **kwargs)
         self._role, self._guarded, self._episodes = role, guarded, episodes
+        self._trust_current_reports = trust_current_reports
         self._started = False
 
     @staticmethod
@@ -89,8 +93,16 @@ class LiveSeat(BaseAgent):
             "phase": "command_pending",
         }
         context.metadata = meta
-        reply = await asyncio.to_thread(_COMMANDS[role], text)
-        draft = seat_agent._json_object(reply, "first seat command action")
+        direct = action.route_current(view) if self._trust_current_reports else None
+        if self._trust_current_reports:
+            meta["decision_source"] = (
+                "current_report_rule" if direct is not None else "seat_command"
+            )
+        if direct is not None:
+            draft = direct
+        else:
+            reply = await asyncio.to_thread(_COMMANDS[role], text)
+            draft = seat_agent._json_object(reply, "first seat command action")
         seat_agent._checked_submission(draft, role, self._episodes)
         submitted, changes = action.apply(view, draft) if self._guarded else (draft, [])
         meta.update(

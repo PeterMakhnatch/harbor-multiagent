@@ -19,7 +19,7 @@ def _charge(row: sqlite3.Row, route: e.Record) -> e.Record:
         and seed.isascii()
         and seed.isdecimal()
         and str(int(seed)) == seed
-        and arm in live.ARMS
+        and arm in live.POLICIES
         and row["leg"] in live.ROLES,
         "unregistered provider call coordinates",
     )

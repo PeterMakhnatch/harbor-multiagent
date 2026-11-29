@@ -108,6 +108,30 @@ Run `python3.12 -BS -m examples.seatlab.dispatch_guard.incidents "$r.json"` to c
 
 As an offline comparison, ranking the options in the actual current reports changes **233/256** optimal first proposals to **256/256**. This is a task-specific reference policy, **not a new team result**. Without a current report, the reference keeps the draft. With a false report, the same rule can break a correct decision. The report counts both repairs and damage instead of assigning blame from a failed stock reward alone.
 
+### When can the dispatcher skip its model call?
+
+**On 16 new matched warehouse worlds, the hybrid used half as many paid calls and made 11 more optimal shipments.** Inventory still ran MiMo on both arms. The hybrid replaced the dispatch call only when every shipment had a current report. It ranked the reported bays by the dispatcher's own utilities. It never received the true stock.
+
+| On the 16 worlds per arm | Two MiMo seats | MiMo inventory + dispatch router |
+|---|---:|---:|
+| Optimal shipments | 117/128 | 128/128 |
+| Paid calls | 32 | 16 |
+| Metered USD | 0.002872064 | 0.001472864 |
+
+Each arm received its own first-attempt team on the same seed. The hybrid won on 8 worlds, tied on 8, and lost on 0. The [registered test](results/dispatch-routed-registration.json) required no loss on any seed, fewer actual calls, lower cost, and no missing teams or charges. All conditions passed. Both arms used `xiaomi/mimo-v2.6-flash` on the same `cohere/fp8` route. The 48 paid calls cost **$0.004344928** combined. The measured saving was **48.7%** on this workload.
+
+**Use this only when the reports are trustworthy.** All 256 current reports were true on this cohort. Completeness and revision numbers do not establish truth. Missing or stale reports fall back to the receiver model. Separate native controls exercised both fallback paths. Neither the savings nor the score increase is an estimate for other tasks.
+
+The [native results and itemized provider charges](results/dispatch-routed-native.json) can be verified without keys, Docker, or Harbor:
+
+```sh
+python3.12 -BS -m examples.seatlab.dispatch_guard.routing \
+  examples/seatlab/results/dispatch-routed-native.json \
+  --pin f65424896a5942d967689254f0c261e62c43a3406babbf47aac7d0433d2f9f92 --require-gate
+```
+
+To try the hybrid with your own seat commands, stage the existing `examples.seatlab.dispatch_guard.live` runner with `--arm routed`. Use `raw` for the ordinary two-model team. Keep the same native task, seed, and model route.
+
 ### Did the flag make every favorite more attractive?
 
 No general increase was established. When the peer already listed the favorite, the original receiver chose it **94/96** times. The flagged receiver chose it **96/96** times. That left little room for a gain. The 8-world test gave **p = 1** for that difference.
