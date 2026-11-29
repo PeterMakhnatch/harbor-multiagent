@@ -156,6 +156,24 @@ python -m "$p.branch_native" match "$case.harbor.json" "$base" "$case.branch.jso
 
 All [14 first-attempt Docker runs](fixtures/branch-native/cases.json) reproduced the host branch, including all **534 actions** and **28 terminal callbacks**. The panel covers cooperative messages, a hidden message, a receiver movement change, a board loss and a draw. The cases were selected to exercise different behaviors. They do not measure a language model.
 
+**How many new calls does a branch actually need?** We ran every legal single-move alternative on the 8 native source episodes. For each of the 970 alternatives, 4 executions used separate operating-system processes for every requested seat decision. The comparator restarted the game and called both players throughout, except for the manually forced move. All 3 branch modes matched its complete game transcript and both native returns, including the 696 cases where a return changed.
+
+| Execution of the 970 alternatives | Actual seat-program calls |
+|---|---:|
+| From game reset | 44,578 |
+| Reuse only the prefix | 22,224 |
+| Also reuse identical role histories | 12,324 |
+| Also reuse identical current inputs | 8,635 |
+
+The memoryless controls needed **80.6% fewer calls** in the last mode than from reset. For all 200 edits to hidden speaker messages, the receiver saw no change and `same-frame` required no new call. An actor that keeps hidden session state does not qualify for this comparison. The two board seeds reset to the same board, not two different opening positions.
+
+The [per-alternative files and pins](fixtures/branch-matrix/pins.json) separate the process experiment from an offline deterministic check. To check all 35 board alternatives:
+
+```sh
+python -m "$p.branch_matrix" verify "$base" "$s/branch-matrix/tic-tac-toe-board-1000.json" \
+  --base-pin "$pin" --pin sha256:26f482bf28b55b32e18a6c4039b523f2ebcbab4fcde9d74ca4f5bac8f0f30ccc
+```
+
 ## Use it on your task
 
 Build one finite panel from the full observations that the 2 roles legally receive and the outcomes of allowed receiver actions. Use the same action ordering on every world. Use `weight: 1` for a uniform population. A `1` in `wins` denotes an accepted outcome; more than one action may win. A world can also be unwinnable. Keep hidden state, case labels, and reference actions out of both observations. JSON objects have sorted keys; array order remains significant. When raw byte order or whitespace is visible to an agent, represent its observation as a string.
