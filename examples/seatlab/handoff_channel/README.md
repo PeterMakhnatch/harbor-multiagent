@@ -76,6 +76,24 @@ For your own split, use `--split-file split.json` with `file panel.json`. Give t
 
 `by_symbols[k].holdout_at_best_train` is the worst and best held-out score among **all** policies tied for the best training score. These are attainable bounds, not a confidence interval. For each sender code, the checker keeps every receiver action tied for the best training reward. On unseen inputs all actions tie. It constructs the 2 extreme policies, reapplies them, and checks each individual native reward where a task adapter exists. `best_holdout_if_refit` instead grants access to the held-out answers. Do not report it as transfer performance.
 
+## Run the same test in Harbor
+
+The exporter turns the balanced Dispatch split into four ordinary Harbor datasets. Each contains 72 separate two-seat tasks. `fresh` delivers the inventory seat's current bulletin. `silent` accepts the same submission but delivers nothing. The dispatch seat receives the same private bay rankings in both tasks. Each trial starts a new world. This tests one handoff, not memory across trials.
+
+```sh
+python3.12 -BS -m examples.seatlab.handoff_channel.pack build /tmp/dispatch-pack
+python3.12 -BS -m examples.seatlab.handoff_channel.pack check /tmp/dispatch-pack
+python3.12 -BS -m examples.seatlab.handoff_channel.pack job /tmp/dispatch-pack \
+  --side holdout --delivery fresh --jobs-dir /tmp/dispatch-jobs > /tmp/dispatch-job.json
+harbor run -c /tmp/dispatch-job.json
+```
+
+Use a new output directory. `build`, `check` and `job` use only Python. They never launch trials. Only `harbor run` needs this fork and Docker. The generated job uses two scripted `oracle` seats, one attempt per task and no retries. Add `--smoke` to `job` to select 2 orders, including a silent success and a silent failure on the balanced split. Use `--pin sha256:...` with `check` or `job` to require the commitment printed by `build`.
+
+The four datasets use the original world server, seat instructions, reference solution and verifier without modification. Only `environment/scenario.json` varies. Each directory uses an opaque ID so its name does not encode a correct bay. The stock world tells the seat the delivery condition. Seeds and answers are public to the benchmark operator; this is not a secret evaluation set. Keep the host dataset outside the seats.
+
+The balanced reference predicts **72/72 with delivery versus 36/72 without delivery on each half**. Build with `--split shortcut` for the deliberately flawed control. The same silent reference then wins 72/72 training orders and 0/72 held-out orders. A different silent policy fitted directly to the held-out answers could win 48/72. That ceiling is not the reference policy's held-out score.
+
 ## Why the bounds are exact
 
 A sender policy maps its observation to a symbol. A receiver policy maps its own observation and the symbol to an action. With a fixed sender policy the best receiver independently chooses the action with greatest weighted reward for each input. For a `k`-symbol channel the checker tries every partition of sender views into at most `k` groups. Renaming all symbols cannot affect the score, so it tries each partition only once. Disconnected components share no local observations: they can reuse symbols without coupling any decisions. Independent random choices cannot beat the best deterministic pair in this common-payoff game.
