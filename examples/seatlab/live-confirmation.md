@@ -20,6 +20,118 @@ An absent bay is not always infeasible: an unopened report can be stale. The sto
 
 [Runnable comparison](replication.md#test-whether-a-receiver-uses-a-visible-conflict) · [All first replies scored, without reply text](results/dispatch-claim-conflicts.json) · [Every charge](results/dispatch-claim-conflicts-cost.json).
 
+### Can the receiver catch a bad shipment before it submits?
+
+**Yes, when the current report is trustworthy.** The receiver can compare its proposed bay with the latest inventory report. If revision 2 excludes that bay, the check selects the best bay the report lists. It does not change a supported proposal. It does nothing without revision 2. It never reads hidden inventory.
+
+| DeepSeek receiver input | Optimal before | Optimal after the check | Incorrect choices repaired | Correct choices lost |
+|---|---:|---:|---:|---:|
+| Original reports | 146/192 | 156/192 | 10 | 0 |
+| Same reports plus flags | 120/192 | 145/192 | 25 | 0 |
+
+The flagged receiver recovered 25 of the 26 decisions it lost **in aggregate**. The unflagged receiver with the same check still did better. Across both groups, the check left all 256 shipments without an opened update alone.
+
+The published record keeps grades, not model reply text. For each reply, the audit enumerates every legal allocation consistent with its recorded grades. It scores the alternatives with the original stock grader. All consistent allocations gave the same counts above. This is a replay result on 8 worlds, not a gain measured in new live teams.
+
+**Why the revision matters:** letting an older report veto the proposal breaks **8–9** previously correct choices in the flagged group and **3–7** in the other group. Even a current report can be false. In a separate scripted control, a false two-bay report turned 4 correct allocations into 4 wrong ones. Use the check for advice when the sender is not trusted.
+
+Run from the checkout root with Python 3.12+. No API key, model, Docker, or third-party package is required:
+
+```sh
+python3.12 -BS -m examples.seatlab.dispatch_guard audit --require-gate
+python3.12 -BS -m examples.seatlab.dispatch_guard packets
+python3.12 -BS -m examples.seatlab.dispatch_guard apply --view dispatch-view.json --draft proposal.json
+```
+
+`audit` checks for at least 20 repairs in the flagged group, no lost correct choices, and no edits without a current report. Exit `0` means pass, `1` means fail, `2` means invalid evidence, and `3` means missing or invalid first replies. `packets` replays actual recorded actions from **8 separate native teams**. The check made no edits there: **25/32** optimal before and after. `apply` emits a native dispatch submission, not an explanation or a grade. Use `apply --explain` to inspect changes before submitting. Use `example` to print a valid view and proposal.
+
+### Run the check on an actual two-seat team
+
+The dispatcher receives only the delivery view and produces one draft. In `raw`, the world receives that draft. In `guarded`, the check can correct the draft before the world receives it. The inventory seat remains independent. Neither seat sees the trial arm in its prompt. The collector keeps the first draft, the actual submission, both view acknowledgments and the stock reward. It never treats an unfinished trial as a loss.
+
+Try both arms without a model or an API key. Use this fork's Python environment and a running Docker daemon:
+
+```sh
+root=$(mktemp -d)
+mod=examples.seatlab.dispatch_guard
+python -m "$mod.reference_command" commands > "$root/seats.json"
+for arm in raw guarded; do
+  python -m "$mod.live" stage "$root/910099-$arm" --seed 910099 --arm "$arm"
+  python -m "$mod.live" run "$root/910099-$arm" --seat-commands "$root/seats.json"
+done
+python -m "$mod.live_report" collect "$root" --seeds 910099 \
+  --episodes 8 --condition reordered --out "$root/native.json"
+python3.12 -BS -m "$mod.live_report" report "$root/native.json"
+```
+
+The reference inventory copies its bulletins. The reference dispatcher selects its favorite bay before the check. This control tests the integration, not model skill. Supply two trusted seat commands instead to test your own agents. A command reads one JSON frame with `schema` and `prompt` on stdin and returns one JSON object with `text` on stdout. Only explicitly named environment variables reach that command. Model credentials do not belong in the task or the result.
+
+On seed 910099, these 2 native teams shipped **3/8** and **8/8** orders to the best available bay. The check corrected 5 choices in the dispatcher's draft. To reproduce the comparison without Docker, pass the [two recorded teams](results/dispatch-commit-control.json) to `live_report report`. One pair does not pass the model study's statistical test.
+
+For paid commands, verify spending separately from the team result. The public cost reader rebuilds both seat prompts from their native views. It matches the original model proposals, not the dispatcher's corrected submissions. It recomputes the charge from input, cached input and output tokens. An unpriced call leaves the total unknown.
+
+```sh
+python -m "$mod.live_cost_export" "$root/native.json" "$journal" \
+  --registration "$registration_sha256" --out "$root/charges.json"
+python3.12 -BS -m "$mod.live_cost" "$root/native.json" "$root/charges.json" \
+  --ledger-pin "$printed_sha256"
+```
+
+Use the export command only with the registered OpenRouter journal format. It opens the journal read-only. Publish the two JSON files, not the journal. The public check requires no network or credentials. A digest binds the published files; it is not the provider's signature.
+
+Use a fresh directory per team. Supply every registered seed to `collect`, including failed runs. The report compares **separate teams** by seed for the native reward. It separately grades both possible submissions of **the same draft** to count repairs and damage. `report --require-gain` requires a complete cohort, positive paired mean gain, a one-sided sign test at 0.05 or below, and no correct draft broken by the check. `report` exits `3` when any team lacks a native reward.
+
+### Result with independent MiMo teams
+
+Across **16 matched seeds**, the raw teams made **115/128** optimal shipments. The guarded teams made **121/128**. The guarded team scored higher on 3 seeds, lower on 0 and the same on 13. The paired gain was 4.69 percentage points. The prespecified one-sided sign test gave **p = 0.125**. The study did **not** establish a team reward improvement.
+
+The recorded drafts answer a narrower question without model variance. Both groups proposed 256 shipments in total. The check corrected **6** wrong choices and broke **0** correct ones on those exact drafts. Only the 3 corrections in the guarded arm reached the live world. Neither inventory group sent a false current report. Do not infer that the check is safe with a misleading teammate.
+
+All **32 native first attempts** completed, and all **64 paid calls** have known charges. The model was `xiaomi/mimo-v2.6-flash`, served by `cohere/fp8`. The total was **$0.005226816**. The reader binds each charge to the native sender or receiver’s original proposal.
+
+```sh
+mod=examples.seatlab.dispatch_guard
+r=examples/seatlab/results/dispatch-native-commit
+python3.12 -BS -m "$mod.live_report" report "$r.json" \
+  --pin dc4e2a608293fc3f52b9e381666930e4fbc7cfdfc3ad510ecafbd64b17e1f6fd
+python3.12 -BS -m "$mod.live_cost" "$r.json" "$r-cost.json" \
+  --ledger-pin a76ef5ca3341f084ad2003818692098a7250ee22955e0a31bbf5c68b6298ea5d
+```
+
+[Native outcomes and drafts](results/dispatch-native-commit.json) · [Itemized token counts and charges](results/dispatch-native-commit-cost.json). No participant sessions, Docker, or API keys are needed to reproduce these numbers.
+
+### What failed in those 32 teams?
+
+The inventory agents sent correct current reports for all 256 shipments. Of the 23 wrong first proposals, **6** named a bay the current report ruled out. The other **17** named an available bay, but the dispatcher’s own utilities ranked the other available bay higher. The deployed check detects only the first kind. The issue was not a missing message in this cohort.
+
+Run `python3.12 -BS -m examples.seatlab.dispatch_guard.incidents "$r.json"` to classify all drafts. Add `--phase submitted` to classify the actual commitments. Add `--case 912001 raw 0` to inspect one miss: the report listed B and C, the dispatcher valued C more, and it chose B. The output keeps the evidence available at decision time separate from evidence only the scorer sees.
+
+As an offline comparison, ranking the options in the actual current reports changes **233/256** optimal first proposals to **256/256**. This is a task-specific reference policy, **not a new team result**. Without a current report, the reference keeps the draft. With a false report, the same rule can break a correct decision. The report counts both repairs and damage instead of assigning blame from a failed stock reward alone.
+
+### When can the dispatcher skip its model call?
+
+**On 16 new matched warehouse worlds, the hybrid used half as many paid calls and made 11 more optimal shipments.** Inventory still ran MiMo on both arms. The hybrid replaced the dispatch call only when every shipment had a current report. It ranked the reported bays by the dispatcher's own utilities. It never received the true stock.
+
+| On the 16 worlds per arm | Two MiMo seats | MiMo inventory + dispatch router |
+|---|---:|---:|
+| Optimal shipments | 117/128 | 128/128 |
+| Paid calls | 32 | 16 |
+| Metered USD | 0.002872064 | 0.001472864 |
+
+Each arm received its own first-attempt team on the same seed. The hybrid won on 8 worlds, tied on 8, and lost on 0. The [registered test](results/dispatch-routed-registration.json) required no loss on any seed, fewer actual calls, lower cost, and no missing teams or charges. All conditions passed. Both arms used `xiaomi/mimo-v2.6-flash` on the same `cohere/fp8` route. The 48 paid calls cost **$0.004344928** combined. The measured saving was **48.7%** on this workload.
+
+**Use this only when the reports are trustworthy.** All 256 current reports were true on this cohort. Completeness and revision numbers do not establish truth. Missing or stale reports fall back to the receiver model. Separate native controls exercised both fallback paths. Neither the savings nor the score increase is an estimate for other tasks.
+
+The [native results and itemized provider charges](results/dispatch-routed-native.json) can be verified without keys, Docker, or Harbor:
+
+```sh
+python3.12 -BS -m examples.seatlab.dispatch_guard.routing \
+  examples/seatlab/results/dispatch-routed-native.json \
+  --pin f65424896a5942d967689254f0c261e62c43a3406babbf47aac7d0433d2f9f92 --require-gate
+```
+
+To try the hybrid with your own seat commands, stage the existing `examples.seatlab.dispatch_guard.live` runner with `--arm routed`. Use `raw` for the ordinary two-model team. Keep the same native task, seed, and model route.
+
 ### Did the flag make every favorite more attractive?
 
 No general increase was established. When the peer already listed the favorite, the original receiver chose it **94/96** times. The flagged receiver chose it **96/96** times. That left little room for a gain. The 8-world test gave **p = 1** for that difference.

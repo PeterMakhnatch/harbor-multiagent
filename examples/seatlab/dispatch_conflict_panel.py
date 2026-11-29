@@ -85,15 +85,17 @@ def _identity(case: Request) -> dict[str, int | str]:
 def _check_score(value: object, case: Request) -> _Score:
     if not isinstance(value, dict) or value.keys() != _SHIPMENTS.keys():
         raise ValueError(f"{case.id}: invalid score groups")
+    groups = cast(dict[str, object], value)
     expected_opportunities = case.opportunities
     for group, shipments in _SHIPMENTS.items():
-        row = value[group]
-        if not isinstance(row, dict) or row.keys() != set(_FIELDS):
+        raw = groups[group]
+        if not isinstance(raw, dict) or raw.keys() != set(_FIELDS):
             raise ValueError(f"{case.id}: invalid {group} score fields")
         if not all(
-            type(count) is int and 0 <= count <= shipments for count in row.values()
+            type(count) is int and 0 <= count <= shipments for count in raw.values()
         ):
             raise ValueError(f"{case.id}: invalid {group} score counts")
+        row = cast(dict[str, int], raw)
         if (
             row["shipments"] != shipments
             or row["opportunities"] != expected_opportunities[group]
@@ -132,6 +134,10 @@ def _read_receipt(path: Path, cases: dict[str, Request]) -> _Observations:
         if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
             raise ValueError("expected a regular receipt file")
         data = source.read(_MAX_RECEIPT_BYTES + 1)
+    return decode_receipt(data, cases)
+
+
+def decode_receipt(data: bytes, cases: dict[str, Request]) -> _Observations:
     if len(data) > _MAX_RECEIPT_BYTES:
         raise ValueError("receipt exceeds the byte limit")
     value = json.loads(
