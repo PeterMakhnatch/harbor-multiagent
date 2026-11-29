@@ -1,5 +1,6 @@
 import argparse
 import json
+from collections.abc import Iterable
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -234,7 +235,22 @@ def verify_decision(
     _decision(row, world, ref)
 
 
-def summary(archive: e.Record, require_reference: bool) -> e.Record:
+def _paired(scores: dict[tuple[str, str], int], keys: Iterable[str]) -> e.Record:
+    cells = dict.fromkeys(CELLS, 0)
+    for key in keys:
+        fresh, silent = scores[key, "fresh"], scores[key, "silent"]
+        cells[CELLS[(1 - fresh) * 2 + 1 - silent]] += 1
+    return {
+        "orders": sum(cells.values()),
+        "fresh_optimal": cells[CELLS[0]] + cells[CELLS[1]],
+        "silent_optimal": cells[CELLS[0]] + cells[CELLS[2]],
+        "paired": cells,
+    }
+
+
+def _verified(
+    archive: e.Record, require_reference: bool
+) -> tuple[e.Record, e.Record, dict[tuple[str, str], int]]:
     e.require(
         archive.keys() == HEADER and archive.get("schema") == SCHEMA,
         "unexpected receipt header",
@@ -284,17 +300,8 @@ def summary(archive: e.Record, require_reference: bool) -> e.Record:
         ks = [k for k, r in worlds.items() if r["side"] == side]
         if not ks:
             continue
-        cells = dict.fromkeys(CELLS, 0)
-        for k in ks:
-            fresh, silent = scores[k, "fresh"], scores[k, "silent"]
-            cells[CELLS[(1 - fresh) * 2 + 1 - silent]] += 1
-        tables[side] = {
-            "orders": len(ks),
-            "fresh_optimal": cells[CELLS[0]] + cells[CELLS[1]],
-            "silent_optimal": cells[CELLS[0]] + cells[CELLS[2]],
-            "paired": cells,
-        }
-    return {
+        tables[side] = _paired(scores, ks)
+    report = {
         "trials": len(rows),
         "jobs": len(jobs),
         "scripted_reference": ref,
@@ -304,6 +311,47 @@ def summary(archive: e.Record, require_reference: bool) -> e.Record:
         "results": tables,
         "pack_sha256": archive["pack_sha256"],
         "receipt_sha256": pack._digest(packet(archive) + b"\n"),
+    }
+    return report, m, scores
+
+
+def summary(archive: e.Record, require_reference: bool) -> e.Record:
+    return _verified(archive, require_reference)[0]
+
+
+def reassign(archive: e.Record, training: frozenset[str]) -> e.Record:
+    e.require(
+        archive.get("side") == "both" and archive.get("scope") == "full",
+        "reallocation requires both arms on both full native splits",
+    )
+    source, manifest, scores = _verified(archive, True)
+    labels = {f"dispatch-{r['seed']}": r["key"] for r in manifest["worlds"]}
+    e.require(
+        training <= labels.keys() and len(training) * 2 == len(labels),
+        "reallocation must select half of the registered orders",
+    )
+    original = {
+        f"dispatch-{r['seed']}" for r in manifest["worlds"] if r["side"] == "train"
+    }
+    return {
+        "schema": "seatlab.dispatch-reassigned-results/v1",
+        "evidence": "same recorded scripted teams; no new trials",
+        "task": manifest["task"],
+        "roles": list(proof.ROLES),
+        "source": source,
+        "team_sha256": archive["team_sha256"],
+        "moved_from_archived_split": len(original ^ training),
+        "results": {
+            side: _paired(
+                scores,
+                (
+                    key
+                    for label, key in labels.items()
+                    if (label in training) == (side == "train")
+                ),
+            )
+            for side in pack.SIDES
+        },
     }
 
 

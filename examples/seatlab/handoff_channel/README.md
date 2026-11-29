@@ -76,6 +76,30 @@ For your own split, use `--split-file split.json` with `file panel.json`. Give t
 
 `by_symbols[k].holdout_at_best_train` is the worst and best held-out score among **all** policies tied for the best training score. These are attainable bounds, not a confidence interval. For each sender code, the checker keeps every receiver action tied for the best training reward. On unseen inputs all actions tie. It constructs the 2 extreme policies, reapplies them, and checks each individual native reward where a task adapter exists. `best_holdout_if_refit` instead grants access to the held-out answers. Do not report it as transfer performance.
 
+### Repair an existing split with the fewest changes
+
+Keep the orders, rewards, and private observations unchanged. Change only which orders belong to training. The following command starts from the deliberately flawed Dispatch split. It refuses to publish a replacement unless the best silent receiver wins at most 48 orders on each half.
+
+```sh
+work=$(mktemp -d)
+p=examples.seatlab.handoff_channel
+python3.12 -BS -m "$p.repair_split" --split shortcut --max-silent 48 \
+  --out "$work/split.json" dispatch
+python3.12 -BS -m "$p" --symbols 1 --split-file "$work/split.json" \
+  --require-communication dispatch
+```
+
+| Same 144 stock orders | Best silent receiver, train | Best silent receiver, held out | One team reporting the available bays, both halves |
+|---|---:|---:|---:|
+| Original assignment | 72/72 | 48/72 | 144/144 |
+| Minimum-change repair | 48/72 | 24/72 | 144/144 |
+
+**48 orders changed sides; 96 stayed in place.** The original favorite-bay rule wins every training order. To remove 24 wins, at least 24 original training orders must leave. To keep both halves at 72 orders, 24 replacements must enter. The repair attains that lower bound. The held-out ceilings in this table allow a new silent policy fitted to that half. They are not the transferred score of the original favorite-bay rule.
+
+Use `--split-file old.json --out new.json file panel.json` for your own task. The solver divides the worlds equally. It also divides each sender view, receiver view, and receiver-view/payoff-vector group as evenly as integers permit. A minimum-cost flow selects a split satisfying those conditions with the fewest IDs changing sides. The output separately reports whether this also meets a lower bound for **all** splits of that size, without the balancing constraints.
+
+The command accepts an even number of unit-weight worlds with distinct pairs of private views. It checks the resulting silent scores and verifies that one joint policy can win every world. It never overwrites an existing file. Exit `1` means the nearest balanced proposal fails the score gate; it does not mean every possible design fails. For example, the 36 revised Supply orders yield 1 training order and 1 held-out order per receiver view. A silent lookup can win all 18 on either half. The command refuses that proposal. To test communication there, hold out complete layouts instead.
+
 ## Run the same test in Harbor
 
 The exporter turns the balanced Dispatch split into four ordinary Harbor datasets. Each contains 72 separate two-seat tasks. `fresh` delivers the inventory seat's current bulletin. `silent` accepts the same submission but delivers nothing. The dispatch seat receives the same private bay rankings in both tasks. Each trial starts a new world. This tests one handoff, not memory across trials.
@@ -137,6 +161,16 @@ python3.12 -BS -m "$w" report /tmp/wire-result.json
 The stock inventory script sends the current bulletin. The generated job uses the stock receiver by default. Replace the dispatch participant to check your receiver. Keep the task and verifier unchanged. Both seats must acknowledge the views they used. To demonstrate a known failure, add `--inject BACD` to `job`: the receiver exchanges labels A and B. `collect` identifies compatible channels from the submitted bays, not the participant's configured mapping. Exit `0` means all selected shipments match the reference; `1` means the sender report or the receiver's decisions differ; `2` means evidence is missing or invalid.
 
 The selector uses only the training split. It checks every smaller distinct panel before it certifies a minimum. On the separate 72 held-out orders, every injected fault also causes stock losses. The clean receiver loses none. The model here is a fixed receiver that drops a bulletin or consistently decodes each bay as another bay. Four actions do **not** identify an arbitrary external agent, estimate its success rate, or prove why it behaved that way. A wrong current bulletin blocks attribution to the receiver. An action pattern outside the catalogue stays unclassified.
+
+**Native qualification:** the same 4 orders identified the correct configuration in **25 of 25** separately configured Harbor teams. All **100 first-attempt Docker trials** produced a stock reward and an acknowledgment from each seat. The classifier saw the submitted bays, not the injected label. Of the 300 pairs of configurations, the best 3-order panel separates only 290. All 4 orders are necessary on this training set.
+
+Verify the [recorded decisions](fixtures/dispatch-native-wiring.json) without Docker, Harbor, or an API key:
+
+```sh
+python3.12 -BS -m examples.seatlab.handoff_channel.wiring report \
+  examples/seatlab/handoff_channel/fixtures/dispatch-native-wiring.json \
+  --require-all-controls --receipt-pin sha256:faa577bdc0823dd2ab6af6dec1e4a1145219a9c63965bcfff918953cab3818a2
+```
 
 ## Why the bounds are exact
 
