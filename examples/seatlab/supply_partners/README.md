@@ -2,6 +2,8 @@
 
 One participant receives an updated order. Another participant controls the supply route. Only items in the receiving building at the deadline earn reward. A message is not a delivery. This is a second world for the [calendar partner comparison](../partner_native/README.md), not a new agent framework.
 
+Before running a model, use the [two-task message check](../handoff_channel/README.md) to see what a receiver can do alone. On the 36 revised orders, a true “changed” alert permits at most 18 deliveries. One bit identifying the replacement material permits all 36.
+
 ## Regression-test a receiving agent without rerunning its teammate
 
 A handoff tape stores the sender's exact message. The pinned task reconstructs the receiver's original observation. Run a new receiver on that tape. The grader compares deliveries, not message wording. It reports each gain, loss, and missing decision. Replay requires Python 3.12. It needs no credentials, Java, Docker, Harbor installation, or network.
