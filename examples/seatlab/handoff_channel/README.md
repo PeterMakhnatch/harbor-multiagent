@@ -174,6 +174,40 @@ python -m "$p.branch_matrix" verify "$base" "$s/branch-matrix/tic-tac-toe-board-
   --base-pin "$pin" --pin sha256:26f482bf28b55b32e18a6c4039b523f2ebcbab4fcde9d74ca4f5bac8f0f30ccc
 ```
 
+### Run real command seats and account for the result
+
+`live_game` runs both programs against private role interfaces inside a stock Harbor job. The trusted programs run on the host. The containers do not get their API keys. Each role entry in `actors.json` has `{"argv":["/absolute/path/to/your-program"],"env":[]}`. Use the exact role names from the task. The process protocol is the same as `aec_bridge`: read one JSON line, answer with the action and the hash of the input. A missing executable stops the launch before Docker starts.
+
+```sh
+python -m "$p.live_game" run "$work/world" "$work/live" --commands actors.json
+python -m "$p.live_game" collect "$work/world" "$work"/live/jobs/* --out "$work/live.json"
+```
+
+**Real model pilot.** We changed the first move of 3 games played by 2 MiMo-V2.6-Flash seats. We held earlier sampled responses fixed only where the current private input was byte-identical at the same seat turn. This checks the effect of an edit with those responses held fixed; it does not predict a new independent team's choices.
+
+| Game and actor interface | Original model calls | Responses reused | Forced moves | New model calls | Original → branch grade |
+|---|---:|---:|---:|---:|---:|
+| Navigation, symbol visible | 50 | 48 | 1 | 1 | 0.0773 → 0.0773 |
+| Navigation, symbol hidden | 50 | 49 | 1 | 0 | 0.0715 → 0.0715 |
+| Tic-tac-toe, board visible | 7 | 0 | 1 | 6 | 1 → 1 |
+
+The listener received a different symbol on its second turn in the visible game. A fresh model request returned the same movement. The hidden listener never saw a change. In tic-tac-toe, every subsequent player saw a different board. **All 3 edited transcripts matched a new two-seat Docker trial.** The [registered panel](fixtures/real-game-branch/study.json) records all 114 actual provider calls and $0.001961704 in token charges. An earlier launch failed before either player reached the provider. It is in the panel and cost $0. This is an integration test on 1 navigation layout and 1 board opening, not a model ranking.
+
+**Use it now, without a model or Docker.** With the pinned native game packages, these commands check the real navigation receipts, export a local OpenTelemetry trace, then show the first input field that changed. The trace has one client span per paid request. It contains no prompts, observations, actions, provider tickets or generated text. It does not invent latency for replayed moves. The ledger hashes private provider receipts; it is not a provider-signed invoice.
+
+```sh
+p=examples.seatlab.handoff_channel
+d=examples/seatlab/handoff_channel/fixtures/real-game-branch/speaker-listener-message
+work=$(mktemp -d)
+python -m "$p.model_bill" "$d/ledger.json" "$d/original.json" "$d/branch.json" "$d/confirmed.json" \
+  --pin sha256:9cf335b76da39b0d6e82e1a2c93a82807c358782d9644e6a85ad71270f4ec49a --otlp "$work/trace.json"
+python -m "$p.turn_diff" "$d/original.json" "$d/branch.json" --seat listener_0 \
+  --base-pin sha256:e28a5f6aa4c4164212b203c2f0d8d3da852d365bf4497e99f6677d4105f2f178 \
+  --pin sha256:6eed549e0341eff46107da3b2fa46216250dc21fe6992679ff62e048be8720b0
+```
+
+The [official OpenTelemetry Collector 0.166.0 accepted all 3 traces](fixtures/real-game-branch/collector.json): 114 paid client spans and 3 parent spans. The parent covers only the measured request window, not the full Harbor job.
+
 ## Use it on your task
 
 Build one finite panel from the full observations that the 2 roles legally receive and the outcomes of allowed receiver actions. Use the same action ordering on every world. Use `weight: 1` for a uniform population. A `1` in `wins` denotes an accepted outcome; more than one action may win. A world can also be unwinnable. Keep hidden state, case labels, and reference actions out of both observations. JSON objects have sorted keys; array order remains significant. When raw byte order or whitespace is visible to an agent, represent its observation as a string.
