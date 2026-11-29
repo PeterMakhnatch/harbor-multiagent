@@ -32,6 +32,8 @@ _ROLES = {
     "cal_decide",
     "cal_tool_pick",
     "cal_tool_reply",
+    "supply_orders",
+    "supply_routes",
 }
 _HOST_LEDGER: Path | None = None
 

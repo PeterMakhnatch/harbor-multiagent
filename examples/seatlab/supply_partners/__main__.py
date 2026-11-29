@@ -56,6 +56,38 @@ def _parser() -> argparse.ArgumentParser:
     )
     replay.add_argument("--input", required=True, type=Path)
     replay.add_argument("--pin", required=True, help="outcome hash printed by collect")
+    casebook = commands.add_parser(
+        "casebook",
+        help="show a fixed receiver's physical outcomes from a pinned packet",
+    )
+    casebook.add_argument("--input", required=True, type=Path)
+    casebook.add_argument("--pin", required=True, help="outcome packet SHA-256")
+    casebook.add_argument("--receiver", type=int, choices=(0, 1), default=0)
+    prepare = commands.add_parser(
+        "sender-prepare",
+        help="freeze the nine-case sender comparison without running seats",
+    )
+    prepare.add_argument("--out", required=True, type=Path)
+    worklist = commands.add_parser(
+        "sender-worklist",
+        help="list the 36 eligible first attempts in registered order",
+    )
+    run = commands.add_parser(
+        "sender-run",
+        help="run one eligible DeepSeek direct team locally; can spend money",
+    )
+    run.add_argument("--ticket", required=True)
+    report = commands.add_parser(
+        "sender-report",
+        help="score the fixed receiver and compare gains with repeat noise",
+    )
+    report.add_argument("--write-replay", type=Path, help="new outcome file to retain")
+    report.add_argument(
+        "--spend-dir", type=Path, help="existing private direct spend ledger"
+    )
+    for command in (worklist, run, report):
+        command.add_argument("--study", type=Path, required=True)
+        command.add_argument("--pin", required=True, help="hash from sender-prepare")
     return parser
 
 
@@ -80,6 +112,26 @@ def main() -> int:
             from .replay import load
 
             result = load(args.input, args.pin)
+        elif args.command == "casebook":
+            from .casebook import read
+
+            result = read(args.input, args.pin, receiver=args.receiver)
+        elif args.command == "sender-prepare":
+            from .sender_study import prepare
+
+            result = prepare(args.out)
+        elif args.command == "sender-worklist":
+            from .sender_run import worklist
+
+            result = worklist(args.study, args.pin)
+        elif args.command == "sender-run":
+            from .sender_run import run
+
+            result = run(args.study, args.pin, args.ticket)
+        elif args.command == "sender-report":
+            from .sender_run import report
+
+            result = report(args.study, args.pin, args.write_replay, args.spend_dir)
         else:
             cases = list(range(54)) if args.cases is None else args.cases
             if any(not 0 <= case < 54 for case in cases) or len(set(cases)) != len(
@@ -96,8 +148,14 @@ def main() -> int:
 
                 result = emit(cases, args.first, args.second, args.out)
         print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
-        if args.command in ("collect", "replay"):
+        if args.command in ("collect", "replay", "casebook", "sender-report"):
             return int(not result["coverage"]["complete"])
+        if args.command == "sender-run":
+            return int(
+                result["native_error"]
+                or not result["two_seats_finished"]
+                or not result["native_reward_valid"]
+            )
         return int(
             args.command in ("qualify", "audit") and result.get("passed") is not True
         )

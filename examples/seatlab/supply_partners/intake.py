@@ -19,7 +19,7 @@ from ...native_evidence import (
     seat_map,
     strict_object,
 )
-from . import panel, registration
+from . import panel, registration, sender_evidence
 from .tasklib import TASK_DIR
 
 ROLES = ("orders", "routes")
@@ -179,6 +179,10 @@ def _check_result(result: Record, cell: Record, task: Record) -> str:
     if finished is None:
         return "incomplete"
     require(result.get("step_results") in (None, []), "unexpected native step results")
+    require(
+        result.get("verifier_environment_mode") == "shared",
+        "native result verifier mode differs from the shared supply world",
+    )
     seats = result.get("seat_results")
     if type(seats) is not list or len(seats) != 2:
         raise Invalid("native result does not contain two seat results")
@@ -196,6 +200,8 @@ def _check_result(result: Record, cell: Record, task: Record) -> str:
     ):
         return "native_error"
     require(type(result.get("reward_valid")) is bool, "missing native reward validity")
+    if any(seat.get("execution_disposition") != "returned" for seat in seats):
+        return "incomplete"
     return "usable" if result["reward_valid"] else "native_error"
 
 
@@ -259,7 +265,9 @@ def _evaluate(
         )
     if receipt is not None:
         require(receipt["reward"] == reward, "native reward differs from world receipt")
-    if any(record is None for record in (config, lock, receipt, public_reward)):
+    if config is None or lock is None or receipt is None or public_reward is None:
+        return "incomplete", None
+    if not sender_evidence.complete(team, result, receipt):
         return "incomplete", None
     return "usable", {
         **{role: cell[role] for role in ("wave", *ROLES)},

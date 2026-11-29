@@ -66,7 +66,7 @@ def dump(
     return _pin(payload)
 
 
-def load(path: Path, pin: str) -> Record:
+def _validated_packet(path: Path, pin: str) -> tuple[Record, Record]:
     _digest(pin)
     try:
         payload = read_bytes(path.parent.resolve(), (path.name,), MAX_PACKET_BYTES)
@@ -75,4 +75,9 @@ def load(path: Path, pin: str) -> Record:
         packet = strict_object(payload, "supply outcomes packet")
     except (Incomplete, Invalid) as error:
         raise ValueError(str(error)) from error
-    return _summarize(packet)
+    return packet, _summarize(packet)
+
+
+def load(path: Path, pin: str) -> Record:
+    _, report = _validated_packet(path, pin)
+    return report
