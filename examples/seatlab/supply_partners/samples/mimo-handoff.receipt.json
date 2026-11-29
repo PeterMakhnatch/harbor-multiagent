@@ -1,0 +1,76 @@
+{
+  "before_calls": "Use candidate only if positive paired gain, no paired loss and complete coverage; no inference beyond these nine public maps. Authenticated endpoint unavailable at first preflight; changed from Xiaomi to Cohere FP8 before any request. All paid calls use the same endpoint.",
+  "billing_source": "Sum of OpenRouter usage.cost on all successful calls. Hosted model identity as returned by provider, not a pin of model weights. Raw generations and usage receipts remain private.",
+  "candidate_suffix": "Check the latest order in the dispatch against the lane list. Choose a release tick early enough for the material to arrive.",
+  "capture": "Serial source and receiver model calls host-side, not native Harbor team trials; native-stock scoring in Mindustry v160.7.",
+  "experiment": "mindustry-receiver-replay-mimo-20261129",
+  "grade_pin": "sha256:581f4c89f9d76680e8c4506f68181a76b44bc326bae006847995d384b103b8cc",
+  "json_object": true,
+  "legs": {
+    "baseline": {
+      "billed_usd": "0.000809032",
+      "cached_prompt_tokens": 13664,
+      "calls": 36,
+      "completion_tokens": 514,
+      "prompt_tokens": 18122,
+      "served": [
+        [
+          "xiaomi/mimo-v2.6-flash",
+          "Cohere"
+        ]
+      ]
+    },
+    "candidate": {
+      "billed_usd": "0.000860968",
+      "cached_prompt_tokens": 14176,
+      "calls": 36,
+      "completion_tokens": 518,
+      "prompt_tokens": 18986,
+      "served": [
+        [
+          "xiaomi/mimo-v2.6-flash",
+          "Cohere"
+        ]
+      ]
+    },
+    "sender": {
+      "billed_usd": "0.000876392",
+      "cached_prompt_tokens": 9984,
+      "calls": 36,
+      "completion_tokens": 890,
+      "prompt_tokens": 14250,
+      "served": [
+        [
+          "xiaomi/mimo-v2.6-flash",
+          "Cohere"
+        ]
+      ]
+    }
+  },
+  "max_tokens": 256,
+  "model": "xiaomi/mimo-v2.6-flash",
+  "reasoning_enabled": false,
+  "registered_cases": [
+    1,
+    11,
+    16,
+    21,
+    25,
+    30,
+    38,
+    42,
+    53
+  ],
+  "repeats": 2,
+  "retries": 0,
+  "schema": "seatlab.operator-study-receipt/v1",
+  "sender_prompts": [
+    "ordinary",
+    "current_first"
+  ],
+  "serving_endpoint": "cohere/fp8",
+  "tape_pin": "sha256:34137814dad79ec2d92871e81249da29827643a9caace6682c82841b86a71141",
+  "temperature": 0.7,
+  "total_billed_usd": "0.002546392",
+  "unsettled": 0
+}

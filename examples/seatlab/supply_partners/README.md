@@ -2,6 +2,49 @@
 
 One participant receives an updated order. Another participant controls the supply route. Only items in the receiving building at the deadline earn reward. A message is not a delivery. This is a second world for the [calendar partner comparison](../partner_native/README.md), not a new agent framework.
 
+## Regression-test a receiving agent without rerunning its teammate
+
+A handoff tape stores the sender's exact message and the receiver's original observation. Run a new receiver on that tape. The grader compares actual deliveries, not message wording. It reports each gain, loss, and missing decision. Python 3.12 is sufficient; the replay needs no credentials, Java, Docker, Harbor installation, or network.
+
+From the fork root on branch `seatlab/supply-outcome-gate`:
+
+```sh
+bench=examples.seatlab.supply_partners
+s=examples/seatlab/supply_partners/samples
+tape="$s/mimo-handoff.tape.json"
+packet="$s/mimo-handoff.grade.json"
+packet_pin=sha256:581f4c89f9d76680e8c4506f68181a76b44bc326bae006847995d384b103b8cc
+python3.12 -BS -m "$bench" handoff check --tape "$tape" --packet "$packet" --pin "$packet_pin"
+python3.12 -BS -m "$bench" handoff witness --tape "$tape" --packet "$packet" --pin "$packet_pin" --id c01-w1-ordinary
+```
+
+**Real model example.** MiMo-V2.6-Flash generated 36 messages across 9 public order scenarios. Two receiver prompts used those same messages. The ordinary receiver delivered 35/36 orders. The receiver asked to check the release time delivered 36/36. In the one changed result, both picked copper. A release at tick 150 put **0 copper** in the vault by the deadline; a release at tick 60 put **3 copper** there. The recorded [call counts, settings and cost](samples/mimo-handoff.receipt.json) cover 108 calls and **$0.002546392**. There were no retries or missing responses. This is one change on repeated maps, not evidence of a general prompt advantage. The model turns ran on the host; Mindustry graded the resulting actions. These were not 72 independent Harbor team trials.
+
+**Try another receiver.** `handoff requests --tape "$tape" --pin sha256:34137814dad79ec2d92871e81249da29827643a9caace6682c82841b86a71141` exports `{id,prompt}` rows. Pass **only `prompt`** to the model. Keep `id` on the host. Save the first valid actions as an array of `{id,lane,release_tick}`. Omit unavailable answers; do not retry or fill them. Then run:
+
+```sh
+python3.12 -BS -m "$bench" handoff compare --tape "$tape" --reference "$packet" \
+  --pin "$packet_pin" --reference-arm baseline --candidate new-actions.json --out new-grade.json
+```
+
+Use the returned pin with `handoff check`. Exit `0` means complete with no paired loss, even if both receivers failed. Exit `1` means at least one paired loss, `2` means invalid input, and `3` means incomplete with no known loss. A pin checks content, not authorship. See `handoff --help` to register new cases or record new messages.
+
+**How scoring works.** The [2,959-byte stock table](samples/conveyor-stock.json) stores both vault snapshots for **all 3,264 legal physical inputs**. It contains measured inventory, not winning actions. The grader still applies each case's private order. Two full JVM sweeps in different request orders matched exactly. The stock and reward also matched 16 earlier Harbor Docker receipts on 3 distinct actions. `handoff grade --engine jvm` bypasses the table. `handoff recapture` compares a fresh shuffled JVM sweep with the pinned table. Both require the pinned game runtime. If the world changes, the table refuses to load.
+
+**Prevent a measured failure.** The receiver can check the latest safe release using only the visible layout, lane and proposed tick:
+
+```sh
+python3.12 -BS -m "$bench" handoff deadline --lanes copper graphite lead --lane 0 --release-tick 150
+python3.12 -BS -m "$bench" handoff guard --tape "$tape" --reference "$packet" \
+  --pin "$packet_pin" --reference-arm baseline --out assisted-grade.json
+```
+
+The guard proposes tick 95 instead of 150. It never chooses a material or reads the private order. Across all **29,322** case/lane/tick combinations, it corrected **4,590 late deliveries**, retained all **5,184** original wins, and left all **19,548 wrong-lane actions** unsuccessful. These are exhaustive simulation inputs, not model trials.
+
+On the 72 actual model decisions above, the guard changed only the one late release. Mindustry confirmed the repaired delivery. The raw model score remains 35/36; 36/36 is the tool-assisted score for that arm. The unchanged arm stayed at 36/36. The guard assumes this fixed game version and layout, not an arbitrary conveyor system.
+
+The [scripted tape](samples/handoff-control.tape.json) and [scripted grade](samples/handoff-control.grade.json) provide a negative control. A receiver that ignores the update delivers only 12/36 orders, with 24 paired losses. Its grade pin is `sha256:db93274edcd4f2f7b380b54de4c6a3375d2b357b90652a1ccc20de885721cf0c`. These scripted outcomes are separate from the model comparison.
+
 ## Start here: replay a completed team study
 
 This reads saved vault inventories and recomputes the partner comparison. It needs Python 3.12 or later. It does not need Harbor, Java, Docker, network access after cloning, or a model key.
