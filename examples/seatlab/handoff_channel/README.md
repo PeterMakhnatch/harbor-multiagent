@@ -54,6 +54,32 @@ python3.12 -BS -m "$p" --require-communication --symbols 1,2,3 file /tmp/mpe-wor
 
 To regenerate the [public observations and rewards](fixtures/mpe-speaker-listener.json), use a separate environment with `mpe2==1.1.1`, `pettingzoo==1.26.1`, `gymnasium==1.4.0`, and `numpy==2.5.5`. Run `SDL_VIDEODRIVER=dummy python -m examples.seatlab.handoff_channel.mpe_capture --out /tmp/mpe-new.json` at the fork root. The collector checks the source hashes of the upstream reset, physics, and reward loop. It consumes the same goal draw on each matched reset and changes only its value. It checks the ordinary reset against the matching goal, including all scores. No packages are needed to read someone else’s receipt.
 
+## Check whether a harness gives away the private goal
+
+**Keep the reward in the evaluator if the experiment is meant to measure communication.** PettingZoo's `last()` returns the previous reward alongside the observation. In this game the reward is the negative squared distance to the target. A listener that receives both fields can compare that number with the 3 visible landmark distances. It does not need the speaker's message. Reward feedback is legitimate for an RL agent; it changes what this particular evaluation measures.
+
+We ran **32 fresh layouts**, each with all 3 goals, through full **25-cycle** native episodes. The navigation rule stayed the same. We changed the listener’s inputs. For the 2 arms without messages, the stock speaker emitted the same symbol for every goal. No actor received the simulator, seed, scorer, or true goal label.
+
+| Listener input | Episodes | Mean terminal reward (closer to 0 is better) | Mean full-episode return |
+|---|---:|---:|---:|
+| Speaker’s message; no reward | 96 | −0.00167 | −9.297 |
+| Previous reward; no informative message | 96 | −0.00167 | −9.297 |
+| Neither input; navigate toward the centroid | 96 | −0.39425 | −15.919 |
+
+The reward-only listener identified the private goal on **2,304/2,304** decisions after feedback. It made the **same 2,400 moves** and received the **same rewards** as the communicating listener. Both beat a bound for *any* blind listener on **32/32 layouts**, not just the centroid controller. A separate run used Farama’s unchanged `parallel_env`, ordinary `reset(seed=...)`, and the naturally sampled goal. It reproduced all **2,400 moves' resulting observations and rewards** across 96 full episodes.
+
+Why the bound works: a listener with neither input sees the same geometry for all 3 goals. Its endpoint cannot depend on the goal. For any endpoint, its mean squared distance to the goals equals the goals’ variance around their centroid plus its squared distance to that centroid. Even a listener that can teleport cannot beat the first term. The checker rounds the bound conservatively for the precision of the observations. This argument excludes rendered frames, training feedback, and other channels not present in the actor interface.
+
+```sh
+p=examples.seatlab.handoff_channel
+python3.12 -BS -m "$p.mpe_feedback_report" --require-gate \
+  --pin sha256:aaa3829032d19b6c314b12a76a4ac4dca304e8ec9d9d444089066d68d3a2c63d
+python3.12 -BS -m "$p.mpe_feedback_report" --frame 1000 2 message 1
+python3.12 -BS -m "$p.mpe_feedback_report" --frame 1000 2 reward 1
+```
+
+`--frame` prints only the fields available to that listener on that turn; it omits the seed and goal. To repeat the independent check with Farama installed, run `python -m examples.seatlab.handoff_channel.mpe_natural`. To collect new native episodes, run `python -m examples.seatlab.handoff_channel.mpe_episodes --out /tmp/new-episodes.json`. The [published episode traces](fixtures/mpe-full-feedback.json) include the separate scoring stream. Do not send that file to the actor.
+
 ## Use it on your task
 
 Build one finite panel from the full observations that the 2 roles legally receive and the outcomes of allowed receiver actions. Use the same action ordering on every world. Use `weight: 1` for a uniform population. A `1` in `wins` denotes an accepted outcome; more than one action may win. A world can also be unwinnable. Keep hidden state, case labels, and reference actions out of both observations. JSON objects have sorted keys; array order remains significant. When raw byte order or whitespace is visible to an agent, represent its observation as a string.

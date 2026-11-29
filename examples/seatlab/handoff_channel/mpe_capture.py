@@ -48,15 +48,19 @@ def _cycle(game: Any, symbol: int, move: int, terminal: bool) -> None:
         raise ValueError("unexpected upstream episode boundary")
 
 
-def _rollout(
-    game: Any, rng_factory: Any, seed: int, target: int | None, symbol: int, move: int
-) -> tuple[str, str, str]:
+def reset_layout(game: Any, rng_factory: Any, seed: int, target: int | None) -> None:
     game.reset(seed=seed)
     if target is not None:
         draws = _GoalDraw(rng_factory(seed)[0], target)
         game.scenario.reset_world(game.world, draws)
         if (draws.goals, draws.positions) != (1, 5):
             raise ValueError("matched goal reset did not consume the native draws")
+
+
+def _rollout(
+    game: Any, rng_factory: Any, seed: int, target: int | None, symbol: int, move: int
+) -> tuple[str, str, str]:
+    reset_layout(game, rng_factory, seed, target)
     sender = _view(game, result.ROLES[0], 3)
     _cycle(game, symbol, 0, False)
     receiver = _view(game, result.ROLES[1], 11)
@@ -95,8 +99,7 @@ def _row(game: Any, rng: Any, seed: int, target: int | None) -> e.Record:
     }
 
 
-def capture(seeds: list[int]) -> e.Record:
-    result.check_seeds(seeds)
+def runtime() -> tuple[dict[str, str], dict[str, str]]:
     versions = {
         n: metadata.version(n) for n in (*result.GAME_VERSIONS, "gymnasium", "numpy")
     }
@@ -109,14 +112,26 @@ def capture(seeds: list[int]) -> e.Record:
     }
     if pins != result.PINS:
         raise ValueError("upstream game source differs from the verified version")
+    return versions, pins
+
+
+def open_game(cycles: int) -> Any:
     game = import_module("mpe2.simple_speaker_listener_v4").raw_env(
-        max_cycles=3, continuous_actions=False, render_mode=None
+        max_cycles=cycles, continuous_actions=False, render_mode=None
     )
+    if tuple(game.possible_agents) != result.ROLES or [
+        int(game.action_space(s).n) for s in result.ROLES
+    ] != [3, 5]:
+        game.close()
+        raise ValueError("unexpected native agents or legal actions")
+    return game
+
+
+def capture(seeds: list[int]) -> e.Record:
+    result.check_seeds(seeds)
+    versions, pins = runtime()
+    game = open_game(3)
     try:
-        if tuple(game.possible_agents) != result.ROLES or [
-            int(game.action_space(s).n) for s in result.ROLES
-        ] != [3, 5]:
-            raise ValueError("unexpected native agents or legal actions")
         rng = import_module("gymnasium.utils.seeding").np_random
         rows = [
             _row(game, rng, seed, target)
