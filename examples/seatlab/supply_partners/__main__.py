@@ -7,6 +7,11 @@ from pathlib import Path
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Mindustry supply partner benchmark")
     commands = parser.add_subparsers(dest="command", required=True)
+    from . import handoff_cli
+
+    handoff_cli.add_commands(
+        commands.add_parser("handoff", help="regression-test receivers on fixed sender messages")
+    )
     qualify = commands.add_parser(
         "qualify", help="run scripted controls on the real Mindustry engine"
     )
@@ -94,6 +99,10 @@ def _parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = _parser().parse_args()
     try:
+        if args.command == "handoff":
+            from . import handoff_cli
+
+            return handoff_cli.execute(args)
         if args.command == "audit":
             from .information import certify
             from .tasklib import runtime
