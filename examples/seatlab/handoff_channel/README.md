@@ -148,6 +148,15 @@ python3.12 -BS -m "$p" --symbols 1 --split-file "$work/split.json" \
 
 **48 orders changed sides; 96 stayed in place.** The original favorite-bay rule wins every training order. To remove 24 wins, at least 24 original training orders must leave. To keep both halves at 72 orders, 24 replacements must enter. The repair attains that lower bound. The held-out ceilings in this table allow a new silent policy fitted to that half. They are not the transferred score of the original favorite-bay rule.
 
+The full native Harbor run confirmed the repair. Reassign the same 288 recorded trials with the following command. The communicating team won 72/72 on each repaired half. The silent team won 48/72 on training and 24/72 on held-out orders. The run did not train a policy on any held-out outcome.
+
+```sh
+python3.12 -BS -m "$p.repair_split" --split shortcut --max-silent 48 \
+  --native-receipt examples/seatlab/handoff_channel/fixtures/dispatch-native-balanced.json \
+  --receipt-pin sha256:f02eae04ca8f93130e5148bbde19638ba23494af7208604a2142af47039529ee \
+  --out "$work/confirmed-split.json" dispatch
+```
+
 Use `--split-file old.json --out new.json file panel.json` for your own task. The solver divides the worlds equally. It also divides each sender view, receiver view, and receiver-view/payoff-vector group as evenly as integers permit. A minimum-cost flow selects a split satisfying those conditions with the fewest IDs changing sides. The output separately reports whether this also meets a lower bound for **all** splits of that size, without the balancing constraints.
 
 The command accepts an even number of unit-weight worlds with distinct pairs of private views. It checks the resulting silent scores and verifies that one joint policy can win every world. It never overwrites an existing file. Exit `1` means the nearest balanced proposal fails the score gate; it does not mean every possible design fails. For example, the 36 revised Supply orders yield 1 training order and 1 held-out order per receiver view. A silent lookup can win all 18 on either half. The command refuses that proposal. To test communication there, hold out complete layouts instead.
@@ -174,10 +183,11 @@ The balanced reference predicts **72/72 with delivery versus 36/72 without deliv
 
 ```sh
 python3.12 -BS -m examples.seatlab.handoff_channel.pack_results report \
-  examples/seatlab/handoff_channel/fixtures/dispatch-native-smoke.json --require-reference
+  examples/seatlab/handoff_channel/fixtures/dispatch-native-balanced.json --require-reference \
+  --receipt-pin sha256:f02eae04ca8f93130e5148bbde19638ba23494af7208604a2142af47039529ee
 ```
 
-The fixture contains **8 completed Docker trials** from the four smoke jobs. The reference team shipped 2/2 orders with delivery and 1/2 without it on each half. Both seats acknowledged the views the world delivered in all 8 trials. This is evidence about the task and reference code, not about a language model.
+The [full receipt](fixtures/dispatch-native-balanced.json) contains **288 first-attempt Docker trials** across all 144 orders and both delivery conditions. The reference team shipped **72/72 with delivery versus 36/72 without delivery on each half**. Delivery helped in 72 paired orders overall and hurt in none. Both seats acknowledged their views in all 288 trials. This qualifies the task and the reference policies, not the ability of a language model. The [8-trial smoke receipt](fixtures/dispatch-native-smoke.json) exercises the same report on fewer orders.
 
 Collect your own finished jobs with the fork's Python environment:
 
