@@ -21,7 +21,20 @@ class Study:
     panel: Panel
     actions: tuple[str, ...]
     channels: dict[str, list[int]]
-    native_score: Callable[[Policy], int] | None = None
+    native_rewards: Callable[[Policy], tuple[int, ...]] | None = None
+
+    def check(self, policy: Policy) -> None:
+        expected = tuple(
+            c.wins[policy.choose(c.receiver, policy.send[c.sender])]
+            for c in self.panel.cases
+        )
+        if (
+            sum(c.weight * r for c, r in zip(self.panel.cases, expected, strict=True))
+            != policy.score
+        ):
+            raise ValueError("world rewards disagree with computed policy score")
+        if self.native_rewards is not None and self.native_rewards(policy) != expected:
+            raise ValueError("native world reward disagrees with computed policy")
 
 
 def _names(value: object, limit: int) -> bool:
@@ -93,10 +106,8 @@ def analyze(study: Study, sizes: tuple[int, ...]) -> Record:
     mute = policies[1] if 1 in policies else p.best(1)
     joint = p.joint()
     named = {name: p.fixed(values) for name, values in study.channels.items()}
-    if study.native_score is not None:
-        for rule in (mute, joint, *policies.values(), *named.values()):
-            if study.native_score(rule) != rule.score:
-                raise ValueError("native outcome disagrees with computed policy")
+    for rule in (mute, joint, *policies.values(), *named.values()):
+        study.check(rule)
     return {
         "schema": "seatlab.one-way-channel-report/v1",
         "worlds": len(p.cases),
@@ -119,5 +130,5 @@ def analyze(study: Study, sizes: tuple[int, ...]) -> Record:
         },
         "receiver_only_conflict": p.conflict(mute),
         "communication_required_and_sufficient": mute.score < joint.score == p.weight,
-        "native_policy_scores_checked": study.native_score is not None,
+        "native_policy_scores_checked": study.native_rewards is not None,
     }

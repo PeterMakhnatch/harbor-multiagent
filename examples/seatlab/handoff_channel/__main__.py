@@ -40,6 +40,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="exit 1 unless a message is necessary and sufficient to win every case",
     )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--split",
+        choices=("shortcut", "balanced"),
+        help="audit a constructed native split instead of the full panel",
+    )
+    source.add_argument(
+        "--split-file",
+        type=Path,
+        help="audit a JSON file assigning every world to train or holdout",
+    )
     sub = parser.add_subparsers(dest="task", required=True)
     sub.add_parser("supply").add_argument("--revised-only", action="store_true")
     sub.add_parser("dispatch")
@@ -56,7 +67,19 @@ def main(argv: list[str] | None = None) -> int:
             study = dispatch_study()
         else:
             study = load(args.panel)
-        result = analyze(study, args.symbols)
+        if args.split is not None or args.split_file is not None:
+            from . import splits
+
+            training = (
+                splits.load(args.split_file, study.panel)
+                if args.split_file is not None
+                else splits.native(study, args.task, args.split)
+            )
+            result = splits.diagnose(study, training, args.symbols)
+            passes = result["both_halves_require_communication"]
+        else:
+            result = analyze(study, args.symbols)
+            passes = result["communication_required_and_sufficient"]
     except (
         OSError,
         ValueError,
@@ -67,12 +90,7 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, allow_nan=False))
-    return (
-        1
-        if args.require_communication
-        and not result["communication_required_and_sufficient"]
-        else 0
-    )
+    return 1 if args.require_communication and not passes else 0
 
 
 if __name__ == "__main__":

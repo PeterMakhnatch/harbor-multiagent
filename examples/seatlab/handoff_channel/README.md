@@ -51,6 +51,31 @@ A named channel must output the same symbol whenever the sender's observation is
 
 Exit `0` means a valid report. With `--require-communication`, exit `1` means a receiver can win alone or no team can win every world. Invalid inputs or an exact search over budget exit `2`, not an approximate score. A missing conflict pair alone is not proof of solvability: 3 sets of actions can have pairwise overlap without any action shared by all 3.
 
+## Does a high training score survive a change of worlds?
+
+Run the same check separately on the training and held-out worlds. These 2 commands use the same 144 Dispatch seeds and the same task grader. Only the assignment of worlds changes.
+
+```sh
+p=examples.seatlab.handoff_channel
+python3.12 -BS -m "$p" --split shortcut --symbols 1,6 --require-communication dispatch  # exit 1
+python3.12 -BS -m "$p" --split balanced --symbols 1,6 --require-communication dispatch  # exit 0
+```
+
+| Constructed split | Best training score with no message | Held-out score of those same optimal policies | Best held-out score after fitting on the answers |
+|---|---:|---:|---:|
+| Dispatch: top-ranked bay always available in training | 72/72 | 0/72 | 48/72 |
+| Dispatch: ranks balanced across both halves | 36/72 | 12–36/72 | 36/72 |
+| Supply: 1 revised order per receiver view in training | 18/18 | 0/18 | 18/18 |
+| Supply: both revised orders together, hold out layouts | 9/18 | 0–9/18 | 9/18 |
+
+In both Dispatch splits, **each seat sees exactly the same distribution of private observations in both halves**. No sender/receiver observation pair repeats. Counting duplicated observations cannot distinguish the 2 designs. The first rewards “always choose your favorite bay.” In the balanced split neither half permits a perfect score without a message. A 6-symbol protocol can make all 144 shipments. Perfect training still does not prove that a learned protocol generalizes.
+
+For Supply, use `supply --revised-only` instead of `dispatch`. In the shortcut split, a receiver can memorize all 18 layouts and initial orders without asking what changed. Its answers then fail on all 18 held-out orders. The balanced split keeps both alternatives together and holds out 3 of the 6 layouts. A 1-bit protocol can win on both halves. These splits are deliberately constructed controls, **not** claims that the upstream tasks, or any model, failed.
+
+For your own split, use `--split-file split.json` with `file panel.json`. Give the schema `seatlab.one-way-channel-split/v1` and 2 lists of world IDs: `train` and `holdout`. The lists must be nonempty, disjoint, and cover every world exactly once. Each native report includes the complete split for reuse. With either split option, `--require-communication` exits `1` if **either** half can be solved without communication or cannot be solved with both views.
+
+`by_symbols[k].holdout_at_best_train` is the worst and best held-out score among **all** policies tied for the best training score. These are attainable bounds, not a confidence interval. For each sender code, the checker keeps every receiver action tied for the best training reward. On unseen inputs all actions tie. It constructs the 2 extreme policies, reapplies them, and checks each individual native reward where a task adapter exists. `best_holdout_if_refit` instead grants access to the held-out answers. Do not report it as transfer performance.
+
 ## Why the bounds are exact
 
 A sender policy maps its observation to a symbol. A receiver policy maps its own observation and the symbol to an action. With a fixed sender policy the best receiver independently chooses the action with greatest weighted reward for each input. For a `k`-symbol channel the checker tries every partition of sender views into at most `k` groups. Renaming all symbols cannot affect the score, so it tries each partition only once. Disconnected components share no local observations: they can reuse symbols without coupling any decisions. Independent random choices cannot beat the best deterministic pair in this common-payoff game.

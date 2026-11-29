@@ -24,16 +24,16 @@ def _delivery(case: int, round_: Any, lane: int) -> int:
     return supply.score_request(case, list(request), native_stock)
 
 
-def _supply_replay(cases: list[int], rule: Policy) -> int:
-    score = 0
+def _supply_replay(cases: list[int], rule: Policy) -> tuple[int, ...]:
+    rewards = []
     for case in cases:
         round_ = supply.Round(case)
         round_.send(str(rule.send[packet(round_.view("orders"))]))
         delivered = round_.view("routes")
         symbol = int(delivered["message"])
         own = dict(delivered, message=None)
-        score += _delivery(case, round_, rule.choose(packet(own), symbol))
-    return score
+        rewards.append(_delivery(case, round_, rule.choose(packet(own), symbol)))
+    return tuple(rewards)
 
 
 def supply_study(revised_only: bool) -> Study:
@@ -107,14 +107,14 @@ def _native_bay(world: Any, bay: str) -> int:
     return verifier(world.evidence())["optimal"]
 
 
-def _dispatch_replay(seeds: list[int], rule: Policy) -> int:
+def _dispatch_replay(seeds: list[int], rule: Policy) -> tuple[int, ...]:
     _, _, bays = _dispatch_sources()
-    total = 0
+    rewards = []
     for seed in seeds:
         world, sender, receiver = _dispatch_world(seed)
         symbol = rule.send[packet(sender)]
-        total += _native_bay(world, bays[rule.choose(_own(receiver), symbol)])
-    return total
+        rewards.append(_native_bay(world, bays[rule.choose(_own(receiver), symbol)]))
+    return tuple(rewards)
 
 
 def dispatch_study() -> Study:
