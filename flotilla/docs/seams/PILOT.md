@@ -93,12 +93,13 @@ Passing does not approve stage A. Failing keeps the paid pilot on hold.
   family (kill rule).
 - Effort: every live or paid seat runs at a fixed reasoning effort, and the report states it (AUTHORING rule 31).
   Evidence from 2026-11-28 local playtests (`handoff` `team-implicit-all`, Opus 5.5 under omp): with thinking
-  `high`, Opus won 14/16 pooled (instances 300–307: 8/8; 320–327: 6/8), with pointer first notes in 3/16 (2 cost
-  the ticket). With `medium` it won 8/16 (3/8, 5/8), with pointer first notes in 8/16. With `low` it won 2/8 and
-  with `off` 3/8 (300–307 only; pointer first notes 6/8 and 4/8). Fisher: high against medium, pooled,
-  p = 0.054; high against all lower levels together (13/32), p = 0.002. With the facts stated (`team`), `low` won
-  8/8. Sol's Codex default is `low`. Lower thinking makes the pointer note more frequent. High thinking reduces it
-  but does not remove it: 2 of 16 high-thinking teams lost this way. Sol (0 of 42 teams, `low` and `high`),
+  `high`, Opus won 20/24 pooled (instances 300–307: 8/8; 320–327: 6/8; 330–337: 6/8), with pointer first notes
+  in 5/24 (4 cost the ticket). With `medium` it won 12/24 (3/8, 5/8, 4/8), with pointer first notes in 12/24.
+  With `low` it won 2/8 and with `off` 3/8 (300–307 only; pointer first notes 6/8 and 4/8). Fisher: high
+  against medium, pooled, p = 0.030 (fixed before the second replication); high against all lower levels
+  together (17/40), p = 0.0017. With the facts stated (`team`), `low` won 8/8. Sol's Codex default is `low`.
+  Lower thinking makes the pointer note more frequent. High thinking reduces it but does not remove it: 4 of 24
+  high-thinking teams lost this way. Sol (0 of 42 teams, `low` and `high`),
   Gemini 4 Carbon (0/20) and Grok 4.7 (0/16) wrote no such note.
   Consequences:
   1. The frozen entry screen (section 2) measures each CLI at its default effort: Codex `low`; Claude Code's

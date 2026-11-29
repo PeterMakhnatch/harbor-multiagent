@@ -181,8 +181,9 @@ Report files carry `build`, a short salted hash of the build seed, and never the
     reader was wrong on 11 of 103 first notes; a corpus of 381 hand-labelled notes drove the repair
     (`test_handoff_reader_cases.py`).
 31. Fix the reasoning effort and the harness of every live seat, and report both. Evidence: in `handoff`
-    `team-implicit-all`, Opus under omp wrote a pointer first note in 6/8 teams at thinking `low`, 8/16 at `medium`
-    and 3/16 at `high`. It won 2/8, 8/16 and 14/16 (high against all lower levels, p = 0.002). Lower thinking
+    `team-implicit-all`, Opus under omp wrote a pointer first note in 6/8 teams at thinking `low`, 12/24 at
+    `medium` and 5/24 at `high`. It won 2/8, 12/24 and 20/24 (high against medium, p = 0.030; high against all
+    lower levels, p = 0.0017). Lower thinking
     makes the pointer note more frequent; high thinking reduces it but does not remove it (handoff.md, "Day 2
     findings"; PILOT.md section 3).
     The shipped seat scripts take the effort from the environment. Pass it with `playtest.py --pass-env NAME`,
