@@ -53,6 +53,14 @@ For native Harbor, use `python -m "$p.waypoint_team" prepare "$work/team" --back
 
 Can archived answers support the released controller on unseen geometry? We fixed [256 seed indices, the hash-to-seed algorithm and the test](waypoint_transfer.py) before running the sweep. Pass if all model prompts have a unique observed answer and the controller reaches at least 90% of targets. If a role has never seen the exact prompt, or paid responses disagree, issue **no grade** for that layout. Count every enrolled layout. This is a regression test for a frozen controller, not a success rate for 256 new model teams.
 
+**Result: 256/256 previously unseen layouts reached the target.** The 16 original waypoint replies covered 6 distinct private model prompts, with no conflicting replies. The farthest finish was 0.06812 world units from the target center, inside the 0.1 radius. [Every seed, final distance and trajectory hash is public](fixtures/role-replication/transfer.json). The [protocol was published before the run](https://github.com/PeterMakhnatch/harbor-multiagent/blob/c724cf2e1e94bec7af577b45c9686862ebb6a64a/examples/seatlab/handoff_channel/waypoint_transfer.py).
+
+A [second check](waypoint_crosscheck.py) used the same simulator's parallel API and a model-free reference policy. Both native APIs agreed on all 12,800 individual moves, 6,400 joint reward vectors, raw observations and final distances. This checks that the replay and the controller agree. It does not test how often a fresh model would give the same answer.
+
+```sh
+uv --no-config run examples/seatlab/handoff_channel/reproduce_navigation.py --stress
+```
+
 ## How far does this go?
 
 The tool can distinguish a failed message from a failed action policy **when it can hold a teammate's private input fixed**. On a board game, changing the opening move changed the opponent's board. [The tool refused to invent the opponent's response or issue a score](README.md#which-teammate-needs-a-different-policy). The public ledgers include token counts, timestamps, per-token prices and hashes, not API keys or private provider account records. The buyer checked the public ledger against the provider responses; the demo independently checks the arithmetic and native outcomes. No result here establishes a production savings rate or a new navigation algorithm.

@@ -2,6 +2,7 @@
 # requires-python = ">=3.12,<3.13"
 # dependencies = ["mpe2==1.1.1", "pettingzoo==1.26.1", "gymnasium==1.4.0", "numpy==2.5.5", "pygame-ce==2.5.8", "scipy==1.18.1"]
 # ///
+import argparse
 import os
 import sys
 from pathlib import Path
@@ -11,11 +12,21 @@ if not __package__:
 from examples import native_evidence as e
 from examples.seatlab.handoff_channel import (
     waypoint_controls as controls,
+    waypoint_crosscheck as crosscheck,
     waypoint_transfer as transfer,
 )
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Reproduce SeatLab navigation results without a model key."
+    )
+    parser.add_argument(
+        "--stress",
+        action="store_true",
+        help="Replay all 256 held-out layouts and compare both native game APIs.",
+    )
+    args = parser.parse_args()
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
     os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -51,6 +62,20 @@ def main() -> int:
         print(
             "Scope: 8 previously diagnosed layouts, one game, one model and endpoint."
         )
+        if args.stress:
+            result, _ = transfer.run(path, transfer.PIN, original)
+            other = crosscheck.verify(path.with_name("transfer.json"), crosscheck.PIN)
+            e.require(
+                result["all_supported_and_at_least_90_percent"]
+                and result["outcomes_sha256"] == other["stored_outcomes_sha256"]
+                and result["reached"] == other["confirmed_goals"],
+                "held-out result does not reproduce",
+            )
+            print(
+                f"Frozen replies reached {result['reached']}/{result['enrolled']} new layouts without another model call. "
+                f"Both native APIs agreed on {other['independent_agent_moves']:,} moves and "
+                f"{other['matched_parallel_reward_vectors']:,} joint reward vectors."
+            )
         return 0
     except (
         e.Invalid,
