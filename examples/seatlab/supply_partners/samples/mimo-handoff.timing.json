@@ -1,0 +1,53 @@
+{
+  "schema": "seatlab.supply-native-timing/v1",
+  "archive_pin": "sha256:905b969476c1e70b66a1ba0fe05620e8ca6c7149f71e1b77de7aa95d4f4d1abe",
+  "grade_pin": "sha256:581f4c89f9d76680e8c4506f68181a76b44bc326bae006847995d384b103b8cc",
+  "registered_first_attempts": 72,
+  "worlds_per_native_trial": 1,
+  "recorded_seats_per_trial": 2,
+  "parallel_native_slots": 2,
+  "batches": [
+    {
+      "trials": 2,
+      "wall_seconds": 48.854
+    },
+    {
+      "trials": 70,
+      "wall_seconds": 758.432
+    }
+  ],
+  "native_elapsed_ms_from_trial_results": {
+    "minimum": 14243,
+    "median": 17726.0,
+    "maximum": 38602,
+    "sum": 1339874
+  },
+  "portable_full_regrade": {
+    "source": "15 fresh Python CLI subprocesses: read tape and action JSON, grade all 72 using calibrated table, write grade packet; verified output pin after each timer stopped",
+    "grade_pin": "sha256:581f4c89f9d76680e8c4506f68181a76b44bc326bae006847995d384b103b8cc",
+    "input_actions": 72,
+    "cache": "OS filesystem cache not flushed; no shared Python process or application cache",
+    "times_ns": [
+      233104750,
+      226499375,
+      200335667,
+      86268042,
+      93348666,
+      63263833,
+      102673209,
+      138137333,
+      113343917,
+      125926917,
+      197462166,
+      139621125,
+      110181291,
+      100251208,
+      68811667
+    ],
+    "python": "3.12.12",
+    "arch": "arm64",
+    "sys": "Darwin",
+    "created_utc": "2026-11-29T06:05:16.577158+00:00"
+  },
+  "scope": "Elapsed time for action playback and scoring, not model generation. Same host. Native batch time includes Docker and Harbor startup. The 2 batch times exclude the pause between batches."
+}

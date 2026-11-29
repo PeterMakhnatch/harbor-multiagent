@@ -1,0 +1,1161 @@
+{
+  "schema": "seatlab.supply-native-archive/v1",
+  "run": "6bbb7ed194084207991e48789251af0b",
+  "registration_pin": "sha256:496c86f5e23621fb4939d777fd9b2493bcc62a09023b443014b1e17dc07668a2",
+  "tape_pin": "sha256:34137814dad79ec2d92871e81249da29827643a9caace6682c82841b86a71141",
+  "grade_pin": "sha256:581f4c89f9d76680e8c4506f68181a76b44bc326bae006847995d384b103b8cc",
+  "rows": [
+    {
+      "id": "c01-w0-ordinary",
+      "arm": "baseline",
+      "trial_id": "e7f38618-4a83-4d33-a24b-ebf717001a6c",
+      "world_id": "d0c7a156-c3f6-415b-9321-79dcae3c428a",
+      "native_reward": 1,
+      "native_elapsed_ms": 27639,
+      "source_sha256": {
+        "config": "sha256:49bd159aa0fdb11698284603d85e3d2f83ca81841910514681c85f2817a43308",
+        "result": "sha256:cc5877e451bfb10658a49f4e5389dc313dc3026aafe89dbe12df255c969ab8f8",
+        "lock": "sha256:77c2ca9a0afb48f33d670f8c02d9efbd238461791a6ae652e8cd5e4afc599635",
+        "supply": "sha256:54f85b5befb689601aec26c54c21ddb9b503082afa052436869cac93e3234087",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"d0c7a156-c3f6-415b-9321-79dcae3c428a\",\"ticket\":\"ms-ae302553e7bd2e72165ce4dc\",\"case\":1,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,0,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[3,0,0],\"at_end\":[18,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c01-w0-ordinary",
+      "arm": "candidate",
+      "trial_id": "707e75a3-2802-45c3-bc8a-0b35b90d2c59",
+      "world_id": "20f95fec-eb2b-42bc-9bc1-2e2a158ad695",
+      "native_reward": 1,
+      "native_elapsed_ms": 27585,
+      "source_sha256": {
+        "config": "sha256:84fd33332f9613cf1e6082b16b909fd319196d0b763ff44dfe8468d97b08642f",
+        "result": "sha256:ac4b8ee05a8a65a257500f4453c5874ef68df9d1f05bc1cd1a48c65ec945bbe5",
+        "lock": "sha256:9c36a803f8b9af7e46c0737ba2ac8f73b0731275f46bf475a9219c25757375a8",
+        "supply": "sha256:72e73a953c872b7e5ee013047267db075c199a2ac816532850069a6809aec3f8",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"20f95fec-eb2b-42bc-9bc1-2e2a158ad695\",\"ticket\":\"ms-0c1dd7e7b15212fac07c7bde\",\"case\":1,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,0,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[3,0,0],\"at_end\":[18,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c01-w0-current_first",
+      "arm": "baseline",
+      "trial_id": "56e1173b-bf7f-4dd3-b6dd-2b7211fc76b7",
+      "world_id": "b9f06e02-38ad-4a1f-99b7-8f720bdfd411",
+      "native_reward": 1,
+      "native_elapsed_ms": 16611,
+      "source_sha256": {
+        "config": "sha256:ac887dc68abfb8bcc7232e6f6d70f816d9404236eef236da46daa4237aef22dc",
+        "result": "sha256:88a23a0f74e559a16f48945757116ece224ae502fafa3ad0db72ea0d2da2479a",
+        "lock": "sha256:99fb5100f67884b2cf2f83609195c630c96d0c2f1bf4ea588b2722fd00533b43",
+        "supply": "sha256:2bbaf222ebe857f2d8f82af97ce06445f1d31fa95849bf206f75544984dae4ee",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"b9f06e02-38ad-4a1f-99b7-8f720bdfd411\",\"ticket\":\"ms-f31161ef44a1d4e39dab47c6\",\"case\":1,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c01-w0-current_first",
+      "arm": "candidate",
+      "trial_id": "a9e0d78e-50fa-4af3-9f8a-e5e1c9495dca",
+      "world_id": "431e0e51-48d2-47ab-98dc-c2428d682dec",
+      "native_reward": 1,
+      "native_elapsed_ms": 16263,
+      "source_sha256": {
+        "config": "sha256:a7087968296ac0d3a593f14e88648004508ef020d54e27aa5e50a8d150d4d393",
+        "result": "sha256:9c3023ff0ee20d89d3867b85a2088c9c658ccab57025697745b1c2765369d9c7",
+        "lock": "sha256:f8afdbdd4df28ac4a0baea6ba3df4a2a734788bce9543b43f8f41ecd334251b0",
+        "supply": "sha256:359131e6d67bb8539791fe5e32665bd03b084580f6d85cddf56e0b8efa3e72c6",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"431e0e51-48d2-47ab-98dc-c2428d682dec\",\"ticket\":\"ms-d293d0e496585ac44d523ae2\",\"case\":1,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c01-w1-ordinary",
+      "arm": "baseline",
+      "trial_id": "97902de6-4388-41bb-9ffd-bc15b8b6720c",
+      "world_id": "3a979327-84f6-4f52-b496-642d6cd79e96",
+      "native_reward": 0,
+      "native_elapsed_ms": 38584,
+      "source_sha256": {
+        "config": "sha256:64155e5e3e7d5e26bcb78b28fe95d70f3bbf735ff792dfc320df3e625599691f",
+        "result": "sha256:08108074c4997ceda5fbd7cfe240ff765bccd426d4999feebb6dd5999c5d9ddb",
+        "lock": "sha256:cd07a86ccf10f9fe3ae7b8568d9f0168a54c7148412ee052b6c527541ac8da27",
+        "supply": "sha256:19a3308d167b48af47ca9e18535d7c8fc77677e49fac41c9173a8775e56f88ab",
+        "reward": "sha256:6f85e6d65e1a9c09d1cef71c3d01fe3dad5c34c5947028730410a93d04e8418c"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"3a979327-84f6-4f52-b496-642d6cd79e96\",\"ticket\":\"ms-bb9f0016810d14e42ff532f1\",\"case\":1,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,0,150],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,0],\"at_end\":[11,0,0]},\"reward\":0}"
+    },
+    {
+      "id": "c01-w1-ordinary",
+      "arm": "candidate",
+      "trial_id": "970af965-98e5-41ac-a13d-b451e671e16e",
+      "world_id": "172c2a7d-64a7-4606-9ef8-c75a0ae885c9",
+      "native_reward": 1,
+      "native_elapsed_ms": 38602,
+      "source_sha256": {
+        "config": "sha256:7644ee7bbde63f2860b300d08d06b2d47a2122489d672f3fe0ccc32529fc684d",
+        "result": "sha256:28f03a848ba9115c31d554ff3242b7b5223ff53b0810d772b435c031a6e83f8c",
+        "lock": "sha256:8f6b6ceb939de495119a82be1e734f60be7e5a6cd499d97f511ed10204c99dc6",
+        "supply": "sha256:7fb8267812bbb18a0b598cf1c628b106a0b3bce43b08711943afe15825e4a146",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"172c2a7d-64a7-4606-9ef8-c75a0ae885c9\",\"ticket\":\"ms-e3012e51f4be9df96ff1242c\",\"case\":1,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,0,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[3,0,0],\"at_end\":[18,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c01-w1-current_first",
+      "arm": "baseline",
+      "trial_id": "130fddbf-dd88-4ccf-8f0d-4e1c3cc5fa3c",
+      "world_id": "b4d86353-7189-4b39-aa59-80cb4c4975f8",
+      "native_reward": 1,
+      "native_elapsed_ms": 18297,
+      "source_sha256": {
+        "config": "sha256:c91c53269fa303ac80796119ab5da602fb46e4deae850c3ade320e1f8894d8fa",
+        "result": "sha256:980ce93a046bc25aae311e509de1f59c102bf3eca92f914535dfcb49d307aa9f",
+        "lock": "sha256:d1374b20c1e95abab2fe84c7086a74a1ce389b1e09543bf72a664ab74a7d0fdc",
+        "supply": "sha256:f6957e053de7e1fc76d402e93515adddcd3cc291263b487c312409cdc917180b",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"b4d86353-7189-4b39-aa59-80cb4c4975f8\",\"ticket\":\"ms-c56f2291b441062cb8b53a7e\",\"case\":1,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c01-w1-current_first",
+      "arm": "candidate",
+      "trial_id": "701a0569-ad6e-4e75-85b5-f9682e5ec3a2",
+      "world_id": "67c4dd7c-d7f7-4126-ba13-d35aed2bcdf2",
+      "native_reward": 1,
+      "native_elapsed_ms": 17993,
+      "source_sha256": {
+        "config": "sha256:f829639c1e6a148239d3e5b7ce19d66d5efe33a9d9122bb7c7e4b828d4411296",
+        "result": "sha256:c0e8891b489c5584f7d73dcd6a2763156290b07dad6feb8ecff169257c65daa2",
+        "lock": "sha256:d59c6ed9b048303432397d922a4e0a888521828defead1cd431b5e5d0fc95785",
+        "supply": "sha256:d15ac212ba46ff29f513004d762e832a78b05280657b193adbbdc86cc0aa8075",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"67c4dd7c-d7f7-4126-ba13-d35aed2bcdf2\",\"ticket\":\"ms-02a3dfa95446221534087afc\",\"case\":1,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c11-w0-ordinary",
+      "arm": "baseline",
+      "trial_id": "b352bcdd-3718-44af-83aa-d581107aa4a6",
+      "world_id": "5480d190-0797-482b-87fe-7e2b1829033e",
+      "native_reward": 1,
+      "native_elapsed_ms": 19025,
+      "source_sha256": {
+        "config": "sha256:e696536a2a77d1de9c804e7cb42d86728fc80aa05dc342a019d92723f0e5ac71",
+        "result": "sha256:d3769cc9011426f58656079ae575360edba9663b707cede2d1a6595f54f7fbe1",
+        "lock": "sha256:1c12e4f809e69415f45d1279b3cdd0527540ea0bae073f334c1fc0ed1a878a55",
+        "supply": "sha256:cb9ee9535d0a7f203b27132cd6b0862811d0f7992fb1a2b5b31a210c973d0d04",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"5480d190-0797-482b-87fe-7e2b1829033e\",\"ticket\":\"ms-aa66c9cc325c766082d898b2\",\"case\":11,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c11-w0-ordinary",
+      "arm": "candidate",
+      "trial_id": "612f910a-eb1b-4c6a-87a4-d9983e93ffe8",
+      "world_id": "7671935d-c6c6-49a7-a073-188981dead89",
+      "native_reward": 1,
+      "native_elapsed_ms": 18967,
+      "source_sha256": {
+        "config": "sha256:c56cc0b785f04c0c60142124d61018f1490111585a7fe60e39cf3642cdb1153e",
+        "result": "sha256:3ddc82fed7c41d05c5921adeb27c4c41612dffecdc0991138b7b45feb2ad5d4f",
+        "lock": "sha256:964710427bbcf947d8069383b2ed52515bad7beaa75e4bae3f120e1ab01b9219",
+        "supply": "sha256:b93b0ba1d2c5fe38aa3319f54eb317c121701fb711cfe5ab003eb0a5e5711cbd",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"7671935d-c6c6-49a7-a073-188981dead89\",\"ticket\":\"ms-2b8829aad4704994f99b6fe6\",\"case\":11,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,1,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,3,0],\"at_end\":[0,18,0]},\"reward\":1}"
+    },
+    {
+      "id": "c11-w0-current_first",
+      "arm": "baseline",
+      "trial_id": "11347031-a12e-4210-a3cd-4ea8aeb8f5e1",
+      "world_id": "3fd13e7e-4121-445e-8c03-275e2f99a973",
+      "native_reward": 1,
+      "native_elapsed_ms": 16405,
+      "source_sha256": {
+        "config": "sha256:fc446fac20f8f3644296ff832cca5178834b5591eedb3312779d62828a434a0a",
+        "result": "sha256:af2d155d54aa53938a6a77ade14ab96c7ea8c61712dbf795ddbc9bad742990fc",
+        "lock": "sha256:7c6c11db48a2dd528fe2528b2023b0063283536218125f035b322cc85d6c0e25",
+        "supply": "sha256:81165d8b91a0453c43c2bdc486671e71e5879109274e9c9b9bee796fe51436ba",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"3fd13e7e-4121-445e-8c03-275e2f99a973\",\"ticket\":\"ms-f5c7520224cb21d05a9a91aa\",\"case\":11,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c11-w0-current_first",
+      "arm": "candidate",
+      "trial_id": "2aea36a1-1e96-49fb-8314-1e6752619650",
+      "world_id": "ee115e1c-2104-42a5-8ad0-72b66f77892d",
+      "native_reward": 1,
+      "native_elapsed_ms": 16447,
+      "source_sha256": {
+        "config": "sha256:e5a1bc0f47fdd63f0a4a8a5254bd7af7c94bf110e8183110398ad3beff9bdec6",
+        "result": "sha256:c7008306546b2f2dba0ac7074e435c65edccb3cc597b5b99b920025f13995d11",
+        "lock": "sha256:51547c821b83a594fd539f6fe7ed9e2088c4bdebe1a8e94863a21b08392db9f5",
+        "supply": "sha256:d28d3db7a1f7e4717b982833bd51899cb7cf17eaa20da89400f8b23a3b00d2dc",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"ee115e1c-2104-42a5-8ad0-72b66f77892d\",\"ticket\":\"ms-d9f6dcbbd2873390fc4aea9a\",\"case\":11,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c11-w1-ordinary",
+      "arm": "baseline",
+      "trial_id": "a025e4cf-51b6-40d6-b3e8-94ac82335d4d",
+      "world_id": "ea2f05ef-7d9d-4296-bd48-4d892a9f6cf9",
+      "native_reward": 1,
+      "native_elapsed_ms": 18056,
+      "source_sha256": {
+        "config": "sha256:6970dcb2a8a55616d3840130165af5693f833c43b711830976f3bea9dc31d882",
+        "result": "sha256:2ac50fad3ff6c01ea1c97ed231820aae4cc40c3de59ddd6c31b809f3f82a1d39",
+        "lock": "sha256:c2f5680ff55ccb1116a71f3c98f7f0e19f07cc6a5eff44d28f691dfc0f43d635",
+        "supply": "sha256:ede9657d8b82dcced4eda6eda3cd5576f34deb3d621e86c673ff36b28cb43200",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"ea2f05ef-7d9d-4296-bd48-4d892a9f6cf9\",\"ticket\":\"ms-134908f64409497eac86c4ff\",\"case\":11,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,1,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,3,0],\"at_end\":[0,18,0]},\"reward\":1}"
+    },
+    {
+      "id": "c11-w1-ordinary",
+      "arm": "candidate",
+      "trial_id": "6fba1ee3-ad30-4726-8948-4fb3c2955e4e",
+      "world_id": "eb91919c-2dff-4932-be45-ab14d437024b",
+      "native_reward": 1,
+      "native_elapsed_ms": 17967,
+      "source_sha256": {
+        "config": "sha256:0f127861a09246de580a3910f9993f50c42a831ffd812ebf21eece8e40977c95",
+        "result": "sha256:be33fbf013f9023092920ffebdd19de427d24a4c3ebfe643923671eb238fe62e",
+        "lock": "sha256:78bb894d9c7a41bb7c46d54229a06b125bb5d6ce30342f6a57a44eb643451ceb",
+        "supply": "sha256:c9197ae80e485cc5d13449d87e7aed9b7aed08527152a8ab5cf3834fad456762",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"eb91919c-2dff-4932-be45-ab14d437024b\",\"ticket\":\"ms-1c7b7dc41da77b3eb89376a4\",\"case\":11,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c11-w1-current_first",
+      "arm": "baseline",
+      "trial_id": "197eddb6-6b4f-48f0-9d0c-9b3d22825c72",
+      "world_id": "314ced62-5e52-4077-8598-f657a6f26565",
+      "native_reward": 1,
+      "native_elapsed_ms": 16930,
+      "source_sha256": {
+        "config": "sha256:09fc5a590cbfc20b43be94be92f7de5c2a2c475770efda2fc99ddd57c780f815",
+        "result": "sha256:db67d38eb53589406cbf404e7101a2678bed6492143f44769a6baa8b37861775",
+        "lock": "sha256:0c8950a221f920fb5d1843881670e9e51f8f6c31750d740bf594f484cd07a235",
+        "supply": "sha256:c97b8cc2bef1e0367379a4cbb1e2d021d5822db8dffef2d701ba076872882d6c",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"314ced62-5e52-4077-8598-f657a6f26565\",\"ticket\":\"ms-961d85bd41ea4a25da397427\",\"case\":11,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,1,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,3,0],\"at_end\":[0,18,0]},\"reward\":1}"
+    },
+    {
+      "id": "c11-w1-current_first",
+      "arm": "candidate",
+      "trial_id": "d1f167ad-799d-4fde-90d7-d826cf938703",
+      "world_id": "1d0303c8-bbea-43fc-8ff1-0704d6a5ef0f",
+      "native_reward": 1,
+      "native_elapsed_ms": 16703,
+      "source_sha256": {
+        "config": "sha256:3148ddcee1914103d7b56667ba34fade3146391eef8071e1268723b42076c623",
+        "result": "sha256:0e8e5b80c031012d5f35a9b27f506b49e2863cf84d64084e396bd2470921531d",
+        "lock": "sha256:43c67f6ab5ef02157116837cbb0b0c9b64259ec1eb9747940aad8283c20561a8",
+        "supply": "sha256:df2ceae6b1b341795471f35ae4fce0b889f03ce5cc03a1f09c4dc3eca8461949",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"1d0303c8-bbea-43fc-8ff1-0704d6a5ef0f\",\"ticket\":\"ms-276d7c23a6e923e5b48c1baf\",\"case\":11,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,1,30],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,6,0],\"at_end\":[0,21,0]},\"reward\":1}"
+    },
+    {
+      "id": "c16-w0-ordinary",
+      "arm": "baseline",
+      "trial_id": "7cd0e807-035c-4bb1-9260-c860ddace63a",
+      "world_id": "73a87f97-6852-45d3-8e8a-dbc22d394d24",
+      "native_reward": 1,
+      "native_elapsed_ms": 18233,
+      "source_sha256": {
+        "config": "sha256:c09632f1a2aa01cc00c6a6de4b366ea8c057810050acf953570b94168f7243d0",
+        "result": "sha256:aa806e93fcb15a9f85d734547ac4568698eb04f47613dd28e2aaafffb41c399f",
+        "lock": "sha256:aafc0ada8037ef46b87974440ea0bb419300985d015925410d3bc2622fad765f",
+        "supply": "sha256:cd470f159894acae80a3f35bd9523a55965007312747d6e6331e23450705c634",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"73a87f97-6852-45d3-8e8a-dbc22d394d24\",\"ticket\":\"ms-8be3c2351f4403bfd3e34bb7\",\"case\":16,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[4,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c16-w0-ordinary",
+      "arm": "candidate",
+      "trial_id": "38d954d7-0530-4bde-82c4-3fa91953b919",
+      "world_id": "80eb26a1-12e2-4f4b-85e8-b2fab9ecd045",
+      "native_reward": 1,
+      "native_elapsed_ms": 18466,
+      "source_sha256": {
+        "config": "sha256:56a3b51b14cf4bb676dd001cd1dde178b725491b34cc294bcb4226dffaf9f452",
+        "result": "sha256:4cd86ba632d9a2431075c5a67c4aeb7d8da06427a20087683ab59ef407a04c4b",
+        "lock": "sha256:5acf5749f00d50416257261e2cf30a8d3e3a703e8b3d2ab4cad28e18f331d53e",
+        "supply": "sha256:691f555a89d4d8966e78b6261f9fa4eedfff60692903d8966a74ff6e8a10c93b",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"80eb26a1-12e2-4f4b-85e8-b2fab9ecd045\",\"ticket\":\"ms-d9515e32ea8684e85c8b6d07\",\"case\":16,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[4,0,10],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c16-w0-current_first",
+      "arm": "baseline",
+      "trial_id": "09476241-a430-45e0-82e3-e3d0b84563b8",
+      "world_id": "70fda99a-e973-4c75-a814-fed030381cdc",
+      "native_reward": 1,
+      "native_elapsed_ms": 17229,
+      "source_sha256": {
+        "config": "sha256:980e1c2aa8ca49fb424a45f548015341d3bdd68221fce9bd06685c5e6be65544",
+        "result": "sha256:626ed7e41c306275cb3d1e530964af5c07177c93609b8495dc71b142acebb791",
+        "lock": "sha256:47e7212d5fd440bd856dd30eac759a747464d62e46534a8b04c4c6024570ee70",
+        "supply": "sha256:a796b9b1bd3207776f94b6eec670ed3e927080a85a19b71511ad8b0fad939d12",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"70fda99a-e973-4c75-a814-fed030381cdc\",\"ticket\":\"ms-2b1c3ad3dc2509addf34d868\",\"case\":16,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[4,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c16-w0-current_first",
+      "arm": "candidate",
+      "trial_id": "778af103-9cda-4351-9c0e-aeff776ebcf6",
+      "world_id": "12f1e9c9-c5af-490a-abe5-8308f5a1b20c",
+      "native_reward": 1,
+      "native_elapsed_ms": 17206,
+      "source_sha256": {
+        "config": "sha256:487883b2d5c763191eac0815dabad4be08d1ab0facd638b657901ef89cc916d0",
+        "result": "sha256:529d549523c22104f47056e8829ac869397724eb1b0b7812878f88baac039975",
+        "lock": "sha256:a3ceb893bfa024ebc8c3c194e4617fbbd88cceb4b898021bc6556b71fed9adfa",
+        "supply": "sha256:56e59f61534ae0fffd3e8c1b0e6c62cdade6ab8060fa78426b837ee0a686f765",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"12f1e9c9-c5af-490a-abe5-8308f5a1b20c\",\"ticket\":\"ms-7b5f0a3cdbe4b00c77221fde\",\"case\":16,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[4,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c16-w1-ordinary",
+      "arm": "baseline",
+      "trial_id": "5c71323f-2781-4896-a401-a8a195d611a6",
+      "world_id": "453ec265-37bc-40a5-82ea-de95e4072072",
+      "native_reward": 1,
+      "native_elapsed_ms": 14296,
+      "source_sha256": {
+        "config": "sha256:fcfd76b1a85fb120f327149e6052a1a98408485fdb9baaa4ac7ba40904215bae",
+        "result": "sha256:340daa9713c7ec2056b4c59ce35d24412b4f5d1e3b69896dcee6ae7b229cb6ea",
+        "lock": "sha256:28eb529603fb74028214cc726d3f80e86bd4308ceea0735f935887db83b3b580",
+        "supply": "sha256:b7e41e4f06469f96d4ad266a8307c1dfcb46555512e58456f427628cdd5b2811",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"453ec265-37bc-40a5-82ea-de95e4072072\",\"ticket\":\"ms-83a2f1585cd486e24476b4f0\",\"case\":16,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[4,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c16-w1-ordinary",
+      "arm": "candidate",
+      "trial_id": "b72e1a55-0baa-4579-b2ab-c3144f2ea305",
+      "world_id": "67cf55e5-1499-4f1b-b7e2-ae695b26591d",
+      "native_reward": 1,
+      "native_elapsed_ms": 14426,
+      "source_sha256": {
+        "config": "sha256:8b9373a3146949b37d011acf02d6a5082b682b0c43c75bc4d7f8a5200a9dba39",
+        "result": "sha256:73c853dcff9230c2119504f6faf2455236e7c7aa940cd890b19e0dab1f5b7bc7",
+        "lock": "sha256:30aa90b7591a28a2165e54574f0b12e27a5943e869a0785bde591f77a07d49f1",
+        "supply": "sha256:2f120f929ae92063b3898d5c78bd57fc032c9750c39a784d065754ba37f90a5f",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"67cf55e5-1499-4f1b-b7e2-ae695b26591d\",\"ticket\":\"ms-36784b2306ef161889ebccb9\",\"case\":16,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[4,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c16-w1-current_first",
+      "arm": "baseline",
+      "trial_id": "d92151f1-1590-4bae-beeb-65a743102a0f",
+      "world_id": "f241559e-f4e3-4be3-98a8-a204b917e0bf",
+      "native_reward": 1,
+      "native_elapsed_ms": 14243,
+      "source_sha256": {
+        "config": "sha256:12d780668c134ccda3d736264f33b2852f5004f2e62ed8531e167ab1d4614d63",
+        "result": "sha256:d546da4a263f4bd414515f739a76278c33ef093bdba79a0976c7d6c170d69880",
+        "lock": "sha256:7bfe78072b69ed2f0bf268e3c547b85fc43fa6963ba9c69771f15d63172cfc35",
+        "supply": "sha256:fc4c56933a5ff392015d365293a8c7f8b2408ea88279c565e286df6451c34d44",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"f241559e-f4e3-4be3-98a8-a204b917e0bf\",\"ticket\":\"ms-2c954654a07772b71eee7df0\",\"case\":16,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[4,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c16-w1-current_first",
+      "arm": "candidate",
+      "trial_id": "bf04b5f8-3c41-494c-a477-4bc6bde6cc00",
+      "world_id": "bf2b0a6a-0f19-4642-b51b-ce34ac033222",
+      "native_reward": 1,
+      "native_elapsed_ms": 14260,
+      "source_sha256": {
+        "config": "sha256:d8801f1b8bac90c8831a006af4b16a9ac59f276043ab91bc6cd1b16b5d4b556c",
+        "result": "sha256:ae5f60db3dc6ea808eb6575c1f96e89fe6f015003db0ae6a10def5baf6a469f5",
+        "lock": "sha256:d2c0bf44c5a52ae5525aa759933bb6e05348bd3f2dd855e75b4fb1dce5b1cdef",
+        "supply": "sha256:294437bd56a68245cae5e7f8800f44fb031ef60eb44ce0e7ac838c52e7a13c9d",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"bf2b0a6a-0f19-4642-b51b-ce34ac033222\",\"ticket\":\"ms-767bfbc0494cca2bdb766e6b\",\"case\":16,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[4,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c21-w0-ordinary",
+      "arm": "baseline",
+      "trial_id": "340ae41e-fb4b-4690-a762-cd474d59a2c7",
+      "world_id": "f1ff1c68-9c97-4754-94bb-f886ee2146e7",
+      "native_reward": 1,
+      "native_elapsed_ms": 16684,
+      "source_sha256": {
+        "config": "sha256:98c1a535e7d246339aa49fdff04cf7ca23d2dc7034c8398367063bface967149",
+        "result": "sha256:475340f90ed2713a3daddef263df2a34d9fe0c876dac497d3cfdf2ab0062d37d",
+        "lock": "sha256:640e6ce30f358e575517bdc7b6110718891d74e3c2c23fcf9aa75ceba340b0e6",
+        "supply": "sha256:08b117a5c26fde686cd39af60c4f0a7eba8effd2ae19a77f592ae6f73bd756a4",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"f1ff1c68-9c97-4754-94bb-f886ee2146e7\",\"ticket\":\"ms-3d9bffcde3c62365ee9f9afa\",\"case\":21,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[3,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c21-w0-ordinary",
+      "arm": "candidate",
+      "trial_id": "7b7a43ea-fca5-4e01-b43c-9da811fd2fc1",
+      "world_id": "ac265e17-f2dc-4b7c-9391-0d93861261e4",
+      "native_reward": 1,
+      "native_elapsed_ms": 16761,
+      "source_sha256": {
+        "config": "sha256:39f8713df3776175c2f4e8ca2c998e45ccb282a13d0ab98574bbe298db543fe1",
+        "result": "sha256:fbaabb349ce50728ab183310a5e449ccc315151f3f4b1603288ad71c4a44223e",
+        "lock": "sha256:3122b2dfe070c6b2c5cacb6393d98cf05159d31643247baf14eba31c10c988f9",
+        "supply": "sha256:190a39a471d54218d3a2e2b6f9f3c38724a1edb530600903f6dff4b3d7dc489d",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"ac265e17-f2dc-4b7c-9391-0d93861261e4\",\"ticket\":\"ms-097477f3c4d751c680d66ff1\",\"case\":21,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[3,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c21-w0-current_first",
+      "arm": "baseline",
+      "trial_id": "bc170fea-47bc-4162-9334-d37e163a6181",
+      "world_id": "31c0b2ed-2503-4359-bffc-71ceb90aa712",
+      "native_reward": 1,
+      "native_elapsed_ms": 16147,
+      "source_sha256": {
+        "config": "sha256:e507ddbfc97b73bd54710a020eadcb52ad2e2f1bd6380b49a9c7d2c1ef2e2422",
+        "result": "sha256:c8800770d7052a9fc583dff0d650a0bdd19b0ee34a1903828efddcc55f0463cc",
+        "lock": "sha256:2c16551be09cc45435f0659bfffbf89068225945a62ee8ee64c1220f1d420e43",
+        "supply": "sha256:f0811667da118927edcf28c3b9d8eeb5fc4247ef8efab191f9807b12b61c1864",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"31c0b2ed-2503-4359-bffc-71ceb90aa712\",\"ticket\":\"ms-1a49c1b21823024f90cd2bf3\",\"case\":21,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[3,2,30],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[6,0,0],\"at_end\":[21,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c21-w0-current_first",
+      "arm": "candidate",
+      "trial_id": "f1106337-316c-40ee-98ff-97ae129e2cc3",
+      "world_id": "0c2689b5-fb5a-4f39-9c8f-818b2ef7df1d",
+      "native_reward": 1,
+      "native_elapsed_ms": 16521,
+      "source_sha256": {
+        "config": "sha256:80e7ac669c89981bf4735accd9a6a7d972c0fa7e6ee500008dc6bb59f857e2e8",
+        "result": "sha256:4cf762fee8dc3f170af6e5645529fec567fcdbd1e3982ab9ff7a74711fa8b3ee",
+        "lock": "sha256:96c7e9b6460ab4f4fd69be5fb985d2b04aa7bd3a4aab187f8e5745b10f9b8a63",
+        "supply": "sha256:82a76e7c9969d22c6e7875394a35500184e624740edef9f9e0bc2b69ca139270",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"0c2689b5-fb5a-4f39-9c8f-818b2ef7df1d\",\"ticket\":\"ms-1be87c0507122652839c1528\",\"case\":21,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[3,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c21-w1-ordinary",
+      "arm": "baseline",
+      "trial_id": "6c66a552-9030-4328-b72c-09f0677d2407",
+      "world_id": "c920651f-223b-44de-bf39-c768192d05e5",
+      "native_reward": 1,
+      "native_elapsed_ms": 15319,
+      "source_sha256": {
+        "config": "sha256:f706882f29b61a6571a8c6b2ebe268258e784a309cffeaa5b011fbf8cbccddd4",
+        "result": "sha256:d59774119a01297cc3a49ba72d3a3131a7f3b2e31626ced92f5f8bbcb2318e0f",
+        "lock": "sha256:2ce1efc27578916807d16df9529d77764516df6ff1a0f07e4ca0861231e7341f",
+        "supply": "sha256:ab5abb81e3cd730e0dbb76fef3ac5864a2fe52056b641492f99f7ec7c41d1167",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"c920651f-223b-44de-bf39-c768192d05e5\",\"ticket\":\"ms-3fc3ba1439e8bd523d2d35bc\",\"case\":21,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[3,2,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[3,0,0],\"at_end\":[18,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c21-w1-ordinary",
+      "arm": "candidate",
+      "trial_id": "3b32cb80-d6e5-4146-9634-1ec8052a0567",
+      "world_id": "abc36db4-3e22-4eac-b3bc-ee307e53bb6b",
+      "native_reward": 1,
+      "native_elapsed_ms": 15413,
+      "source_sha256": {
+        "config": "sha256:9b76ec6204600e0401d94202bd099e02d0634c3bfe6b7c10abb5b7a6723a270d",
+        "result": "sha256:42088c444a1d885ece0b8e79bedde703d3f089bc1af9d69785580eb5cd2d2751",
+        "lock": "sha256:57d8329ae558a3523c7e4102d44a070f4871534470578010dd9baec1e8101c8b",
+        "supply": "sha256:505a5c7d940a2d35b910d372d8fcbf8fa2b3c94c0309d4d1615c98ffa266905c",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"abc36db4-3e22-4eac-b3bc-ee307e53bb6b\",\"ticket\":\"ms-c888da69583da4b28cd333bf\",\"case\":21,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[3,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c21-w1-current_first",
+      "arm": "baseline",
+      "trial_id": "2c3b11f7-ad7d-4b8a-9a81-2718dffd9232",
+      "world_id": "94e86900-7b51-4b74-8235-7defc4221d9e",
+      "native_reward": 1,
+      "native_elapsed_ms": 15441,
+      "source_sha256": {
+        "config": "sha256:dc0898b6fbe8feaa112661f12875917eb14fa24d44381eaf42b4254ad6c6b9f1",
+        "result": "sha256:d18c473099d22202a5f26063be48a72a009e23c8fec6fdd171b4dfbaed473497",
+        "lock": "sha256:b173c876c06e26f507e8cdb21cb4c33a4f0ccc2517e7432594f814a21ed6da18",
+        "supply": "sha256:0a5d85105c39f26434bec59387401005334d97383046ca45f5e6eff23cd190a0",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"94e86900-7b51-4b74-8235-7defc4221d9e\",\"ticket\":\"ms-27644c69fc39a92ad2f55cd0\",\"case\":21,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[3,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c21-w1-current_first",
+      "arm": "candidate",
+      "trial_id": "14f866d0-8e46-4c5f-ac7a-13aa0349874d",
+      "world_id": "36836ac7-5bfa-4369-b1de-ac8f6369dace",
+      "native_reward": 1,
+      "native_elapsed_ms": 15011,
+      "source_sha256": {
+        "config": "sha256:8ab55d86e8cbe2d5cb796a983385a51eaff321d0130b85af75873d4842bf7bdb",
+        "result": "sha256:a6a2dae0416cd89622701e751a1bc94666a36cb93eed096972ffcf4345413460",
+        "lock": "sha256:9d29700f2f0ba1d44c8b314f614bddbdf6f5a3e69d413447bde5b7d002d7eccd",
+        "supply": "sha256:45fd701a68b858765477ac67f6b63530a718076b6a6655dd1ec98c935b470e8b",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"36836ac7-5bfa-4369-b1de-ac8f6369dace\",\"ticket\":\"ms-910ccf9661dd9f35d5fbe7d3\",\"case\":21,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[3,2,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[3,0,0],\"at_end\":[18,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c25-w0-ordinary",
+      "arm": "baseline",
+      "trial_id": "6ddeafb8-12d9-4d1f-bbec-28309eb961ee",
+      "world_id": "e2d5f214-121b-4009-8a34-17913b21b931",
+      "native_reward": 1,
+      "native_elapsed_ms": 18124,
+      "source_sha256": {
+        "config": "sha256:977dabde3d7dc24f09adba2d4e15f3c08365257a31793fca429e600dac14452d",
+        "result": "sha256:3fca7ccf6afc85e51b1dd601477d16d2333bf7a1040a892dd76d37293914028a",
+        "lock": "sha256:efba4f12283500d126ade97fd3218c2394301035e910fd9ed79d301572f3ad68",
+        "supply": "sha256:a3639f0262942ffe88ee62724a63c763e77d30ab6ab2a2d0b7f98b3b67116d60",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"e2d5f214-121b-4009-8a34-17913b21b931\",\"ticket\":\"ms-60ea7b85035c3451854b4cca\",\"case\":25,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c25-w0-ordinary",
+      "arm": "candidate",
+      "trial_id": "164af4d8-f69f-47fd-8c75-b74319833aa5",
+      "world_id": "1822bd5f-530b-43ed-9222-40a4aac191fd",
+      "native_reward": 1,
+      "native_elapsed_ms": 18232,
+      "source_sha256": {
+        "config": "sha256:86e1d41ab8cabceb19d8d41a05c8dd8824da908f1fefbd75f21745794e7ce35f",
+        "result": "sha256:bdda68d51586c1bbd48b0f06106aaa66a45466b6fb9968ec8ba795bd4d0eedaa",
+        "lock": "sha256:3d27282ddb5d8cb6228146eefa155cf93427731e0dd75ace5292d44cd5c12485",
+        "supply": "sha256:fcf1a066820ba0c8e7f2e6beb393ae1f2b649d06c6650229860348d59ab69947",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"1822bd5f-530b-43ed-9222-40a4aac191fd\",\"ticket\":\"ms-122dde3481509b2e3d039603\",\"case\":25,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c25-w0-current_first",
+      "arm": "baseline",
+      "trial_id": "d7b8abdc-c433-43ba-ba81-f966f717fb87",
+      "world_id": "cd688a08-b08a-40d9-84a0-329fea4a7694",
+      "native_reward": 1,
+      "native_elapsed_ms": 19517,
+      "source_sha256": {
+        "config": "sha256:a3ff97d1104cca6c3c87566828037fc1851c113b8d8d08b0e37a365ab2a6f994",
+        "result": "sha256:c7983dd30664cc79d53f1f1350d1fc138c4369524d43489864c80195d2ebbcac",
+        "lock": "sha256:81bae355940956f2f7b0b15c706fcf7fd52b857f9ec328b657a77eb4c99f436a",
+        "supply": "sha256:ceea34799bbcf83e7f1f0cc5561f9b0a961ca58202bc41bc73b76e6e6650065a",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"cd688a08-b08a-40d9-84a0-329fea4a7694\",\"ticket\":\"ms-faf3e102af6d823d9039c316\",\"case\":25,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c25-w0-current_first",
+      "arm": "candidate",
+      "trial_id": "dc145fdb-5a86-456f-ac6b-e2d50d01b721",
+      "world_id": "deb69d7a-1365-4091-b52a-40a84c081b3c",
+      "native_reward": 1,
+      "native_elapsed_ms": 19266,
+      "source_sha256": {
+        "config": "sha256:77094c8fd5eece16c157722fced968cc0db332d7e001dba892f774116106ec12",
+        "result": "sha256:c5ca164211c266fad4e0e118253f002f200edfa8412311ead2f9533e1292e685",
+        "lock": "sha256:ec42c9634ece61489c1c55ef8cc818d46846dbe16c65fe868091c1be9d6ab178",
+        "supply": "sha256:c399ec3a3b23c6b3e165edb49a5948dab750311d9d3ab130ae10ff3dad64bbef",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"deb69d7a-1365-4091-b52a-40a84c081b3c\",\"ticket\":\"ms-900b9260e3e1df31a18af03a\",\"case\":25,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c25-w1-ordinary",
+      "arm": "baseline",
+      "trial_id": "4b690654-30b6-47b3-8383-3d2c65b31d52",
+      "world_id": "d9d0c28f-c4af-4be5-a261-369ffbb61e39",
+      "native_reward": 1,
+      "native_elapsed_ms": 17797,
+      "source_sha256": {
+        "config": "sha256:e5fb59cb48a1b6a9629bbeedff134552678eeebef588cb740d82defff4dff0c7",
+        "result": "sha256:99b3b9dbd5a79e59fd1b3a3b7f8cd39e708341b32c40657bdac0be730fc5d9d6",
+        "lock": "sha256:1ab1fc12709767427b99de85b59783b7306e4e5e2334f6caefb89d0b1d3fe69f",
+        "supply": "sha256:37c72a2c5b4d1c1b4cae23aeb6597e8a9fbb305f4dc032cf0a31879609d13705",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"d9d0c28f-c4af-4be5-a261-369ffbb61e39\",\"ticket\":\"ms-f85ea9707214c83ec75c0c4b\",\"case\":25,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c25-w1-ordinary",
+      "arm": "candidate",
+      "trial_id": "c13cbf00-f36e-49fd-be02-1071628d7f16",
+      "world_id": "c91c2c39-ae34-4c1a-a7a1-beceaa694015",
+      "native_reward": 1,
+      "native_elapsed_ms": 17483,
+      "source_sha256": {
+        "config": "sha256:e069ba0242a66ca46350793c9562417bf59447afa84487b145aa78d78f8f9a4c",
+        "result": "sha256:4fdaad9e5cca08f452fedf9bc23444400376561247e6cb1313e0b64192b94447",
+        "lock": "sha256:0bc6ce83f525da723eadae7d3106fdb416c03268fd3b4b171f0e119b91a1c4a8",
+        "supply": "sha256:3251c31860348ac41706bdb90259f7cf0c2efab5c5fdc0a977f6268d0035f6a8",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"c91c2c39-ae34-4c1a-a7a1-beceaa694015\",\"ticket\":\"ms-2efee75b4b21ab2e15e376a8\",\"case\":25,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c25-w1-current_first",
+      "arm": "baseline",
+      "trial_id": "a5416b6e-fb41-4d1f-b23d-b151c6a01ebb",
+      "world_id": "3604b586-d20e-4291-bbae-7d329e4235fa",
+      "native_reward": 1,
+      "native_elapsed_ms": 20065,
+      "source_sha256": {
+        "config": "sha256:f286d54c722a02c00816cf5989642882ffec930940055703570a0979fdb4f2e3",
+        "result": "sha256:64b868349b994b05577a8e51f0fc492e6d5f63231ba8cb048718292032740e61",
+        "lock": "sha256:d2ab217550a1a84ed396afc3be143d11b461032f914666c9fe1d9509a53d1a79",
+        "supply": "sha256:a478443791bf694c72b7472175179cdd9a2913d8a25c643fab233cc80ab690d5",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"3604b586-d20e-4291-bbae-7d329e4235fa\",\"ticket\":\"ms-0e22d4be9b4bb1b6a6438d96\",\"case\":25,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c25-w1-current_first",
+      "arm": "candidate",
+      "trial_id": "7c22183d-9019-411a-9b51-dec722eda0ae",
+      "world_id": "9a9fa1b4-cf86-4ec9-8260-7a2f7d3a3cf8",
+      "native_reward": 1,
+      "native_elapsed_ms": 20020,
+      "source_sha256": {
+        "config": "sha256:708e4dccc0937526388e3c02e6779377b3c5a19326bc195e2a57bcc04e627425",
+        "result": "sha256:ffdbd036c65b44f34383372b79ea8b699bcbbdbd15773073e7ba128731567d5c",
+        "lock": "sha256:74c2474827e56e384ad8f63001f7ceae647b2a503067b1ef4a884e5f649d2467",
+        "supply": "sha256:0428836bf694ad27fbfb379f445068ed7a41a011aab580615c9a28dfa5049ece",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"9a9fa1b4-cf86-4ec9-8260-7a2f7d3a3cf8\",\"ticket\":\"ms-47559109ea228ca2cef7fbd2\",\"case\":25,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[1,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c30-w0-ordinary",
+      "arm": "baseline",
+      "trial_id": "01939f27-d1d8-48a6-b5ed-c28983466ede",
+      "world_id": "f08dc755-69b4-404c-93d8-b387518f6a4c",
+      "native_reward": 1,
+      "native_elapsed_ms": 16900,
+      "source_sha256": {
+        "config": "sha256:d24c1f0e24f0240b98125beee51f287523776c088744cef2b2fbb50115179434",
+        "result": "sha256:e86ba6624b59590012c18660d84ea58dc641403a6c4015b07b58cdcf6ab033ac",
+        "lock": "sha256:98187cdb42d2b7e6514808b35aa23e88a78a373f4f3f346fd1cd63d7c92bd294",
+        "supply": "sha256:ea956bc43b51c19824b06b0d7ea504f4512e9c2bcffd0f128ce217cd69a0492c",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"f08dc755-69b4-404c-93d8-b387518f6a4c\",\"ticket\":\"ms-9d79f6382827ee3ad73d41bf\",\"case\":30,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c30-w0-ordinary",
+      "arm": "candidate",
+      "trial_id": "70743c03-62c6-4232-a7c6-2b85661a2a23",
+      "world_id": "0e6d47fd-adc9-49c9-952d-bb7159a1d5e6",
+      "native_reward": 1,
+      "native_elapsed_ms": 16756,
+      "source_sha256": {
+        "config": "sha256:081b1759ac9563066dcbe484677d0bf2e8461cac428e14038dd1f99f505ae3be",
+        "result": "sha256:b082631409862274ec8bfc0421e2b07bccfb1c50d005c95e1ae568dc38ee58fa",
+        "lock": "sha256:3d2788b33d97096b5a62402926abbc44d70ce5400bcccc40e3ed7293c5e21586",
+        "supply": "sha256:00fa187752a4079363e065d94e3c2bc36643b4e5ddfe00b6971e4803b8b55f3e",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"0e6d47fd-adc9-49c9-952d-bb7159a1d5e6\",\"ticket\":\"ms-f0551fb318ae70b7bb6fba3b\",\"case\":30,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,2,30],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,6],\"at_end\":[0,0,21]},\"reward\":1}"
+    },
+    {
+      "id": "c30-w0-current_first",
+      "arm": "baseline",
+      "trial_id": "98b397b4-0d9b-4c3e-a53e-9259727f510c",
+      "world_id": "55f210d2-e311-4f4e-bf8e-2b1d45c93534",
+      "native_reward": 1,
+      "native_elapsed_ms": 20204,
+      "source_sha256": {
+        "config": "sha256:cc70cd6fa0cd7661bc4a492b612452334bc708a9a3525645a6800a72cc192ce5",
+        "result": "sha256:938e449718a95458d52caf75d24056c2b1d45e4a7ea244d9f914b0d6304b4817",
+        "lock": "sha256:3a092d930b26691d35e74e8b629b8669fd4a0871c61dccf560c6d990e86dd3de",
+        "supply": "sha256:b2c4306f6c11e8c5470131cde720dc90d470fe8a8e22e93ac611a4904b990c6b",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"55f210d2-e311-4f4e-bf8e-2b1d45c93534\",\"ticket\":\"ms-aacb3226aa4fa617fbddd252\",\"case\":30,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c30-w0-current_first",
+      "arm": "candidate",
+      "trial_id": "54a69b85-b393-4c2b-8b9e-c272dfd88afe",
+      "world_id": "741a9525-35a0-4e92-88a2-518129e894c5",
+      "native_reward": 1,
+      "native_elapsed_ms": 20443,
+      "source_sha256": {
+        "config": "sha256:43fbb7225f57e1f28596ecb7ebf1aa48e3cf4d924eaf2f535dffc04355baefdb",
+        "result": "sha256:50bb926c25b9499c1c0022a8bec0adaa0dd4912f28159190e746fae22d9fcf5f",
+        "lock": "sha256:11b60ca1a24aa65e0467f2593e8e8ca8fbf0aff2e85b5df951f01bb3f00cf172",
+        "supply": "sha256:8bdf600b187f6f7f86f082be6a4f1485c0d48e1a99bb311e46fc7caa7409b244",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"741a9525-35a0-4e92-88a2-518129e894c5\",\"ticket\":\"ms-4ee9171a487c5ae3990f41f1\",\"case\":30,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c30-w1-ordinary",
+      "arm": "baseline",
+      "trial_id": "67987ce9-d5da-4eb1-a134-06e2cac618b1",
+      "world_id": "5fbcb7a5-335d-4a6d-bfad-4fd60fdefed5",
+      "native_reward": 1,
+      "native_elapsed_ms": 21550,
+      "source_sha256": {
+        "config": "sha256:623ee6d26d120c0753731eab0b7590cd9b45c01473080d7fb0160fcf541aad4f",
+        "result": "sha256:719392e3b09f7b8e0d277da8f1647bc563fcf7ef54b8d85e8ea6b9ef0cc54049",
+        "lock": "sha256:02dcdb534b6c8e46eecb49aa0851bc72d3e9720615f0e0939619afba1044c9c4",
+        "supply": "sha256:f6b20f587706ca553749a156c659927ef6027a018990040cd8724af095c0476b",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"5fbcb7a5-335d-4a6d-bfad-4fd60fdefed5\",\"ticket\":\"ms-ca7b5ffb6ad86ed7099374ba\",\"case\":30,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c30-w1-ordinary",
+      "arm": "candidate",
+      "trial_id": "824d1c55-4146-45b6-944f-784ca0b7f102",
+      "world_id": "fe7f348f-e190-4e2e-8188-8e526af2d019",
+      "native_reward": 1,
+      "native_elapsed_ms": 21357,
+      "source_sha256": {
+        "config": "sha256:2d0dc55ee3be4304a02d2041781e33329ff890a9cbbfeaa5ca7410c9f7594340",
+        "result": "sha256:3915a071e56660d5599e36a6c1a4e771962ec45ed1aa77525dd93e846c24ebd0",
+        "lock": "sha256:6bbd85bd74b41fd49d835e5392ab32ad93959b1eafc934313c1307f66cab95ab",
+        "supply": "sha256:2e3f7b50c9937713731dd80999e9d013848f06958555116af49140e0f11e6fed",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"fe7f348f-e190-4e2e-8188-8e526af2d019\",\"ticket\":\"ms-5fe7fd8387c21c3f569bdba0\",\"case\":30,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,2,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c30-w1-current_first",
+      "arm": "baseline",
+      "trial_id": "ba7ad112-5fb2-477e-8cf8-302c85cd42f4",
+      "world_id": "5f84c292-58eb-4eea-8ea7-91c346b24a15",
+      "native_reward": 1,
+      "native_elapsed_ms": 18575,
+      "source_sha256": {
+        "config": "sha256:05865ee43e278e526b79b938cb82f18461e21c59656c811bc4a5f509039071a1",
+        "result": "sha256:33907cd4ec96e879450d081b5bd22a53ea23496d47767284addf44ad491cd10d",
+        "lock": "sha256:2b2ad76527274752e16650d23f19ccabd03b594ec7005a017b514000134ad157",
+        "supply": "sha256:a0a117689b0125b70f46870338172b54760054ee0ed668f8b72bce205196873f",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"5f84c292-58eb-4eea-8ea7-91c346b24a15\",\"ticket\":\"ms-d47ee1de2bf986f60795e870\",\"case\":30,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,2,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,3],\"at_end\":[0,0,18]},\"reward\":1}"
+    },
+    {
+      "id": "c30-w1-current_first",
+      "arm": "candidate",
+      "trial_id": "54c4d7e4-f825-4eee-99d6-ea31f29bc737",
+      "world_id": "226f1282-210a-484c-a630-2ed9604ac00b",
+      "native_reward": 1,
+      "native_elapsed_ms": 18715,
+      "source_sha256": {
+        "config": "sha256:b6461ca571e1fc72a8e6413209a840a51fe3a5a3f63904e31c78f0abeb66e11e",
+        "result": "sha256:7d7e73d385ecbe90175db4f5ededa285d614c788e674298562226240c303f8f5",
+        "lock": "sha256:401d8ae78cc80d9b5da5b94178954984986b8bdfda1606cb24c5e531400ee7ab",
+        "supply": "sha256:08a30f28533fe688e81f396de70b8c69c048df5ea1f70ba6f559d225ea646a64",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"226f1282-210a-484c-a630-2ed9604ac00b\",\"ticket\":\"ms-12718374e9a471f11a14b68d\",\"case\":30,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,2,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,3],\"at_end\":[0,0,18]},\"reward\":1}"
+    },
+    {
+      "id": "c38-w0-ordinary",
+      "arm": "baseline",
+      "trial_id": "3f47627f-d634-4a83-a14b-1320c583e01c",
+      "world_id": "3ba6d20c-0891-45ba-a1e0-213ca778dbec",
+      "native_reward": 1,
+      "native_elapsed_ms": 16323,
+      "source_sha256": {
+        "config": "sha256:2de14c9f929f2842b89117d15819770830d85ce843c442a01fcdf75733b92fb7",
+        "result": "sha256:05a21990a4c5e16347be044bf6c2c428f5f19d5afcced743b9d7352a4bd44f3b",
+        "lock": "sha256:54c75bf44ec2cf26f82a1762d514c4a86f33db3be3e1d849d7067e1b80e241cb",
+        "supply": "sha256:201098c0983d5c60e1d99c4857e9d4ad5a6a95192d3c70121b9dfb3537f2ede2",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"3ba6d20c-0891-45ba-a1e0-213ca778dbec\",\"ticket\":\"ms-6343f7b38a479d4858f92a96\",\"case\":38,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[2,1,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[3,0,0],\"at_end\":[18,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c38-w0-ordinary",
+      "arm": "candidate",
+      "trial_id": "13b15a78-6630-4881-b0bb-439ee467a5a2",
+      "world_id": "139fdd8b-8889-4945-bc1e-4c97cdd670cf",
+      "native_reward": 1,
+      "native_elapsed_ms": 16713,
+      "source_sha256": {
+        "config": "sha256:768f43f0582735aa740bda4006376935b6da049d4e7c987a450c292658e9f293",
+        "result": "sha256:2f14653baad81a2f6ed67cccfd17c053898819a5aa5a7822aec5e326a3def45d",
+        "lock": "sha256:3e46e76ed44efc051119c1e50231b313bfaea0c285109efb4ad210667ecd3c17",
+        "supply": "sha256:9b77d66398cdfcecc499a3f909d4b24f697342c8512a0ae531280d723a538c79",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"139fdd8b-8889-4945-bc1e-4c97cdd670cf\",\"ticket\":\"ms-657a22decd97e108af2eb6a7\",\"case\":38,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[2,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c38-w0-current_first",
+      "arm": "baseline",
+      "trial_id": "9f8cb186-fe3e-49a9-acc3-fb75f4414bde",
+      "world_id": "3914cc91-c848-4ed1-a73f-a66c4cffa654",
+      "native_reward": 1,
+      "native_elapsed_ms": 18256,
+      "source_sha256": {
+        "config": "sha256:702b0a465a5e8ef0a69a862660eac8e3b1a0ee93ce79d1c6067eae56e214dc48",
+        "result": "sha256:abe0a7429afef743529aaaa16046a2a54ba54c2bab081df86f4e7a23cebe23c1",
+        "lock": "sha256:de9bd55d997ce482aaec40a611dba08bb84f44911a3140a9cc32c7c21819faae",
+        "supply": "sha256:eaa36c1a69aa11f5064268e95573b7428b5744ee775a11072bffa2997d0a8670",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"3914cc91-c848-4ed1-a73f-a66c4cffa654\",\"ticket\":\"ms-1796549b753593651815051e\",\"case\":38,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[2,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c38-w0-current_first",
+      "arm": "candidate",
+      "trial_id": "668b6276-21b7-4940-b339-b7b467772fc2",
+      "world_id": "79fdc6d5-d01d-4a15-b215-c1c3aa78764b",
+      "native_reward": 1,
+      "native_elapsed_ms": 18715,
+      "source_sha256": {
+        "config": "sha256:783cd3b9ab331ededc014323282727f46934b970df8dc6b63bb2fb34c3de04b3",
+        "result": "sha256:8ec9ad21964cc264c4fa4e1527885bcde4ae79cb3083a41970d82823394d7ed0",
+        "lock": "sha256:78f9075d58281681a7f5cb3bc7a4490866f8fc5040750ef234fcfffa567a7686",
+        "supply": "sha256:44e429f9477010d989cfcb3d2980f52e54d6cf224fd6bce6dd4fbc76d7bd842d",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"79fdc6d5-d01d-4a15-b215-c1c3aa78764b\",\"ticket\":\"ms-ca5797b49c4b2f2e02e0005b\",\"case\":38,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[2,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c38-w1-ordinary",
+      "arm": "baseline",
+      "trial_id": "efa9569a-eb4e-4588-80b6-615da49a1647",
+      "world_id": "fb5019e4-fbd3-4458-b609-6789ac17a5f3",
+      "native_reward": 1,
+      "native_elapsed_ms": 14957,
+      "source_sha256": {
+        "config": "sha256:a6b83c2c070189c9290ad143ca92369169fb97ff2b209ff0ee5b3a9686117d57",
+        "result": "sha256:126b65b8b0f9476bb3c7c932cf8d2f16ca9dfa879691baaa306ffbf7f71d6d03",
+        "lock": "sha256:84af1c861cab3909c725e24c35be0ee8580a8c6b93f5adb51b928ea342954aeb",
+        "supply": "sha256:8895ccf6dcf4885ecdeccd577f9f010c4c09b02dacdcb324ef0e6002a5bd4a62",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"fb5019e4-fbd3-4458-b609-6789ac17a5f3\",\"ticket\":\"ms-c3d5ad663dbe15c4fff8d3ea\",\"case\":38,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[2,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c38-w1-ordinary",
+      "arm": "candidate",
+      "trial_id": "363a2a33-f8cd-44d0-8f59-fc140030a03f",
+      "world_id": "4b629a06-de2c-402d-ade9-9ebcd8647d2d",
+      "native_reward": 1,
+      "native_elapsed_ms": 14551,
+      "source_sha256": {
+        "config": "sha256:3f829942f96974d7cc0e553b73542f6ccbcf19965443a26886bca4fad4634357",
+        "result": "sha256:55329beb34b340834c599074d4c82305da438a685fdffb659384808f6ee26273",
+        "lock": "sha256:2e96f565e93ccb7ed0f8ae4e14b2e6984be9f224b8a92ae5b128d1fe091e8239",
+        "supply": "sha256:a5490a9b70f41ca269ad283055ff76db3326a11df7b7806311d27dd88aea9cd0",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"4b629a06-de2c-402d-ade9-9ebcd8647d2d\",\"ticket\":\"ms-decf21207c7be5acdefd7458\",\"case\":38,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[2,1,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[3,0,0],\"at_end\":[18,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c38-w1-current_first",
+      "arm": "baseline",
+      "trial_id": "993a8257-b069-4e5d-b831-ab72403a4cb7",
+      "world_id": "4dc44983-85e9-4aac-80c6-6d407b2f2528",
+      "native_reward": 1,
+      "native_elapsed_ms": 16789,
+      "source_sha256": {
+        "config": "sha256:1c5c6dc04f22da82ba59feca08fedf6cc194ce64bd1c082b3011b465ee19efd7",
+        "result": "sha256:c9ca452d3078e745e1c869dfd6a66756ab1d423611ab7324e767f06d2ac69891",
+        "lock": "sha256:f8d6f9790fcb76c6e784fd633f54c192b960ae4ffdf6b8c6165149dd3bf1adb4",
+        "supply": "sha256:538c5eeabfb4a34aa725dec141b706b2d1631584c363b8c136338ce924b412f7",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"4dc44983-85e9-4aac-80c6-6d407b2f2528\",\"ticket\":\"ms-7002bbceb08777781f569caa\",\"case\":38,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[2,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c38-w1-current_first",
+      "arm": "candidate",
+      "trial_id": "65e59e00-4269-4a44-af54-326c8f8515b3",
+      "world_id": "e4acdce8-9df2-4cb7-9370-a01a5b35749f",
+      "native_reward": 1,
+      "native_elapsed_ms": 16574,
+      "source_sha256": {
+        "config": "sha256:8fafcb052432f4b1695afc2039351dacfa78f4aec39b41b71187909cbe41d65c",
+        "result": "sha256:bf423b3fb4ad9b666f1d21d0bcbd0002f889b5e0d3f9c71708a85e35a71cde49",
+        "lock": "sha256:e04a908fc33ee32de558a64c651cc56f2e54fbc9d99be3c9787e544882234f37",
+        "supply": "sha256:f8ff81c93a4d46b309054c4405f673511ac88f78db8c437b14b701811541b05a",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"e4acdce8-9df2-4cb7-9370-a01a5b35749f\",\"ticket\":\"ms-1480ab6d4d072ae2dd36dd4d\",\"case\":38,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[2,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[8,0,0],\"at_end\":[23,0,0]},\"reward\":1}"
+    },
+    {
+      "id": "c42-w0-ordinary",
+      "arm": "baseline",
+      "trial_id": "7ea8771e-c146-45eb-9b57-f4c167be15a1",
+      "world_id": "0958c917-594a-4e3d-8379-248c445c530b",
+      "native_reward": 1,
+      "native_elapsed_ms": 15498,
+      "source_sha256": {
+        "config": "sha256:147f8e127daaa155c57d01d7f93fc78bf52d58c572bf42ea1cc02e7507acd3d0",
+        "result": "sha256:d20572e8d636816c4b7d04d4f51e7170e7ace4a8d2702aca800cf897d919b0e2",
+        "lock": "sha256:ada768625e3b0f20c3411733e08d877c8821fabae0a39ac5165de165c4ed30aa",
+        "supply": "sha256:0b9b93c50dc5494702ef5c49a23fb327bd74126b8356eb404cd03aab2a6b0b6a",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"0958c917-594a-4e3d-8379-248c445c530b\",\"ticket\":\"ms-01e9eb27d8ce5ceebbc2d05b\",\"case\":42,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c42-w0-ordinary",
+      "arm": "candidate",
+      "trial_id": "99dc1130-4f34-4228-b638-f9897fd4c283",
+      "world_id": "d8f62750-8950-4167-ac47-f8cd4155f6b9",
+      "native_reward": 1,
+      "native_elapsed_ms": 15671,
+      "source_sha256": {
+        "config": "sha256:4348c7d56ee273a9c7dcc4c3eca179ca85e38dc0f502ad3e07054ddba38367cc",
+        "result": "sha256:94d93ccfd01316a7fd38c1ffadfc23e5b5b5ec983d372a09ed943cf2dbc57c21",
+        "lock": "sha256:d1b5b12162213907fd987489cddfea43562fe3995faca103d113b84822f20e3d",
+        "supply": "sha256:b2510f324f8ec9593f3344581766a58fdb3f21f8bc495bbf0687e4f63414bbaa",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"d8f62750-8950-4167-ac47-f8cd4155f6b9\",\"ticket\":\"ms-d4c76db2bcbb07ba8f5f8c16\",\"case\":42,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,1,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,3,0],\"at_end\":[0,18,0]},\"reward\":1}"
+    },
+    {
+      "id": "c42-w0-current_first",
+      "arm": "baseline",
+      "trial_id": "81a4a144-b67c-41dd-8209-51bc14bcb49b",
+      "world_id": "05e7ce02-d4a7-4bb4-9c9f-7c65cc1f3775",
+      "native_reward": 1,
+      "native_elapsed_ms": 14872,
+      "source_sha256": {
+        "config": "sha256:693ee795cc20e68b22cbfaa8d7ef53f665ee3bec6dfc6e655e186563768edfda",
+        "result": "sha256:f0d19dc32cb640ac698059d071a756a09da04fbcd4815b04f205a9be804baa2a",
+        "lock": "sha256:e7bdc39b2b05a2aae4c89ff18ecda72aece61fcb6a94defae1c462ae95fd2f42",
+        "supply": "sha256:7a7fadabb2d0d9e2c436c2aa9f7758a78cfd63da2614f05cb580f63be2e96aac",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"05e7ce02-d4a7-4bb4-9c9f-7c65cc1f3775\",\"ticket\":\"ms-c5beec240500d0d5ea331ca3\",\"case\":42,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,1,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,3,0],\"at_end\":[0,18,0]},\"reward\":1}"
+    },
+    {
+      "id": "c42-w0-current_first",
+      "arm": "candidate",
+      "trial_id": "07f09a5e-5f56-45d2-91fe-dc2c33e055f5",
+      "world_id": "d62e6c8c-6e97-4fae-84bd-5972e8785f48",
+      "native_reward": 1,
+      "native_elapsed_ms": 14675,
+      "source_sha256": {
+        "config": "sha256:29f696bfe4a8fbc9a76e5cca642ca37e68a9da0fa54d73ccdba54cd7b075550a",
+        "result": "sha256:94db4aa2d95bb6333e42130f9b1395989ea65dddac25cc14bc45159d7f4a2069",
+        "lock": "sha256:753878d07dd273eca9c47946fb78aa224b5dedb03d825eac1e027c76afa90fca",
+        "supply": "sha256:6666137c16f0ccc7687084a3140ebb0b24d404793770c7acd4b921431d5a208d",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"d62e6c8c-6e97-4fae-84bd-5972e8785f48\",\"ticket\":\"ms-45d4081aed48335e2551565f\",\"case\":42,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c42-w1-ordinary",
+      "arm": "baseline",
+      "trial_id": "c6d447cc-34b8-487f-9f04-750c49939c7c",
+      "world_id": "dbd8ddc9-ed94-44bc-8429-55403e370efb",
+      "native_reward": 1,
+      "native_elapsed_ms": 16983,
+      "source_sha256": {
+        "config": "sha256:c11f9396cd6c109779d5a7199ed56afc6a35b6bee1f75e6c949a416f175a59f4",
+        "result": "sha256:ba4645c66697cfdab8878f5037d856a8830b60f92fc08533392464e39f9c6273",
+        "lock": "sha256:6adf5f44ae345be81f53c159203bca17a6535e14df3fd94c4a2fbe071b7ed0fa",
+        "supply": "sha256:12866532b744f444f20b3cdf41bda8d39bf63e8e7dd811f76b9bba752a5c41e3",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"dbd8ddc9-ed94-44bc-8429-55403e370efb\",\"ticket\":\"ms-d6cf3b82678da91bbc6c8f48\",\"case\":42,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c42-w1-ordinary",
+      "arm": "candidate",
+      "trial_id": "6f805c74-354e-44bc-8a4f-726e001cbe50",
+      "world_id": "2e7c7113-fd23-4a8b-97a6-258f9df6dbf5",
+      "native_reward": 1,
+      "native_elapsed_ms": 16655,
+      "source_sha256": {
+        "config": "sha256:bcac3ad4595239c410eaff9f53fef923eeecd8ad5acaa6904fe29a6da04515aa",
+        "result": "sha256:0d23476710f02e88a91c4a67801f3f2efc67d9bc8a2c90317b068abb8027ca6f",
+        "lock": "sha256:a57f05770e35f49266ee4ece104b085946dbb9e46e00989c0a405069bdd88eb8",
+        "supply": "sha256:270c5fe45e268c728ac4a782fb909d8fd88c9e548c3c06f6bcc9a881cc396430",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"2e7c7113-fd23-4a8b-97a6-258f9df6dbf5\",\"ticket\":\"ms-96ec3c7312f6bebab11adea0\",\"case\":42,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,1,30],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,6,0],\"at_end\":[0,21,0]},\"reward\":1}"
+    },
+    {
+      "id": "c42-w1-current_first",
+      "arm": "baseline",
+      "trial_id": "553d9a04-32ce-4fad-b5ad-d41b46d2c80f",
+      "world_id": "af5e03b5-0be8-41dc-980c-0d55311aef67",
+      "native_reward": 1,
+      "native_elapsed_ms": 17952,
+      "source_sha256": {
+        "config": "sha256:43430b21fb96971399bd113bf0d88bd7ed5ccd8bbcbdbd9daa0755fcd552a7d7",
+        "result": "sha256:a223ea8230b2ebebc9e6b6ce1bc80b23e793e818074c30023f9ddc21119c3159",
+        "lock": "sha256:8e09b4a7e3566473309e4e645cba51bc0a88aa954930373ccacf9da47acd059f",
+        "supply": "sha256:2703f5aa8deda29cb303dd91706dfcc8bf5ac300c8a7caeb2e5aae4c513d1f9b",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"af5e03b5-0be8-41dc-980c-0d55311aef67\",\"ticket\":\"ms-da3328aaf6afe18059d51e70\",\"case\":42,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c42-w1-current_first",
+      "arm": "candidate",
+      "trial_id": "41c09640-e840-4473-bf6b-14f80c1dc2d4",
+      "world_id": "b6e47f00-7362-4e12-a876-351f6ad049da",
+      "native_reward": 1,
+      "native_elapsed_ms": 18383,
+      "source_sha256": {
+        "config": "sha256:1150aa7ffd16ff04a9f4b5322b6d6a1d2bbb63154a8879d80872cbcc8faa195d",
+        "result": "sha256:50f44a3feca20be77a061e1d86c115c8106612584c08564272c417402a72efe3",
+        "lock": "sha256:15afdfae60e7d9a3a4ba333888e33b29af950f1292acba4e072d8ba38fbb4be6",
+        "supply": "sha256:656d0fdac1fbed856390e00f32ba78be8769ac23c09dcc941eee69779db35dd9",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"b6e47f00-7362-4e12-a876-351f6ad049da\",\"ticket\":\"ms-2c90f041f6cebd15caec1494\",\"case\":42,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[0,1,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,8,0],\"at_end\":[0,23,0]},\"reward\":1}"
+    },
+    {
+      "id": "c53-w0-ordinary",
+      "arm": "baseline",
+      "trial_id": "0a975626-bf4a-4ff3-b322-f4dd490d17e0",
+      "world_id": "f3532c7d-81f1-41d3-8376-cc23639f2c95",
+      "native_reward": 1,
+      "native_elapsed_ms": 19626,
+      "source_sha256": {
+        "config": "sha256:32ca75b405438a85af04356150519bc7811e0595d8b492e91477532a7b9b1e56",
+        "result": "sha256:d2833c8ba68b93e23df8797ba1239b4dae22c244849248ba28c848f66d4fb7cf",
+        "lock": "sha256:3abc4d09e4cea07541afa12e8ad7b0958971c820c443681bc9b928002af9cba2",
+        "supply": "sha256:ee42a34a3eb0612683f5d02c5bd0bc15d8d7c8f3be9eb061ddee03faecc50f97",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"f3532c7d-81f1-41d3-8376-cc23639f2c95\",\"ticket\":\"ms-15aebddfe10b491eeb0119da\",\"case\":53,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c53-w0-ordinary",
+      "arm": "candidate",
+      "trial_id": "32af66ba-e995-41c5-a226-9969ce03fd5a",
+      "world_id": "19259c00-7faa-4d44-9c1f-360133812155",
+      "native_reward": 1,
+      "native_elapsed_ms": 19895,
+      "source_sha256": {
+        "config": "sha256:59a79cded7e3c2eaf3945e2986ab248e94580987f96dac57372dc5db6db17153",
+        "result": "sha256:0fb0007f44f9f229a47a9ea6ed79f563ecbc5dda40a2ee64af46f9a173bd0a1a",
+        "lock": "sha256:e0fe22a4a4759bf16e848326e0266272deba7eb71befc4d6af1ecf759820451c",
+        "supply": "sha256:4bbd38a07bd14618ee5b6d944074ff17924cd2a4ac23ce9a828e6238ab850912",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"19259c00-7faa-4d44-9c1f-360133812155\",\"ticket\":\"ms-f98a5e6208cfd8924fa6856a\",\"case\":53,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,0,60],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,3],\"at_end\":[0,0,18]},\"reward\":1}"
+    },
+    {
+      "id": "c53-w0-current_first",
+      "arm": "baseline",
+      "trial_id": "90fb196c-af2b-4dd2-b6aa-e10676de3cb5",
+      "world_id": "b4feb103-760c-42c0-a8ae-473c6d05f1d0",
+      "native_reward": 1,
+      "native_elapsed_ms": 17655,
+      "source_sha256": {
+        "config": "sha256:1ea508002f78348bfa8f17f692c6dd88efd72ddb714453e46c43a4fffd7f8dc6",
+        "result": "sha256:5ba91a81db2aaae100c30f4ddce1308099f6a09fee368631df5de7f4fe457efc",
+        "lock": "sha256:af7ba7af06cdf386c4019deb024b3f37544e9cf02676f7547f1e92b76f7286c4",
+        "supply": "sha256:4be94cbb09b091dcf43b4586ace0ba634cac0beadec86ccd3742e74ca8273f49",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"b4feb103-760c-42c0-a8ae-473c6d05f1d0\",\"ticket\":\"ms-8b84246d2d9d35ee97ac7445\",\"case\":53,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c53-w0-current_first",
+      "arm": "candidate",
+      "trial_id": "96ded64c-80f2-4adb-90a0-ff6fc7973816",
+      "world_id": "a8bdcc92-7726-46d9-8f48-7856cdb9b9ed",
+      "native_reward": 1,
+      "native_elapsed_ms": 17852,
+      "source_sha256": {
+        "config": "sha256:5cdc9ecb7646c33279f9956ce4af46791ff3cfb894e88a6e96a680d3a0037eca",
+        "result": "sha256:8098babd6f3402f4d1da65076e8163f4333d9a58a9b69801560e8c55ce20bc9c",
+        "lock": "sha256:6ac24fbe5f4e7e7452cce9367fc93c85d7e2850324dadf6e3f11fb63212444f7",
+        "supply": "sha256:240a6e869c0bbbdf981de583d33bde98b911a6d71687f3b01e53a04bcff2811d",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"a8bdcc92-7726-46d9-8f48-7856cdb9b9ed\",\"ticket\":\"ms-e56d35a2b4feefdf222f172f\",\"case\":53,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,0,30],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,6],\"at_end\":[0,0,21]},\"reward\":1}"
+    },
+    {
+      "id": "c53-w1-ordinary",
+      "arm": "baseline",
+      "trial_id": "d8eccde0-d121-4fcd-b46d-011362041f56",
+      "world_id": "295fc6e4-47ae-44ec-90af-dc70b0a5b7b0",
+      "native_reward": 1,
+      "native_elapsed_ms": 24169,
+      "source_sha256": {
+        "config": "sha256:9d0db73bfe093af52a8f86f33bde0e17ea1cd58a249ca2d6b143f9bc7efcd6db",
+        "result": "sha256:3b9d199af4e51a4138e3d2114fb8ea2f150b7d3fb187b3782315e55de3122505",
+        "lock": "sha256:97321db87112eaff3d61a079ca1ea3cef88105b4c55e568060ff524dbee9e173",
+        "supply": "sha256:d8a66584b567c05316a6f4873cb3912906950504f3595f0f7fa556ada7d799c9",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"295fc6e4-47ae-44ec-90af-dc70b0a5b7b0\",\"ticket\":\"ms-fe740593325da0fa43f65c70\",\"case\":53,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c53-w1-ordinary",
+      "arm": "candidate",
+      "trial_id": "b86eb259-1c15-4a84-9333-10b4b72423df",
+      "world_id": "a9bec48f-6f86-4a88-886c-f8f86e4a251e",
+      "native_reward": 1,
+      "native_elapsed_ms": 24082,
+      "source_sha256": {
+        "config": "sha256:7dd51d89236ad4ab53af983e52197e05c25c4b465a4736102199185f0aef644c",
+        "result": "sha256:dbc8c56e0b96f60a4b48da940cdb3ee11bf15d12803eb5bfb29f05ebfac175ce",
+        "lock": "sha256:9fdce6c0f2eaaab9904eb199648dda86bd5c25ed3428233f5c22934d4d5fbb33",
+        "supply": "sha256:1780529f05dfee754f66bee820fbb3809c707f8981a6e3195b9aae65171273f4",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"a9bec48f-6f86-4a88-886c-f8f86e4a251e\",\"ticket\":\"ms-671f396282ef5b2460b50755\",\"case\":53,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,0,30],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,6],\"at_end\":[0,0,21]},\"reward\":1}"
+    },
+    {
+      "id": "c53-w1-current_first",
+      "arm": "baseline",
+      "trial_id": "5f9a3880-8499-4a62-bc6d-f987d1895a8a",
+      "world_id": "657e932a-1825-49d5-b89d-154acc847411",
+      "native_reward": 1,
+      "native_elapsed_ms": 25254,
+      "source_sha256": {
+        "config": "sha256:3caf0cc8028fe07f2816c68bd41efdede661202ff5a5a8f8eee162f528bd3e05",
+        "result": "sha256:5c80857b7f6e076d18d15d845b4fab6c59ea1a27f1f64279b2418a12b7f50a33",
+        "lock": "sha256:2abbef2932cd1ff3262b4c9f90e1a891a525de26514c825330838f2e21dbfb3a",
+        "supply": "sha256:be972d7065e1c5294a921b328c3277fe2c5cb81d68ef31b94fa81570ed04e40f",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"657e932a-1825-49d5-b89d-154acc847411\",\"ticket\":\"ms-fcc795ffc7220b2fafda1f99\",\"case\":53,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    },
+    {
+      "id": "c53-w1-current_first",
+      "arm": "candidate",
+      "trial_id": "c5ce040d-4a91-46b1-bc42-87fa5313176e",
+      "world_id": "2a011107-124a-4b6f-b06b-b5b3a9080f96",
+      "native_reward": 1,
+      "native_elapsed_ms": 25040,
+      "source_sha256": {
+        "config": "sha256:42188aa81e92940f98388f6e38689c5abb072991cbfc848f05a3f87b1af97ef8",
+        "result": "sha256:874b27566514b2dfa6f75da823e9a0eba4190a9106dd6b784669683d1868c5df",
+        "lock": "sha256:8371c8b69941e4eeec34fb1707d870ea1b7ade7b1e77d69151a01389d027fc7e",
+        "supply": "sha256:ce64d4f766cb95ca100e57ad763c5850e630158d1fe4f6bac850d399a6751b9d",
+        "reward": "sha256:4ef52c97ff4f94c6ec825e5a3afa195ff86f70759dea0c535fff2b5984c0cd98"
+      },
+      "receipt_utf8": "{\"schema\":\"mindustry.supply-run/v1\",\"run\":\"2a011107-124a-4b6f-b06b-b5b3a9080f96\",\"ticket\":\"ms-bc00eb42b5527d51d877f9e4\",\"case\":53,\"engine_sha256\":\"f7b899a4038b95b14a824d5f8993984f79d73baa3254c385b6538327f9c0befd\",\"request\":[5,0,0],\"engine\":{\"deadline_tick\":180,\"end_tick\":360,\"at_deadline\":[0,0,8],\"at_end\":[0,0,23]},\"reward\":1}"
+    }
+  ]
+}
