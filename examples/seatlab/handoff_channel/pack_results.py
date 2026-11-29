@@ -219,6 +219,21 @@ def _decision(row: e.Record, world: e.Record, ref: bool) -> None:
         )
 
 
+def verify_decision(
+    row: e.Record, world: e.Record, base: dict[str, str], ref: bool
+) -> None:
+    files = dict(base)
+    files[pack.SCENARIO] = pack._digest(
+        packet(pack.scenario(world["seed"], row["arm"])) + b"\n"
+    )
+    preimage = "".join(f"{path}\0{files[path][7:]}\n" for path in sorted(files))
+    e.require(
+        pack._digest(preimage.encode("ascii")) == row["task_digest"],
+        "public digest does not bind the stock native package",
+    )
+    _decision(row, world, ref)
+
+
 def summary(archive: e.Record, require_reference: bool) -> e.Record:
     e.require(
         archive.keys() == HEADER and archive.get("schema") == SCHEMA,
@@ -259,16 +274,7 @@ def summary(archive: e.Record, require_reference: bool) -> e.Record:
         )
         ids.add(tid)
         jobs.add(jid)
-        files = dict(m["base_files"])
-        files[pack.SCENARIO] = pack._digest(
-            packet(pack.scenario(worlds[k]["seed"], arm)) + b"\n"
-        )
-        preimage = "".join(f"{path}\0{files[path][7:]}\n" for path in sorted(files))
-        e.require(
-            pack._digest(preimage.encode("ascii")) == row["task_digest"],
-            "public digest does not bind the stock native package",
-        )
-        _decision(row, worlds[k], ref)
+        verify_decision(row, worlds[k], m["base_files"], ref)
         scores[k, arm] = row["reward"]
         for i in range(2):
             acks[i] += bool(row["ack_mask"] & (1 << i))

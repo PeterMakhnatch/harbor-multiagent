@@ -114,6 +114,30 @@ Supply both delivery conditions for every order in your selected split. Use `--s
 
 The output counts four paired outcomes: both conditions win, only delivery wins, only silence wins, or neither wins. An acknowledgment confirms which view the seat submitted against; it does not prove that the seat used the message. The public receipt excludes local paths, credentials, prompts and provider request IDs. `report` rebuilds the stock package digest, both views and the original world record from the compact decisions. It cannot authenticate the operator that supplied the original files. Use `--receipt-pin sha256:...` when exchanging a receipt.
 
+## Test a receiver's wiring before paying for a full run
+
+Inventory sends 2 available bay labels. A receiver with a different label map can read the message, acknowledge it and still ship to the wrong bay. Use a short panel to catch this before running model teams.
+
+| What to check | Native training orders needed | What the panel can establish |
+|---|---:|---|
+| Detect a failure from stock rewards | 2 of 72 | At least one order fails for each of the 23 wrong label maps and for a receiver that ignores the message. The correct receiver ships both. |
+| Identify the receiver from its actual chosen bays | 4 of 72 | All 25 behaviors, including the correct receiver, produce different sequences of choices. Three orders cannot distinguish them all. |
+
+```sh
+w=examples.seatlab.handoff_channel.wiring
+python3.12 -BS -m "$w" plan
+python3.12 -BS -m "$w" job /tmp/dispatch-pack --pin YOUR_PACK_SHA256 \
+  --mode diagnose --jobs-dir /tmp/wire-jobs > /tmp/wire-job.json
+harbor run -c /tmp/wire-job.json
+python -m "$w" collect /tmp/dispatch-pack /tmp/wire-jobs/* \
+  --pin YOUR_PACK_SHA256 --mode diagnose --out /tmp/wire-result.json
+python3.12 -BS -m "$w" report /tmp/wire-result.json
+```
+
+The stock inventory script sends the current bulletin. The generated job uses the stock receiver by default. Replace the dispatch participant to check your receiver. Keep the task and verifier unchanged. Both seats must acknowledge the views they used. To demonstrate a known failure, add `--inject BACD` to `job`: the receiver exchanges labels A and B. `collect` identifies compatible channels from the submitted bays, not the participant's configured mapping. Exit `0` means all selected shipments match the reference; `1` means the sender report or the receiver's decisions differ; `2` means evidence is missing or invalid.
+
+The selector uses only the training split. It checks every smaller distinct panel before it certifies a minimum. On the separate 72 held-out orders, every injected fault also causes stock losses. The clean receiver loses none. The model here is a fixed receiver that drops a bulletin or consistently decodes each bay as another bay. Four actions do **not** identify an arbitrary external agent, estimate its success rate, or prove why it behaved that way. A wrong current bulletin blocks attribution to the receiver. An action pattern outside the catalogue stays unclassified.
+
 ## Why the bounds are exact
 
 A sender policy maps its observation to a symbol. A receiver policy maps its own observation and the symbol to an action. With a fixed sender policy the best receiver independently chooses the action with greatest weighted reward for each input. For a `k`-symbol channel the checker tries every partition of sender views into at most `k` groups. Renaming all symbols cannot affect the score, so it tries each partition only once. Disconnected components share no local observations: they can reuse symbols without coupling any decisions. Independent random choices cannot beat the best deterministic pair in this common-payoff game.
