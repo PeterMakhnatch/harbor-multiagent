@@ -81,6 +81,25 @@ Use the export command only with the registered OpenRouter journal format. It op
 
 Use a fresh directory per team. Supply every registered seed to `collect`, including failed runs. The report compares **separate teams** by seed for the native reward. It separately grades both possible submissions of **the same draft** to count repairs and damage. `report --require-gain` requires a complete cohort, positive paired mean gain, a one-sided sign test at 0.05 or below, and no correct draft broken by the check. `report` exits `3` when any team lacks a native reward.
 
+### Result with independent MiMo teams
+
+Across **16 matched seeds**, the raw teams made **115/128** optimal shipments. The guarded teams made **121/128**. The guarded team scored higher on 3 seeds, lower on 0 and the same on 13. The paired gain was 4.69 percentage points. The prespecified one-sided sign test gave **p = 0.125**. The study did **not** establish a team reward improvement.
+
+The recorded drafts answer a narrower question without model variance. Both groups proposed 256 shipments in total. The check corrected **6** wrong choices and broke **0** correct ones on those exact drafts. Only the 3 corrections in the guarded arm reached the live world. Neither inventory group sent a false current report. Do not infer that the check is safe with a misleading teammate.
+
+All **32 native first attempts** completed, and all **64 paid calls** have known charges. The model was `xiaomi/mimo-v2.6-flash`, served by `cohere/fp8`. The total was **$0.005226816**. The reader binds each charge to the native sender or receiver’s original proposal.
+
+```sh
+mod=examples.seatlab.dispatch_guard
+r=examples/seatlab/results/dispatch-native-commit
+python3.12 -BS -m "$mod.live_report" report "$r.json" \
+  --pin dc4e2a608293fc3f52b9e381666930e4fbc7cfdfc3ad510ecafbd64b17e1f6fd
+python3.12 -BS -m "$mod.live_cost" "$r.json" "$r-cost.json" \
+  --ledger-pin a76ef5ca3341f084ad2003818692098a7250ee22955e0a31bbf5c68b6298ea5d
+```
+
+[Native outcomes and drafts](results/dispatch-native-commit.json) · [Itemized token counts and charges](results/dispatch-native-commit-cost.json). No participant sessions, Docker, or API keys are needed to reproduce these numbers.
+
 ### Did the flag make every favorite more attractive?
 
 No general increase was established. When the peer already listed the favorite, the original receiver chose it **94/96** times. The flagged receiver chose it **96/96** times. That left little room for a gain. The 8-world test gave **p = 1** for that difference.
