@@ -65,6 +65,7 @@ its results were read; the reviews found 1 BLOCKER and 17 MAJOR findings, all fi
 
 | Run | Route and effort | Result (wins / playtests) |
 |---|---|---|
+| Frozen `handoff` entry screen: `team` against `team-fullrecord`, instances 200-207 (PILOT.md section 2) | Opus 5.5, Claude Code (default); Sol, Codex CLI (`low`) | Opus 16/16, Sol 16/16; 0 of 8 Opus `team` primary failures (3 needed), so the screen fails and the paid pilot stays on hold |
 | `void`, `renumber`, `views`, `toolfile` (new arm sets, pre-tests) | Sol, Codex CLI (default effort `low`) | 86/88; no loss at a seam (the 2 losses: a stalled seat, and an early ticket in a control) |
 | Top levels of `handoff`, `digest`, `tell`, with controls | Sol, Codex CLI | 70/72; the 2 losses were refusals before any world call |
 | `handoff` `team-implicit-all` | Opus 5.5, omp, thinking `high` / `medium` / `low` / off | 20/24, 12/24, 2/8, 3/8 (high against medium p = 0.030, fixed in advance); every seam loss began with a note that names a settled batch |

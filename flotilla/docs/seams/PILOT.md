@@ -44,14 +44,14 @@ combine the two runs. Neither result counts toward the live model entry check.
 A pilot with smaller models (GPT-6 Luna, Claude Haiku 5.5) is a separate option. They lost 17 of 25
 playtests across `digest`, `handoff`, `tell`, `interface` and `commit`.
 
-### Prospective `handoff` entry check (not run)
+### Prospective `handoff` entry check (run 2026-11-28: FAIL)
 
 Test access to the earlier record, not removal of a sentence. Use `standard`, `team` and `team-fullrecord`.
 Freeze 8 fresh instances, 200–207, from one private build before any seat plays. Both arms and both models
 use those same 8 instances: 32 four-seat playtests. Never use these instances for the paid stages.
 The current local build is `.flotilla-local/seams-entry-v2`. Its `manifest.json` SHA-256 is
 `c163179851847b99b44c7c7b14c17dd06f4e85056c6b4eb37ecdb27a7eb9deb1`. All 16 tasks passed static QA.
-The world parameters match across arms in each pair. No assistant has played either build.
+The world parameters match across arms in each pair. No assistant played either build before the screen.
 The new content commitment is `9ecb6126075bf6fec85c8dee8eb304eeff5608b977e47cfabd944155b26174fb`.
 Compute it as SHA-256 of compact JSON for sorted `[instance, condition, Harbor content digest]` rows.
 Use the lowercase hex digest from `Packager.compute_content_hash` without a `sha256:` prefix.
@@ -84,6 +84,14 @@ An unresolved infrastructure failure makes that cohort incomplete. Report all pa
 causes and host versions whether or not the screen passes. This is a selection rule, not a significance test.
 Passing does not approve stage A. Failing keeps the paid pilot on hold.
 
+**Result (2026-11-28; evidence in the research library, `seams/evidence/day2/entry/`).** Both cohorts are
+complete and valid. Sol (Codex CLI, default effort `low`) won 16/16. Opus (Claude Code 2.1.332, default effort)
+won 16/16, after the one allowed retry of `200 team`, whose first attempt failed on a revoked CLI sign-in. All
+8 Opus controls won, but 0 of 8 Opus `team` playtests showed the primary failure: no `team` first note was a
+pointer, from either model. The screen fails, so the paid pilot stays on hold. The frozen arm `team` states the
+3 desk facts; the day-2 ladder (section 3, "Effort") found the Opus pointer note in `team-implicit-all`, where
+they are unstated. A new screen must name that arm and a fixed effort before any seat plays.
+
 ## 3. Models and harnesses
 
 - Models: `openai/gpt-6.2-sol` and `anthropic/claude-opus-5.5`. Both have zero-data-retention endpoints in the
@@ -102,8 +110,8 @@ Passing does not approve stage A. Failing keeps the paid pilot on hold.
   high-thinking teams lost this way. Sol (0 of 42 teams, `low` and `high`),
   Gemini 4 Carbon (0/20) and Grok 4.7 (0/16) wrote no such note.
   Consequences:
-  1. The frozen entry screen (section 2) measures each CLI at its default effort: Codex `low`; Claude Code's
-     effort was not recorded. Report it that way. The frozen protocol does not change.
+  1. The frozen entry screen (section 2) measured each CLI at its default effort: Codex `low`; Claude Code's
+     effort was not recorded. It ran on 2026-11-28 and failed (section 2, "Result").
   2. Harness 1 (Terminus 2 through a router): before stage A, check and record which reasoning setting each
      request carries. A request with no reasoning field may run Opus with thinking off.
   3. A claim about the seam (not about effort) needs Opus at 2 fixed levels, `high` and `medium`, in stage C.
