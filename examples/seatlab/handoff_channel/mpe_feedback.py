@@ -20,6 +20,17 @@ class Frame:
     previous_reward: float | None
     first_turn: bool
 
+    def fields(self) -> dict[str, bool | float | list[float]]:
+        out: dict[str, bool | float | list[float]] = {
+            "motion_and_landmarks": list(self.motion),
+            "first_turn": self.first_turn,
+        }
+        if self.symbol is not None:
+            out["delivered_symbol"] = self.symbol
+        if self.previous_reward is not None:
+            out["previous_reward"] = self.previous_reward
+        return out
+
 
 def seat_frame(
     view: bytes, previous_reward: float, mode: str, *, first_turn: bool

@@ -248,14 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             f = p.seat_frame(
                 trial.observations[tick], trial.rewards[tick], m, first_turn=not tick
             )
-            out: e.Record = {
-                "motion_and_landmarks": list(f.motion),
-                "first_turn": f.first_turn,
-            }
-            if f.symbol is not None:
-                out["delivered_symbol"] = f.symbol
-            if f.previous_reward is not None:
-                out["previous_reward"] = f.previous_reward
+            out: e.Record = f.fields()
         else:
             out = {"receipt_sha256": pin, **report}
         print(json.dumps(out, allow_nan=False, indent=2))

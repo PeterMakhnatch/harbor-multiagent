@@ -80,6 +80,25 @@ python3.12 -BS -m "$p.mpe_feedback_report" --frame 1000 2 reward 1
 
 `--frame` prints only the fields available to that listener on that turn; it omits the seed and goal. To repeat the independent check with Farama installed, run `python -m examples.seatlab.handoff_channel.mpe_natural`. To collect new native episodes, run `python -m examples.seatlab.handoff_channel.mpe_episodes --out /tmp/new-episodes.json`. The [published episode traces](fixtures/mpe-full-feedback.json) include the separate scoring stream. Do not send that file to the actor.
 
+### Run 2 of your own programs as seats
+
+`aec_bridge` connects the existing SeatLab command-seat protocol to 2 unmodified PettingZoo games. Use `speaker-listener` for a cooperative, simultaneous game. Use `tic-tac-toe` for alternating turns, legal action masks, and separate player rewards. The host needs the Farama packages listed above. The seat programs need only their own runtime. The bridge never installs a package or starts a model.
+
+```sh
+p=examples.seatlab.handoff_channel
+work=$(mktemp -d)
+python -m "$p.aec_bridge" run speaker-listener --seed 1000 --profile message \
+  --reference --out "$work/episode.json"
+python -m "$p.aec_bridge" replay "$work/episode.json"
+python -m "$p.aec_bridge" replay "$work/episode.json" --turn 3
+```
+
+Replace `--reference` with `--commands seats.json` to use your own programs. The config maps each native role (`speaker_0`, `listener_0`, or `player_1`, `player_2`) to `{"argv":["/absolute/path/to/program"],"env":[]}`. The programs run once per decision, in separate temporary directories. The outer request is one `seatlab.seat-turn/v1` JSON line. Its `prompt` string contains only `game`, `seat`, `observation`, `legal_actions`, and the actor schema. Hash the UTF-8 bytes of that exact string. Reply with `{"text":"..."}`, where `text` contains `{"action":<integer>,"input_sha256":"sha256:<hex>"}`. The [standalone reference program](aec_reference.py) implements this contract.
+
+`message` exposes the delivered symbol, `reward` exposes only the previous reward, and `neither` exposes neither. All 3 retain local motion and landmark positions. For the board game, the seat gets its own board and the legal moves. It never receives the other role's observation, the episode seed, the scorer's receipt, or a terminal prompt. The host recomputes the receipt by resetting the native game and applying each recorded action. It checks the observation, actor input, reward, and termination at every turn. Replay never launches a seat program.
+
+**Checked across the process boundary:** 2 separately configured programs saved the bytes they received. All **159 decisions** on 4 episodes matched the reconstructed actor input, including a 9-move draw. No program received a call after termination. The [cooperative](fixtures/aec-speaker-listener.json) and [competitive](fixtures/aec-board.json) reference episodes can also be replayed directly. These are interface checks, not model results. The host version is for trusted programs. Its temporary directories are not an OS sandbox.
+
 ## Use it on your task
 
 Build one finite panel from the full observations that the 2 roles legally receive and the outcomes of allowed receiver actions. Use the same action ordering on every world. Use `weight: 1` for a uniform population. A `1` in `wins` denotes an accepted outcome; more than one action may win. A world can also be unwinnable. Keep hidden state, case labels, and reference actions out of both observations. JSON objects have sorted keys; array order remains significant. When raw byte order or whitespace is visible to an agent, represent its observation as a string.
