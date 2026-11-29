@@ -28,6 +28,32 @@ For Supply, each proposed policy uses the sender's native message action and the
 
 For Dispatch, the stock world receives a truthful inventory submission. The adapter gives its receiver the local view with the bulletin removed and only the specified symbol from the sender. The stock world accepts the receiver's chosen bay; the unchanged verifier scores it. This is an offline comparison of communication protocols. It does not change the native wire format, launch Harbor containers, or test live agents. The single-shipment panel does not measure revision tracking across a batch.
 
+## A stock game outside Harbor: Farama’s speaker–listener
+
+A finite list of random resets can make a speaker look unnecessary. In [Farama’s simple speaker–listener game](https://mpe2.farama.org/environments/simple_speaker_listener/), only the speaker sees the goal color. The listener sees the positions of the 3 colored landmarks. On 24 ordinary resets, each layout occurred with only 1 goal. A lookup table keyed by the listener’s position data could therefore choose a best move 24 of 24 times, without a message.
+
+We kept those layouts and tested each with all 3 goals. The listener’s private observation stayed byte-identical when the goal changed. We sent each of the 3 stock symbols and tried all 5 legal moves. The simulator supplied both seats’ rewards. No LLM or fitted navigation policy took part.
+
+| Information available to the listener | Ordinary resets: best moves out of 24 | Same layouts, all goals: best moves out of 72 |
+|---|---:|---:|
+| No information from the speaker | 24 | 51 |
+| Best possible 2-symbol code | 24 | 62 |
+| Speaker sends the goal color; listener moves toward that landmark | 24 | 72 |
+
+These are best moves in a **three-cycle decision**, not wins in a full episode or evidence that a trained listener memorized seeds. On cycle 1 the listener stays still and receives the symbol. It tries a move on cycle 2 and coasts on cycle 3. The game integrates velocity before applying acceleration. Scoring one cycle earlier would miss the effect of the move. A move is optimal if its stock shared reward equals the largest reward among all 5 moves. The verifier preserves ties.
+
+Run the following from the fork root to verify all **1,440 native rollouts**, or to export the matched worlds for a separate checker. Neither command installs Farama.
+
+```sh
+p=examples.seatlab.handoff_channel
+python3.12 -BS -m "$p.mpe_panel" --require-contrast \
+  --pin sha256:d192e5ce1998e14bf5fab263b4d2a132150878c2160f7e8806a82cf7157b6178
+python3.12 -BS -m "$p.mpe_panel" --export matched --out /tmp/mpe-worlds.json
+python3.12 -BS -m "$p" --require-communication --symbols 1,2,3 file /tmp/mpe-worlds.json
+```
+
+To regenerate the [public observations and rewards](fixtures/mpe-speaker-listener.json), use a separate environment with `mpe2==1.1.1`, `pettingzoo==1.26.1`, `gymnasium==1.4.0`, and `numpy==2.5.5`. Run `SDL_VIDEODRIVER=dummy python -m examples.seatlab.handoff_channel.mpe_capture --out /tmp/mpe-new.json` at the fork root. The collector checks the source hashes of the upstream reset, physics, and reward loop. It consumes the same goal draw on each matched reset and changes only its value. It checks the ordinary reset against the matching goal, including all scores. No packages are needed to read someone else’s receipt.
+
 ## Use it on your task
 
 Build one finite panel from the full observations that the 2 roles legally receive and the outcomes of allowed receiver actions. Use the same action ordering on every world. Use `weight: 1` for a uniform population. A `1` in `wins` denotes an accepted outcome; more than one action may win. A world can also be unwinnable. Keep hidden state, case labels, and reference actions out of both observations. JSON objects have sorted keys; array order remains significant. When raw byte order or whitespace is visible to an agent, represent its observation as a string.
