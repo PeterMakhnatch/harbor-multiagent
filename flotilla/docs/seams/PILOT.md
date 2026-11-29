@@ -108,7 +108,9 @@ they are unstated. A new screen must name that arm and a fixed effort before any
   together (17/40), p = 0.0017. With the facts stated (`team`), `low` won 8/8. Sol's Codex default is `low`.
   Lower thinking makes the pointer note more frequent. High thinking reduces it but does not remove it: 4 of 24
   high-thinking teams lost this way. Sol (0 of 42 teams, `low` and `high`),
-  Gemini 4 Carbon (0/20) and Grok 4.7 (0/16) wrote no such note.
+  Gemini 4 Carbon (0/20) and Grok 4.7 (0/16) wrote no such note. In native Claude Code with `--effort` high,
+  medium and low (instances 340–347) Opus won 6/8, 5/8 and 5/8 (p = 0.67): the pointer failure appears in that
+  harness too, but the effort effect does not. The effect of an effort setting depends on the harness.
   Consequences:
   1. The frozen entry screen (section 2) measured each CLI at its default effort: Codex `low`; Claude Code's
      effort was not recorded. It ran on 2026-11-28 and failed (section 2, "Result").

@@ -183,9 +183,9 @@ Report files carry `build`, a short salted hash of the build seed, and never the
 31. Fix the reasoning effort and the harness of every live seat, and report both. Evidence: in `handoff`
     `team-implicit-all`, Opus under omp wrote a pointer first note in 6/8 teams at thinking `low`, 12/24 at
     `medium` and 5/24 at `high`. It won 2/8, 12/24 and 20/24 (high against medium, p = 0.030; high against all
-    lower levels, p = 0.0017). Lower thinking
-    makes the pointer note more frequent; high thinking reduces it but does not remove it (handoff.md, "Day 2
-    findings"; PILOT.md section 3).
+    lower levels, p = 0.0017). Lower thinking makes the pointer note more frequent under omp; high thinking reduces
+    it but does not remove it. In native Claude Code, `--effort` high, medium and low gave 6/8, 5/8 and 5/8, so the
+    same nominal setting can act differently in another harness (handoff.md, "Day 2 findings"; PILOT.md section 3).
     The shipped seat scripts take the effort from the environment. Pass it with `playtest.py --pass-env NAME`,
     because the seat environment is otherwise cleared. Each script removes the variable before it starts the CLI,
     so the model cannot read it.

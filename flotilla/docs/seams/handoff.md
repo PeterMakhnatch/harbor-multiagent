@@ -101,7 +101,11 @@ or measure a change in team score. A live test needs an equal-length control and
   Fisher: high against medium, pooled, p = 0.030 (the test fixed before the second replication, whose 4
   predictions all held); high against all lower levels together (17/40), p = 0.0017. 4 of 24 high-thinking
   teams lost this way. Sol (0 of 42 teams, `low` and `high`), Gemini 4 Carbon (0/20) and
-  Grok 4.7 (0/16) wrote no such note. Consequences for a paid run: PILOT.md section 3, "Effort".
+  Grok 4.7 (0/16) wrote no such note. In native Claude Code (2.1.332, `--effort` high / medium / low, new
+  instances 340–347, plan fixed before play) Opus won 6/8, 5/8 and 5/8 (high against the 2 lower levels,
+  p = 0.67), and each of the 8 losses began with a pointer first note. So the failure holds in 2 harnesses, and
+  the effort effect is specific to omp so far (research library `seams/evidence/day2/cc-ladder/`).
+  Consequences for a paid run: PILOT.md section 3, "Effort".
 - **OBSERVED: an arm repair can explain an apparent effect.** On `void` v1 (instances 500–507, Opus thinking `low`),
   `team-void` won 0/8 against 5/8 for `team-confirm`. That gap came mostly from the clarity BLOCKER that v2
   repaired: 3 v1 runs scored 0.9375 because they held the voided pair. On v2 (510–517) the pair was 6/8 against

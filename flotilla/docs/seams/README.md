@@ -69,6 +69,7 @@ its results were read; the reviews found 1 BLOCKER and 17 MAJOR findings, all fi
 | `void`, `renumber`, `views`, `toolfile` (new arm sets, pre-tests) | Sol, Codex CLI (default effort `low`) | 86/88; no loss at a seam (the 2 losses: a stalled seat, and an early ticket in a control) |
 | Top levels of `handoff`, `digest`, `tell`, with controls | Sol, Codex CLI | 70/72; the 2 losses were refusals before any world call |
 | `handoff` `team-implicit-all` | Opus 5.5, omp, thinking `high` / `medium` / `low` / off | 20/24, 12/24, 2/8, 3/8 (high against medium p = 0.030, fixed in advance); every seam loss began with a note that names a settled batch |
+| `handoff` `team-implicit-all` | Opus 5.5, native Claude Code, `--effort` high / medium / low | 6/8, 5/8, 5/8 (p = 0.67, fixed in advance); every loss began with a note that names a settled batch |
 | `handoff` `team`, `team-implicit-all`, `team-fullrecord` | Sol (`low`, `high`), Gemini 4 Carbon (Antigravity), Grok 4.7 (omp, `high`) | Sol 42/42 without the record; Gemini 20/20; Grok 16/16; 0 such notes |
 | `void` v2 and `renumber`, Opus at thinking `low` | Opus 5.5, omp | `void` 6/8 against 6/8 in its control; `renumber` 5/8 against 7/8 (1 stale-ID loss) |
 | `pair` v2 (two bad lots; the note must keep a relation) | Sol, Codex CLI (`low`); Opus 5.5, omp (`high`, `medium`) | Sol 14/14; Opus `high` 12/13 (1 seam loss), `medium` 7/8 (1 wrong relation) |
