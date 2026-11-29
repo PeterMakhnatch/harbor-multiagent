@@ -222,6 +222,36 @@ python -m "$p.game_report" --sample board --out "$work/board.html"
 
 Use `--sample visible` or `--sample hidden` for navigation. For your own run, use `--directory` with `ledger.json`, `original.json`, `branch.json` and `confirmed.json`, plus `--pin` with the expected ledger digest. The tool verifies both games, both roles, all charges, and the independent Harbor confirmation before it writes the page. By default it shows only the names of changed observation fields. Add `--include-values` to expose their contents. The public sample opts in; the HTML has no scripts or external assets.
 
+### Which teammate needs a different policy?
+
+`role_swap` replaces one player for the whole game. The other player keeps its recorded responses **only while every private input matches byte for byte at the same seat turn**. The game stops at the first unknown input. It reports the changed field, not an invented action or a score. The replacement can use the built-in reference or your own bounded command. This answers a controlled question about one recorded team, not how an independent team would play.
+
+We tried each replacement on two real MiMo navigation games with the same layout. In both games, the MiMo speaker sent the reference signal on all 25 turns. Replacing the speaker changed neither run. Replacing the listener produced the following results without another model request:
+
+| Listener interface | Original score | With reference listener | Reached target after replacement |
+|---|---:|---:|---|
+| Visible symbol | 0.0773 | 0.9998 | Yes |
+| Hidden symbol | 0.0715 | 0.7517 | No |
+
+The fixed listener used only its own private observation. Both original listeners missed the target. Four independent native Harbor jobs reproduced all 200 moves and 8 terminal callbacks. As a negative control, changing the first board-game player produced an unseen board for its opponent; the tool issued **no score**. [Registration and native results](fixtures/role-swap/results.json).
+
+To apply the same replacement to the visible game and match the published Docker confirmation:
+
+```sh
+p=examples.seatlab.handoff_channel
+f=examples/seatlab/handoff_channel/fixtures
+src="$f/real-game-branch/speaker-listener-message/original.json"
+base=sha256:e28a5f6aa4c4164212b203c2f0d8d3da852d365bf4497e99f6677d4105f2f178
+work=$(mktemp -d)
+python -m "$p.role_swap" run "$src" --source-pin "$base" --role listener_0 --out "$work/swap.json"
+python -m "$p.role_swap" match "$src" "$work/swap.json" --source-pin "$base" \
+  --pin sha256:ebefeb0c01931a8ab393f286e1c16c8b25b674f3f498757a1ac6fe42e3aa98d5 \
+  --native "$f/role-swap/speaker-listener-message-listener_0.native.json" \
+  --native-pin sha256:254afd96f389d8b26278225063d0346df1cd7727cf75c02ca0d50a376742bb80
+```
+
+For your own agent, add `--commands actors.json --max-calls N` to `run`. Only the replacement command receives inputs. Use `verify --reference` to check a built-in-policy claim independently. For a new completed substitution, `job` and `collect` generate and check a separate Harbor playback.
+
 ## Use it on your task
 
 Build one finite panel from the full observations that the 2 roles legally receive and the outcomes of allowed receiver actions. Use the same action ordering on every world. Use `weight: 1` for a uniform population. A `1` in `wins` denotes an accepted outcome; more than one action may win. A world can also be unwinnable. Keep hidden state, case labels, and reference actions out of both observations. JSON objects have sorted keys; array order remains significant. When raw byte order or whitespace is visible to an agent, represent its observation as a string.
