@@ -126,6 +126,36 @@ python -m "$p.aec_receipt" verify "$s/speaker-listener-message-1000.json" \
 
 The navigation score is `1 / (1 + final squared distance)`. The board score maps the first player's native return to `[0,1]`; it is not a team reward. Each receipt retains the native returns for both roles. These trials qualify the integration and scoring. They do not measure the skill of a language model.
 
+### Change one move and replay the consequences
+
+Use `branch_game` when a stock episode fails and you want to test a different legal move without paying for the same opening again. Specify the role and the zero-based **global** turn. `plan` reconstructs that turn and prints legal choices and a conservative upper bound on new seat calls. `run` records whether each action came from the original prefix, the intervention, a reused response, or a new seat call.
+
+```sh
+p=examples.seatlab.handoff_channel
+s=examples/seatlab/handoff_channel/fixtures
+base="$s/farama-harbor/tic-tac-toe-board-1000.json"
+pin=sha256:24b6998ff9af207063541282a90e2c0b3d9293c815cf16efcb523ed5a0e055af
+work=$(mktemp -d)
+python -m "$p.branch_game" plan "$base" --base-pin "$pin" --turn 0 --seat player_1 --action 7
+python -m "$p.branch_game" run "$base" --base-pin "$pin" --turn 0 --seat player_1 --action 7 \
+  --mode same-frame --reference --max-calls 8 --out "$work/branch.json"
+```
+
+Player 1 originally chose cell `0` and won in 7 moves. Changing only its first move to `7` made player 2 win in 8. Independently changing it to `3` produced a 9-move draw. Both cases use the same subsequent reference policies. These are effects in the specified game and policies, not general claims about the opening.
+
+The default `fresh-suffix` calls the players for all decisions after the edit. `same-history` can hold a response fixed only if that role's previous inputs, own actions, and current input still match. `same-frame` can also reuse an answer when the current private input matches but the history differs. Use it only for a memoryless program or an explicit fixed-response control. None of these modes restores a model’s hidden state, tool sessions, or randomness. Pass `--commands` instead of `--reference` to use trusted seat programs. `--max-calls` stops before the next invocation; it does not refund calls already made.
+
+**Check the change inside Harbor.** `branch_native job` gives each Docker seat only its own pairs of input hashes and actions. The seat asks the live world for its current private input and must match it before acting. A missed decision, an early termination or an unacknowledged final turn invalidates the run. `branch_native collect` binds both returned seat records and the native grade. `branch_native match` checks an exported pair without Harbor or the seat programs:
+
+```sh
+case="$s/branch-native/tic-tac-toe-board-1000-0-7"
+python -m "$p.branch_native" match "$case.harbor.json" "$base" "$case.branch.json" \
+  --base-pin "$pin" --pin sha256:3accbe8c880b06d7c3a1861ae967d2b653ea5b1d5d0bebb6a0745f705d1b9ec7 \
+  --native-pin sha256:703eaa4996d212865512a49b951346c91baaf6ab7ded48ac0ed1d813da13667a
+```
+
+All [14 first-attempt Docker runs](fixtures/branch-native/cases.json) reproduced the host branch, including all **534 actions** and **28 terminal callbacks**. The panel covers cooperative messages, a hidden message, a receiver movement change, a board loss and a draw. The cases were selected to exercise different behaviors. They do not measure a language model.
+
 ## Use it on your task
 
 Build one finite panel from the full observations that the 2 roles legally receive and the outcomes of allowed receiver actions. Use the same action ordering on every world. Use `weight: 1` for a uniform population. A `1` in `wins` denotes an accepted outcome; more than one action may win. A world can also be unwinnable. Keep hidden state, case labels, and reference actions out of both observations. JSON objects have sorted keys; array order remains significant. When raw byte order or whitespace is visible to an agent, represent its observation as a string.
