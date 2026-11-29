@@ -208,6 +208,20 @@ python -m "$p.turn_diff" "$d/original.json" "$d/branch.json" --seat listener_0 \
 
 The [official OpenTelemetry Collector 0.166.0 accepted all 3 traces](fixtures/real-game-branch/collector.json): 114 paid client spans and 3 parent spans. The parent covers only the measured request window, not the full Harbor job.
 
+### Inspect a team decision without running the team again
+
+Download the [standalone HTML report](fixtures/real-game-branch/trace.html) and open it in a browser. It needs no installation, server, or API key. In the **listener_0** section, the received symbol changes from `2` to `0`. The model still chooses movement `4`. Expand the seat’s 25 turns to see which request incurred a charge. The report uses the actual paid replies, not a model-generated explanation.
+
+To build another report, use the pinned game packages described above:
+
+```sh
+p=examples.seatlab.handoff_channel
+work=$(mktemp -d)
+python -m "$p.game_report" --sample board --out "$work/board.html"
+```
+
+Use `--sample visible` or `--sample hidden` for navigation. For your own run, use `--directory` with `ledger.json`, `original.json`, `branch.json` and `confirmed.json`, plus `--pin` with the expected ledger digest. The tool verifies both games, both roles, all charges, and the independent Harbor confirmation before it writes the page. By default it shows only the names of changed observation fields. Add `--include-values` to expose their contents. The public sample opts in; the HTML has no scripts or external assets.
+
 ## Use it on your task
 
 Build one finite panel from the full observations that the 2 roles legally receive and the outcomes of allowed receiver actions. Use the same action ordering on every world. Use `weight: 1` for a uniform population. A `1` in `wins` denotes an accepted outcome; more than one action may win. A world can also be unwinnable. Keep hidden state, case labels, and reference actions out of both observations. JSON objects have sorted keys; array order remains significant. When raw byte order or whitespace is visible to an agent, represent its observation as a string.
