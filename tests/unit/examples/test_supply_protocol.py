@@ -1,8 +1,11 @@
+import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
 from itertools import permutations
 from pathlib import Path
 
 import pytest
+
+from examples.seatlab.supply_partners import registration, sender_study
 
 SOURCE = (
     Path(__file__).resolve().parents[3]
@@ -249,3 +252,60 @@ def test_native_observation_and_outcome_do_not_share_mutable_counts():
     assert round_.outcome(report)["reward"] == 1
     assert report["at_deadline"] == [1, 0, 0]
     assert report["at_end"] == [2, 0, 0]
+
+
+def test_sender_registration_binds_exact_protocol_sources(tmp_path, monkeypatch):
+    labels = (
+        "supply_partners/sender_study.py",
+        "supply_partners/direct.py",
+        "supply_partners/sender_decision.py",
+        "supply_partners/sender_run.py",
+        "supply_partners/sender_evidence.py",
+        "visibility/deepseek.py",
+        "visibility/spend.py",
+    )
+    source = Path(__file__).resolve().parents[3] / "examples" / "seatlab"
+    copied = tmp_path / "source"
+    outer = hashlib.sha256()
+    for label in labels:
+        data = (source / label).read_bytes()
+        path = copied / label
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        outer.update(f"{label}\0{hashlib.sha256(data).hexdigest()}\n".encode("ascii"))
+
+    study = tmp_path / "study"
+    pin = sender_study.prepare(study)["registration_sha256"]
+    record = registration.load(study, pin)
+    assert record["sender_protocol_sha256"] == "sha256:" + outer.hexdigest()
+    monkeypatch.setattr(
+        sender_study, "__file__", str(copied / "supply_partners/sender_study.py")
+    )
+    assert len(sender_study.selected(study, pin)) == 36
+
+    for label in labels:
+        path = copied / label
+        data = path.read_bytes()
+        path.write_bytes(data + b"\n")
+        with pytest.raises(ValueError, match="sender study protocol digest differs"):
+            sender_study.selected(study, pin)
+        path.write_bytes(data)
+
+    (copied / labels[-1]).unlink()
+    with pytest.raises(ValueError, match="cannot read sender protocol source"):
+        sender_study.selected(study, pin)
+
+
+def test_generic_sender_roster_is_not_a_preregistered_pilot(tmp_path):
+    harbor = registration.native.native()
+    study = tmp_path / "generic"
+    summary = registration._emit(
+        harbor, list(sender_study.CASES), sender_study._teams(harbor), study
+    )
+    pin = summary["registration_sha256"]
+    record = registration.load(study, pin)
+    assert "sender_protocol_sha256" not in record
+    assert set(record) == registration.REGISTRATION_FIELDS
+    assert summary["registered_trials"] == 72
+    with pytest.raises(ValueError, match="sender study protocol digest missing"):
+        sender_study.selected(study, pin)

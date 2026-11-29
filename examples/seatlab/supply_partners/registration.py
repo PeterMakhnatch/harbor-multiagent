@@ -35,6 +35,14 @@ REGISTRATION_FIELDS = frozenset(
 )
 MAX_REGISTRATION_BYTES = 128 << 10
 MAX_ROSTER_BYTES = 16 << 10
+DIRECT_MODEL = "deepseek/deepseek-flash"
+DIRECT_PREFIX = "examples.seatlab.supply_partners.direct:"
+DIRECT_CLASSES = {
+    "orders": ("SupplySender", "CurrentFirstSender"),
+    "routes": ("SupplyReceiver",),
+}
+DIRECT_FIELDS = frozenset({"seat", "import_path", "model_name"})
+DIRECT_DEFAULTS = {**native.NATIVE_DEFAULTS, "skip_model_parsing": False}
 
 
 def _read(path: Path, limit: int) -> bytes:
@@ -77,8 +85,32 @@ def _env(value: object) -> None:
         )
 
 
+def _direct_member(member: dict[str, Any], normalized: bool) -> None:
+    keys = set(member)
+    fields = DIRECT_FIELDS | DIRECT_DEFAULTS.keys()
+    required = fields if normalized else DIRECT_FIELDS
+    native.require(required <= keys <= fields, "unsupported direct participant fields")
+    seat = native.as_choice(member["seat"], "direct participant seat", ROLES)
+    native.as_choice(
+        member["import_path"],
+        "direct participant import",
+        tuple(DIRECT_PREFIX + name for name in DIRECT_CLASSES[seat]),
+    )
+    native.require(
+        member["model_name"] == DIRECT_MODEL, "direct participant model differs"
+    )
+    defaults = {**DIRECT_DEFAULTS, **member}
+    native.check_native_defaults(defaults, "direct participant")
+    native.require(
+        not defaults["skip_model_parsing"], "direct participant parsing differs"
+    )
+
+
 def _member(value: object, normalized: bool) -> dict[str, Any]:
     member = native.as_record(value, "participant")
+    if "import_path" in member:
+        _direct_member(member, normalized)
+        return member
     keys = set(member)
     required = REQUIRED if normalized else {"name", "seat"}
     native.require(
@@ -194,6 +226,31 @@ def emit(cases: list[int], first: Path, second: Path, out: Path) -> dict[str, An
     cases = _cases(cases)
     harbor = native.native()
     teams = [_enroll(harbor, path) for path in (first, second)]
+    return _emit(harbor, cases, teams, out)
+
+
+def _request(
+    harbor: Any, study: Path, cell: dict[str, Any], teams: list[list[dict[str, Any]]]
+) -> dict[str, Any]:
+    ticket = cell["ticket"]
+    members = [teams[cell[role]][i] for i, role in enumerate(ROLES)]
+    env = {"SUPPLY_CASE": str(cell["case"]), "SUPPLY_TICKET": ticket}
+    return native.trial_request(
+        harbor, TASK_DIR.resolve(), study.absolute() / "trials", ticket, members, env
+    )
+
+
+def _emit(
+    harbor: Any,
+    cases: list[int],
+    teams: list[list[dict[str, Any]]],
+    out: Path,
+    *,
+    sender_protocol_sha256: str | None = None,
+) -> dict[str, Any]:
+    cases = _cases(cases)
+    teams = [_roster(harbor, team, True) for team in teams]
+    native.require(len(teams) == 2, "expected two enrolled teams")
     task_dir = TASK_DIR.resolve()
     task = native.task_identity(harbor, task_dir, TASK_NAME)
     cells = _cells(cases)
@@ -205,16 +262,14 @@ def emit(cases: list[int], first: Path, second: Path, out: Path) -> dict[str, An
         "teams": teams,
         "cells": cells,
     }
+    if sender_protocol_sha256 is not None:
+        registration["sender_protocol_sha256"] = native.as_text(
+            sender_protocol_sha256, "sender protocol digest", native.DIGEST
+        )
     out = out.absolute()
     configs = []
     for cell in cells:
-        ticket = cell["ticket"]
-        members = [teams[cell[role]][i] for i, role in enumerate(ROLES)]
-        env = {"SUPPLY_CASE": str(cell["case"]), "SUPPLY_TICKET": ticket}
-        request = native.trial_request(
-            harbor, task_dir, out / "trials", ticket, members, env
-        )
-        configs.append((ticket, request))
+        configs.append((cell["ticket"], _request(harbor, out, cell, teams)))
     payload = native.record_bytes(registration)
     native.require(
         len(payload) <= MAX_REGISTRATION_BYTES, "registration exceeds size limit"
@@ -237,7 +292,13 @@ def load(study: Path, pin: str) -> dict[str, Any]:
     payload = _read(study / "registration.json", MAX_REGISTRATION_BYTES)
     native.require(_pin(payload) == pin, "registration pin mismatch")
     record = _parse(payload, "registration")
-    native.as_record(record, "registration", REGISTRATION_FIELDS)
+    fields = REGISTRATION_FIELDS
+    if "sender_protocol_sha256" in record:
+        fields = fields | {"sender_protocol_sha256"}
+        native.as_text(
+            record["sender_protocol_sha256"], "sender protocol digest", native.DIGEST
+        )
+    native.as_record(record, "registration", fields)
     native.require(record["schema"] == SCHEMA, "registration schema differs")
     native.check_task(record["task"], TASK_NAME)
     digest = native.as_text(

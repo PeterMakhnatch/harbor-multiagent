@@ -7,7 +7,7 @@ One participant receives an updated order. Another participant controls the supp
 This reads saved vault inventories and recomputes the partner comparison. It needs Python 3.12 or later. It does not need Harbor, Java, Docker, network access after cloning, or a model key.
 
 ```sh
-git clone --depth 1 --branch seatlab/mindustry-supply https://github.com/PeterMakhnatch/harbor-multiagent.git supply-lab
+git clone --depth 1 --branch seatlab/supply-sender-handoff https://github.com/PeterMakhnatch/harbor-multiagent.git supply-lab
 cd supply-lab
 samples=examples/seatlab/supply_partners/samples
 python3.12 -BS -m examples.seatlab.supply_partners replay \
@@ -18,6 +18,8 @@ python3.12 -BS -m examples.seatlab.supply_partners replay \
 `pairings.home` and `pairings.mixed` give the original and swapped win counts. `contrasts` keeps each role fixed in turn and compares a partner change with unchanged repeats. The sample contains post-trial world IDs, route commands and two inventory snapshots. It contains no chat, private ticket, participant config or model credential. A replay checks the bytes and regrades the saved inventories; it does **not** start new seats or certify who produced a message.
 
 The two [completed packets and their hashes](samples/receipts.sha256) cover 16 native Docker trials on the same revised order. All 16 have a valid native grade and two completed seats. With different encodings, original partners delivered lead 4/4 times. Swapped partners delivered copper or graphite instead, 0/4 wins. With the same encoding, original and swapped partners each won 4/4. These are two repeated scripted controls on **one** map, not independent model observations.
+
+To inspect a single receiver, use `casebook` in place of `replay` in the command above. Select `--receiver 0` or `--receiver 1`. Each row gives the order, chosen lane and material, release tick, inventory at both ticks, and the native reason for the reward. A missing run has `null` measurements. It is not a run in which the receiver chose to do nothing.
 
 ## What the task tests
 
@@ -80,13 +82,41 @@ In the divergent-encoding panel, unchanged partners won 216/216 and swapped part
 
 The [information audit](samples/information.json) measured 3,264 native game actions and scored 29,376 case/action pairs. On every lane, tick 95 was the last release that arrived by tick 180. Releases at ticks 96–180 arrived late. With no message, every routing policy must use the same action for cases with the same view: its best possible score is 18/54 under uniform case weights. A literal final order allows 54/54. Timing or a fixed favorite lane cannot close the gap.
 
-## First question for a real harness
+## Sender pilot: does naming the current order first improve delivery?
 
-Does changing only the sender break a receiver that already works with its original sender? Register two stock Harbor rosters. Give them the ordinary role instructions, **not** the oracle encodings. Freeze the model, harness version, context settings and case list before any model call.
+The baseline sender gets the ordinary order instructions. The other sender gets one extra instruction: **“Name the current order first. If it changed, name what it replaced.”** Both have 160 characters. The receiver, model, action format and world are fixed. The receiver waits for the one message before making its own route decision. This tests handoff content, not whether a polling policy reads a message in time.
 
-For a small pilot, cases `1, 11, 16, 21, 25, 30, 38, 42, 53` cover all 9 order transitions and all 6 layouts. Each lane is correct 3 times. This gives 72 team trials, not 72 independent maps. Registering them is free. For a smaller smoke test use case `6`; that does not establish a behavioral effect.
+Cases `1, 11, 16, 21, 25, 30, 38, 42, 53` cover all 9 order transitions and all 6 layouts. Run both senders twice on each case, against receiver 0 only. This gives **36 first attempts**: 12 revised and 6 unchanged per sender. `sender-worklist` excludes the 36 duplicate receiver configurations from the generic registration. Do not launch all files under `configs/`.
 
-Choose one primary comparison in advance, for example the `routes` participant from team 0. Compare disagreement across the two pairings with disagreement between fresh repeats within each pairing. Report wins gained and lost separately. Treat incomplete trials as unknown. If both pairings deliver reliably, report that they work together here. Do not impose incompatible encodings on the models to manufacture a failure.
+**Decision set before running:** On the 12 revised case/wave pairs, count deliveries gained and lost when the sender changes. Separately, count disagreements across the 12 revised case/sender repeats. Keep the new instruction only if all 36 grades exist, gains minus losses exceed repeat disagreement, and no unchanged-order pair regresses. Two perfect arms are a ceiling, not a prompt improvement. This is a decision on 9 public maps, not a significance test.
+
+Prepare and inspect the study without a model, Docker or a provider key. Use the fork's Python environment.
+
+```sh
+umask 077
+work=$(mktemp -d)
+bench=examples.seatlab.supply_partners
+python -B -m "$bench" sender-prepare --out "$work/study" > "$work/issued.json"
+pin=$(python -c 'import json,sys; print(json.load(sys.stdin)["registration_sha256"])' < "$work/issued.json")
+python -B -m "$bench" sender-worklist --study "$work/study" --pin "$pin" > "$work/worklist.json"
+python -B -m "$bench" sender-report --study "$work/study" --pin "$pin"
+```
+
+Before the first trial, the last command reports `0/36` observed and exits `1`. It does not fabricate a losing baseline. Keep the study directory, worklist and issued pin private. Keep the checkout, native environment and shared spend ledger fixed for the entire study.
+
+**Paid step, optional.** Assign tickets from the saved worklist in order. Use one new process per ticket. Put at most 2 local Docker trials in progress. The host needs `DEEPSEEK_API_KEY` and `SEATLAB_SPEND_DIR`, the path to the **existing** authorized [SeatLab spend ledger](../visibility/spend.py). Do not create a new ledger to bypass a cap. Do not pass provider keys into the task or rosters. On the operator workstation the launch is:
+
+```sh
+# $ticket is one private ticket from worklist.json.
+keys run -- /tmp/crucible-docker-slot.sh python -B -m "$bench" sender-run \
+  --study "$work/study" --pin "$pin" --ticket "$ticket"
+```
+
+On another machine, use the same Python entrypoint with a host secret manager and a local Docker concurrency limit. Use `sender-run`, not `harbor trial start`: it checks the issued config, binds host credentials, and claims the first attempt exclusively. It refuses an unavailable balance before claiming a ticket. After a claim, an error stays an error. Do not reroll it.
+
+Both seats request `deepseek-flash` from DeepSeek direct. They use one JSON turn each, temperature `0.7`, no thinking, and at most 512 output tokens. There are at most 72 calls. At a $0.01 reservation per call, the pilot ceiling is **$0.72**, subject to the shared cap and $1.50 balance floor. The model alias is not a server binary pin. Keep the served identifier with the results.
+
+After any number of trials, run `sender-report` again. Add `--write-replay NEW_FILE` to keep a portable packet. Add `--spend-dir "$SEATLAB_SPEND_DIR"` to reconcile per-seat tokens, estimated USD and unsettled reservations. The report distinguishes a measured loss from a missing or failed turn. File hashes bind local evidence, not provider identity. No live-model result is included in the scripted control packets.
 
 ## Provenance
 
