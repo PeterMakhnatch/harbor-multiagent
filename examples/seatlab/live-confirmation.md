@@ -66,7 +66,18 @@ python3.12 -BS -m "$mod.live_report" report "$root/native.json"
 
 The reference inventory copies its bulletins. The reference dispatcher selects its favorite bay before the check. This control tests the integration, not model skill. Supply two trusted seat commands instead to test your own agents. A command reads one JSON frame with `schema` and `prompt` on stdin and returns one JSON object with `text` on stdout. Only explicitly named environment variables reach that command. Model credentials do not belong in the task or the result.
 
-On seed 910099, these 2 native teams shipped **3/8** and **8/8** orders to the best available bay. The check corrected 5 drafts. To reproduce the comparison without Docker, pass the [two recorded teams](results/dispatch-commit-control.json) to `live_report report`. One pair does not pass the model study's statistical test.
+On seed 910099, these 2 native teams shipped **3/8** and **8/8** orders to the best available bay. The check corrected 5 choices in the dispatcher's draft. To reproduce the comparison without Docker, pass the [two recorded teams](results/dispatch-commit-control.json) to `live_report report`. One pair does not pass the model study's statistical test.
+
+For paid commands, verify spending separately from the team result. The public cost reader rebuilds both seat prompts from their native views. It matches the original model proposals, not the dispatcher's corrected submissions. It recomputes the charge from input, cached input and output tokens. An unpriced call leaves the total unknown.
+
+```sh
+python -m "$mod.live_cost_export" "$root/native.json" "$journal" \
+  --registration "$registration_sha256" --out "$root/charges.json"
+python3.12 -BS -m "$mod.live_cost" "$root/native.json" "$root/charges.json" \
+  --ledger-pin "$printed_sha256"
+```
+
+Use the export command only with the registered OpenRouter journal format. It opens the journal read-only. Publish the two JSON files, not the journal. The public check requires no network or credentials. A digest binds the published files; it is not the provider's signature.
 
 Use a fresh directory per team. Supply every registered seed to `collect`, including failed runs. The report compares **separate teams** by seed for the native reward. It separately grades both possible submissions of **the same draft** to count repairs and damage. `report --require-gain` requires a complete cohort, positive paired mean gain, a one-sided sign test at 0.05 or below, and no correct draft broken by the check. `report` exits `3` when any team lacks a native reward.
 
