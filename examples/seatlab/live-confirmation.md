@@ -20,6 +20,31 @@ An absent bay is not always infeasible: an unopened report can be stale. The sto
 
 [Runnable comparison](replication.md#test-whether-a-receiver-uses-a-visible-conflict) · [All first replies scored, without reply text](results/dispatch-claim-conflicts.json) · [Every charge](results/dispatch-claim-conflicts-cost.json).
 
+### Can the receiver catch a bad shipment before it submits?
+
+**Yes, when the current report is trustworthy.** The receiver can compare its proposed bay with the latest inventory report. If revision 2 excludes that bay, the check selects the best bay the report lists. It does not change a supported proposal. It does nothing without revision 2. It never reads hidden inventory.
+
+| DeepSeek receiver input | Optimal before | Optimal after the check | Incorrect choices repaired | Correct choices lost |
+|---|---:|---:|---:|---:|
+| Original reports | 146/192 | 156/192 | 10 | 0 |
+| Same reports plus flags | 120/192 | 145/192 | 25 | 0 |
+
+The flagged receiver recovered 25 of the 26 decisions it lost **in aggregate**. The unflagged receiver with the same check still did better. Across both groups, the check left all 256 shipments without an opened update alone.
+
+The published record keeps grades, not model reply text. For each reply, the audit enumerates every legal allocation consistent with its recorded grades. It scores the alternatives with the original stock grader. All consistent allocations gave the same counts above. This is a replay result on 8 worlds, not a gain measured in new live teams.
+
+**Why the revision matters:** letting an older report veto the proposal breaks **8–9** previously correct choices in the flagged group and **3–7** in the other group. Even a current report can be false. In a separate scripted control, a false two-bay report turned 4 correct allocations into 4 wrong ones. Use the check for advice when the sender is not trusted.
+
+Run from the checkout root with Python 3.12+. No API key, model, Docker, or third-party package is required:
+
+```sh
+python3.12 -BS -m examples.seatlab.dispatch_guard audit --require-gate
+python3.12 -BS -m examples.seatlab.dispatch_guard packets
+python3.12 -BS -m examples.seatlab.dispatch_guard apply --view dispatch-view.json --draft proposal.json
+```
+
+`audit` checks for at least 20 repairs in the flagged group, no lost correct choices, and no edits without a current report. Exit `0` means pass, `1` means fail, `2` means invalid evidence, and `3` means missing or invalid first replies. `packets` replays actual recorded actions from **8 separate native teams**. The check made no edits there: **25/32** optimal before and after. `apply` emits a native dispatch submission, not an explanation or a grade. Use `apply --explain` to inspect changes before submitting. Use `example` to print a valid view and proposal.
+
 ### Did the flag make every favorite more attractive?
 
 No general increase was established. When the peer already listed the favorite, the original receiver chose it **94/96** times. The flagged receiver chose it **96/96** times. That left little room for a gain. The 8-world test gave **p = 1** for that difference.
