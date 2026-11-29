@@ -252,6 +252,25 @@ python -m "$p.role_swap" match "$src" "$work/swap.json" --source-pin "$base" \
 
 For your own agent, add `--commands actors.json --max-calls N` to `run`. Only the replacement command receives inputs. Use `verify --reference` to check a built-in-policy claim independently. For a new completed substitution, `job` and `collect` generate and check a separate Harbor playback.
 
+### Did the diagnosis hold on 8 new layouts?
+
+The speaker sent the correct signal **200 times out of 200**. The original MiMo teams reached **0 of 8** targets. Replacing only the listener reached **8 of 8**, with no new model requests. Replacing only the speaker changed no game. This localizes the failure to the listener policy **on these layouts and this prompt**. It does not establish why the model chose a given move.
+
+We registered the 8 seeds, both interventions, a 0.1-unit goal radius, and a minimum gain of 4 goals before running the teams. Each original used 2 actual MiMo-V2.6-Flash seats. Each substitution preserved every private input and recorded action on the held seat. All 16 substitutions matched separate Harbor Docker trials, including native rewards and termination. The 400 original requests cost **$0.006297016**, calculated from provider token receipts. A local concurrent replay crashed after the fourth live team. Recovery retained all 4 original teams and started the remaining 4 only once. No model request was repeated.
+
+[See all 8 routes](fixtures/role-replication/navigation.svg). The violet disk is the goal. The dashed line shows the model listener; the solid line shows the replacement. The listener never sees the reviewer's goal marker.
+
+To verify the [8 first attempts and 24 native trial receipts](fixtures/role-replication/panel.json), use Python 3.12 with the pinned Farama packages above. No Docker, API key, or hosted service is needed. `--require-gate` fails on missing teams, an unidentified listener, a lost baseline success, or fewer than 4 additional goals.
+
+```sh
+p=examples.seatlab.handoff_channel
+f=examples/seatlab/handoff_channel/fixtures/role-replication/panel.json
+pin=sha256:6a3425c5b30b806db791cb0cbc51dd4509d88fbcc02fd70d3cda31f511beb680
+SDL_VIDEODRIVER=dummy python -m "$p.navigation_panel" "$f" --pin "$pin" --require-gate
+SDL_VIDEODRIVER=dummy python -m "$p.navigation_map" "$f" --pin "$pin" \
+  --world 19424013 --turn 8 --out /tmp/turn-8.svg
+```
+
 ## Use it on your task
 
 Build one finite panel from the full observations that the 2 roles legally receive and the outcomes of allowed receiver actions. Use the same action ordering on every world. Use `weight: 1` for a uniform population. A `1` in `wins` denotes an accepted outcome; more than one action may win. A world can also be unwinnable. Keep hidden state, case labels, and reference actions out of both observations. JSON objects have sorted keys; array order remains significant. When raw byte order or whitespace is visible to an agent, represent its observation as a string.
