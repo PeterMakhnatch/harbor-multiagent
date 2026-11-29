@@ -78,6 +78,22 @@ For each listed ticket, run `python -m "$n" run --study "$work/study" --pin "$re
 
 **Qualify a changed game runtime:** `python3.12 -BS -m examples.seatlab.supply_partners.handoff_edges --out "$work/edges"` creates scripted inputs without launching Docker. The default matrix covers both sides of all 270 inventory changes across 18 layout/lane pairs, plus 54 endpoint pairs. Feed its tape and grade to `emit`. The resulting 648 tickets test the simulator boundary; they are not agent performance data.
 
+**Native qualification result:** 648/648 first attempts matched the portable grader. On both sides of each of the 270 stock changes, the vault contained the predicted material and quantity. The 54 opening/closing control pairs also matched. The matrix covers 54 order cases, 18 layout/lane pairs, and 558 distinct physical requests. The 2 Docker workers finished in 3 hours 15 minutes. No trial was retried. These are scripted world checks, not 648 new model evaluations.
+
+To check the [648 native receipts](samples/edge-matrix.native.json) without starting Docker, regenerate the inputs and verify the archive:
+
+```sh
+work=$(mktemp -d)
+b=examples.seatlab.supply_partners
+python3.12 -BS -m "$b.handoff_edges" --out "$work/matrix"
+python3.12 -BS -m "$b.handoff_native" verify \
+  --tape "$work/matrix/tape.json" --packet "$work/matrix/grade.json" \
+  --archive examples/seatlab/supply_partners/samples/edge-matrix.native.json \
+  --pin sha256:7ad1ff1542d90c04675ba4fb61a26a2d8667c5d1164006a2b4bca15476e64bd2
+```
+
+The reader must report `verified: true`, `full_trials: 648`, and `distinct_physical_requests: 558`. The offline reader took 0.18 seconds on the original Mac. This verifies the saved receipts. It does not replace a new game run when the simulator changes.
+
 ## Start here: replay a completed team study
 
 This reads saved vault inventories and recomputes the partner comparison. It needs Python 3.12 or later. It does not need Harbor, Java, Docker, network access after cloning, or a model key.
