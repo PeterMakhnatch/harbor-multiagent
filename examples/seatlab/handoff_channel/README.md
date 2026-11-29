@@ -94,6 +94,26 @@ The four datasets use the original world server, seat instructions, reference so
 
 The balanced reference predicts **72/72 with delivery versus 36/72 without delivery on each half**. Build with `--split shortcut` for the deliberately flawed control. The same silent reference then wins 72/72 training orders and 0/72 held-out orders. A different silent policy fitted directly to the held-out answers could win 48/72. That ceiling is not the reference policy's held-out score.
 
+### Score a cohort or inspect the included native run
+
+```sh
+python3.12 -BS -m examples.seatlab.handoff_channel.pack_results report \
+  examples/seatlab/handoff_channel/fixtures/dispatch-native-smoke.json --require-reference
+```
+
+The fixture contains **8 completed Docker trials** from the four smoke jobs. The reference team shipped 2/2 orders with delivery and 1/2 without it on each half. Both seats acknowledged the views the world delivered in all 8 trials. This is evidence about the task and reference code, not about a language model.
+
+Collect your own finished jobs with the fork's Python environment:
+
+```sh
+python -m examples.seatlab.handoff_channel.pack_results collect /tmp/dispatch-pack \
+  /tmp/dispatch-jobs/* --pin YOUR_PACK_SHA256 --side holdout --out /tmp/holdout.json
+```
+
+Supply both delivery conditions for every order in your selected split. Use `--scope smoke` for the exported smoke jobs. Use the same two participant configurations in all jobs. The collector rejects missing or repeated trials, changed task packages, failed seat returns and mismatched scores. It replays what inventory actually sent, not a presumed truthful report. `--require-reference` additionally requires both stock scripts, their exact decisions and both acknowledgment hashes.
+
+The output counts four paired outcomes: both conditions win, only delivery wins, only silence wins, or neither wins. An acknowledgment confirms which view the seat submitted against; it does not prove that the seat used the message. The public receipt excludes local paths, credentials, prompts and provider request IDs. `report` rebuilds the stock package digest, both views and the original world record from the compact decisions. It cannot authenticate the operator that supplied the original files. Use `--receipt-pin sha256:...` when exchanging a receipt.
+
 ## Why the bounds are exact
 
 A sender policy maps its observation to a symbol. A receiver policy maps its own observation and the symbol to an action. With a fixed sender policy the best receiver independently chooses the action with greatest weighted reward for each input. For a `k`-symbol channel the checker tries every partition of sender views into at most `k` groups. Renaming all symbols cannot affect the score, so it tries each partition only once. Disconnected components share no local observations: they can reuse symbols without coupling any decisions. Independent random choices cannot beat the best deterministic pair in this common-payoff game.
