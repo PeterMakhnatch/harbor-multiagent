@@ -1,0 +1,289 @@
+{
+  "actions": 534,
+  "matched": 14,
+  "registered": 14,
+  "rows": [
+    {
+      "action": 1,
+      "actions": {
+        "listener_0": 25,
+        "speaker_0": 25
+      },
+      "base_pin": "sha256:34cbc21396ba386b060a512c5f75a1bb539e95de087e26ed1beed5b0cfe12a9f",
+      "branch_pin": "sha256:b176edf0d5753ec38e54828506a8c5f64b82ab0c636deba6b8b48c24adf32dd2",
+      "collected": true,
+      "duration": 18.47,
+      "episode_pin": "sha256:da6f5be7e65a67fd3ec1291bb85187f6e585e7675c2606c296ef1da6dbfac2ec",
+      "exit": 0,
+      "grade": 0.9990423517801987,
+      "key": "speaker-listener-message-1000-0-1",
+      "mode": "same-frame",
+      "native_pin": "sha256:0c673f958146ccfd959f9903f38642372f560ad72bb4e60f0ed349a4f7423bd4",
+      "role": "speaker_0",
+      "source": "speaker-listener-message-1000.json",
+      "turn": 0
+    },
+    {
+      "action": 1,
+      "actions": {
+        "listener_0": 25,
+        "speaker_0": 25
+      },
+      "base_pin": "sha256:5e4615dcfbfa797ecf8fdaa409ba19269f83d4015a467c4aa33214d05fbb4759",
+      "branch_pin": "sha256:37f19463d69329bc15bc90690b3a95c02b1da278728c5a9725ed48a3671a848a",
+      "collected": true,
+      "duration": 17.82,
+      "episode_pin": "sha256:adbe9f920173ae8481a6ceff72be3ba914e105559c45d040b722cdd8b42dd461",
+      "exit": 0,
+      "grade": 0.9990341773303414,
+      "key": "speaker-listener-reward-1000-0-1",
+      "mode": "same-frame",
+      "native_pin": "sha256:a78b7fcb2a606a1abcab1d7b749f14ae38dab8978cbd0504905fbbf553f7fede",
+      "role": "speaker_0",
+      "source": "speaker-listener-reward-1000.json",
+      "turn": 0
+    },
+    {
+      "action": 1,
+      "actions": {
+        "listener_0": 25,
+        "speaker_0": 25
+      },
+      "base_pin": "sha256:d5239cbec6bd565ba57361b996d8ea1507191513ec7ca3c71543b26bdbaa5142",
+      "branch_pin": "sha256:aa19fc3cffc6e49cd9d1eb26b9d83e806306a716371eaa4072cbf00d9fb9ec9a",
+      "collected": true,
+      "duration": 18.12,
+      "episode_pin": "sha256:a94d565c73543ca555c8df942206e178b572cfe52c4c1f176007e2e0d137c59a",
+      "exit": 0,
+      "grade": 0.5092306338404632,
+      "key": "speaker-listener-neither-1000-0-1",
+      "mode": "same-frame",
+      "native_pin": "sha256:8ebcc9141d542d7f4f9e5fc5d0ac51712e68286f6924c760b7b3831155164e1a",
+      "role": "speaker_0",
+      "source": "speaker-listener-neither-1000.json",
+      "turn": 0
+    },
+    {
+      "action": 0,
+      "actions": {
+        "listener_0": 25,
+        "speaker_0": 25
+      },
+      "base_pin": "sha256:34cbc21396ba386b060a512c5f75a1bb539e95de087e26ed1beed5b0cfe12a9f",
+      "branch_pin": "sha256:26baab345a5a38bfff821c6052ce77c0cfba2ff33466009cfb44bcfa81fa46eb",
+      "collected": true,
+      "duration": 54.33,
+      "episode_pin": "sha256:d458e29e9dfdb270626abdb237f8c2d8146392c5b126d4f888969a9efc45b4e3",
+      "exit": 0,
+      "grade": 0.9993261584782173,
+      "key": "speaker-listener-message-1000-21-0",
+      "mode": "same-frame",
+      "native_pin": "sha256:835de295888082c96a28aca32d06598582b2fa6fcdb94ee3a4b179715d1eee52",
+      "role": "listener_0",
+      "source": "speaker-listener-message-1000.json",
+      "turn": 21
+    },
+    {
+      "action": 0,
+      "actions": {
+        "listener_0": 25,
+        "speaker_0": 25
+      },
+      "base_pin": "sha256:d5239cbec6bd565ba57361b996d8ea1507191513ec7ca3c71543b26bdbaa5142",
+      "branch_pin": "sha256:2e74ac99001c435bdfda545baa0b1a5f049e3ac5ebb18dccc11773ed7e4c7662",
+      "collected": true,
+      "duration": 61.6,
+      "episode_pin": "sha256:deba95956e814109a75860b13c545055158c2222197f385ebf7f65d5d3918b0f",
+      "exit": 0,
+      "grade": 0.5124992757982861,
+      "key": "speaker-listener-neither-1000-21-0",
+      "mode": "same-frame",
+      "native_pin": "sha256:c47e80c53a2c2ccf1063be07d3f7db03032a708588ee83760c9da5ebb49dcb6e",
+      "role": "listener_0",
+      "source": "speaker-listener-neither-1000.json",
+      "turn": 21
+    },
+    {
+      "action": 7,
+      "actions": {
+        "player_1": 4,
+        "player_2": 4
+      },
+      "base_pin": "sha256:24b6998ff9af207063541282a90e2c0b3d9293c815cf16efcb523ed5a0e055af",
+      "branch_pin": "sha256:3accbe8c880b06d7c3a1861ae967d2b653ea5b1d5d0bebb6a0745f705d1b9ec7",
+      "collected": true,
+      "duration": 41.89,
+      "episode_pin": "sha256:cd912f12b7957c84cad9796b4dbdaf75c7d9fda4e1aee9b159b94641bbf432ee",
+      "exit": 0,
+      "grade": 0.0,
+      "key": "tic-tac-toe-board-1000-0-7",
+      "mode": "same-frame",
+      "native_pin": "sha256:703eaa4996d212865512a49b951346c91baaf6ab7ded48ac0ed1d813da13667a",
+      "role": "player_1",
+      "source": "tic-tac-toe-board-1000.json",
+      "turn": 0
+    },
+    {
+      "action": 3,
+      "actions": {
+        "player_1": 5,
+        "player_2": 4
+      },
+      "base_pin": "sha256:24b6998ff9af207063541282a90e2c0b3d9293c815cf16efcb523ed5a0e055af",
+      "branch_pin": "sha256:460451bb02cd9714c9d7bc685527adc64d6fc59ecbb1a2711965cfe2065e7624",
+      "collected": true,
+      "duration": 39.94,
+      "episode_pin": "sha256:aca4da0cd400c290d599557277bb14691e801c179bc21967e90af73f398c8996",
+      "exit": 0,
+      "grade": 0.5,
+      "key": "tic-tac-toe-board-1000-0-3",
+      "mode": "same-frame",
+      "native_pin": "sha256:73393e30014b8bc87befbb9e916518451142705f0971acf7f6e778558b569f5e",
+      "role": "player_1",
+      "source": "tic-tac-toe-board-1000.json",
+      "turn": 0
+    },
+    {
+      "action": 0,
+      "actions": {
+        "listener_0": 25,
+        "speaker_0": 25
+      },
+      "base_pin": "sha256:5593aa4aca751d78c54af9464179d131febda74e8c39bacf3454febe31e70784",
+      "branch_pin": "sha256:2041e36e549cda8f2167ded7b21d6d22bf7782e4bdc7b161dc9b39eca06e3978",
+      "collected": true,
+      "duration": 46.58,
+      "episode_pin": "sha256:0f6a33e916291c742e4b5681f9f4a81223655f74d8060fe8655fa099ac817d45",
+      "exit": 0,
+      "grade": 0.999872647618492,
+      "key": "speaker-listener-message-1204-0-0",
+      "mode": "same-frame",
+      "native_pin": "sha256:f101956f2f99a14a048278ed359c76d54dec535ff10db21822b497fca0b7808d",
+      "role": "speaker_0",
+      "source": "speaker-listener-message-1204.json",
+      "turn": 0
+    },
+    {
+      "action": 0,
+      "actions": {
+        "listener_0": 25,
+        "speaker_0": 25
+      },
+      "base_pin": "sha256:c760737f181e8ee0e8e42e4eb09dccef8e16f1833c72259590e8f475cd966f68",
+      "branch_pin": "sha256:47aa5c778711db1cc968570e9345947b86b41dc0733c47f1f28f872dd0d226b4",
+      "collected": true,
+      "duration": 57.69,
+      "episode_pin": "sha256:626408966f23ae2a3c9fe6180aba57f73f5c939eed76733fe6fd1c2d9b903a98",
+      "exit": 0,
+      "grade": 0.9978403578720538,
+      "key": "speaker-listener-reward-1204-0-0",
+      "mode": "same-frame",
+      "native_pin": "sha256:51baab2884c72513395438671d886e0b94aa8b2655b86bd21939343da068c6e3",
+      "role": "speaker_0",
+      "source": "speaker-listener-reward-1204.json",
+      "turn": 0
+    },
+    {
+      "action": 0,
+      "actions": {
+        "listener_0": 25,
+        "speaker_0": 25
+      },
+      "base_pin": "sha256:b707c173d8877bbd10c24cd7150b497cc8e4124f9384ba902844d44cfc74e7a8",
+      "branch_pin": "sha256:915e8a8d2e4db798abce2f807a00791fe7f3928bcb0120485e909ea9bcd06e05",
+      "collected": true,
+      "duration": 55.59,
+      "episode_pin": "sha256:c8c374b481bfc199a29ecad34e45a7ca2ae1ae093c2528dc2bfa99e52c8bf431",
+      "exit": 0,
+      "grade": 0.6055822193194313,
+      "key": "speaker-listener-neither-1204-0-0",
+      "mode": "same-frame",
+      "native_pin": "sha256:b27254a017c6e0155900ba0437b2f5e5bda638d135388eb6054e5f3fc10a726e",
+      "role": "speaker_0",
+      "source": "speaker-listener-neither-1204.json",
+      "turn": 0
+    },
+    {
+      "action": 0,
+      "actions": {
+        "listener_0": 25,
+        "speaker_0": 25
+      },
+      "base_pin": "sha256:5593aa4aca751d78c54af9464179d131febda74e8c39bacf3454febe31e70784",
+      "branch_pin": "sha256:118e0bb8eb477ef0443d0c7b98148cfe5759db005da095dc1e5c82094912c897",
+      "collected": true,
+      "duration": 45.99,
+      "episode_pin": "sha256:5b17f40f90d48a538a9927b7bc20f86f1466ae4018a557f1e4cba7945a7dc372",
+      "exit": 0,
+      "grade": 0.9969313047616395,
+      "key": "speaker-listener-message-1204-21-0",
+      "mode": "same-frame",
+      "native_pin": "sha256:6ef43b38a1bd92aa57d9b23173d019836b1b2c65758d607d6b4a6de4c40712bd",
+      "role": "listener_0",
+      "source": "speaker-listener-message-1204.json",
+      "turn": 21
+    },
+    {
+      "action": 0,
+      "actions": {
+        "listener_0": 25,
+        "speaker_0": 25
+      },
+      "base_pin": "sha256:b707c173d8877bbd10c24cd7150b497cc8e4124f9384ba902844d44cfc74e7a8",
+      "branch_pin": "sha256:a0eb11beb1c800acbab42ab90589dcc32ff602ede5664d1b870610394d7733ac",
+      "collected": true,
+      "duration": 47.01,
+      "episode_pin": "sha256:9ad0d8c19f188d458c611ba4bbe157710709877f177a1f417bfa9dd5c19650a0",
+      "exit": 0,
+      "grade": 0.6003792521981596,
+      "key": "speaker-listener-neither-1204-21-0",
+      "mode": "same-frame",
+      "native_pin": "sha256:a75de01a6b7a486bacf1f607cea30839c9372e801da66ce0a05abd45883a4775",
+      "role": "listener_0",
+      "source": "speaker-listener-neither-1204.json",
+      "turn": 21
+    },
+    {
+      "action": 7,
+      "actions": {
+        "player_1": 4,
+        "player_2": 4
+      },
+      "base_pin": "sha256:de94b71c3101222ef4576f94c6a749ad159dbdd06cd2a76d16b58f264d1ae3c3",
+      "branch_pin": "sha256:535e9e507587c912e14990a33d4a770050cc645567611154128f47f589ab2a3e",
+      "collected": true,
+      "duration": 44.67,
+      "episode_pin": "sha256:e80edc63eba8069c5af673fb1ca1b40b4aa9a997c3e76622da6bc0602c597e14",
+      "exit": 0,
+      "grade": 0.0,
+      "key": "tic-tac-toe-board-1204-0-7",
+      "mode": "same-frame",
+      "native_pin": "sha256:87a6d2d348b4af35ac71eb27f6078b10586fd20101e67244eddf32d49713602b",
+      "role": "player_1",
+      "source": "tic-tac-toe-board-1204.json",
+      "turn": 0
+    },
+    {
+      "action": 3,
+      "actions": {
+        "player_1": 5,
+        "player_2": 4
+      },
+      "base_pin": "sha256:de94b71c3101222ef4576f94c6a749ad159dbdd06cd2a76d16b58f264d1ae3c3",
+      "branch_pin": "sha256:d1bde8f1fdf44735f24cd75a300984a670d874fb376b6e504f9e4eec50e28441",
+      "collected": true,
+      "duration": 43.25,
+      "episode_pin": "sha256:be685cd3aab5212d164c26846385500c79b2344a5d731798026203513b34a1dc",
+      "exit": 0,
+      "grade": 0.5,
+      "key": "tic-tac-toe-board-1204-0-3",
+      "mode": "same-frame",
+      "native_pin": "sha256:db225b06155e4630682a738717ee3f9bc9edd598c74d0143854987c73d0d61e2",
+      "role": "player_1",
+      "source": "tic-tac-toe-board-1204.json",
+      "turn": 0
+    }
+  ],
+  "schema": "seatlab.native-branch-qualification/v1",
+  "terminal_callbacks": 28
+}

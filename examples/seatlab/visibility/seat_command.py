@@ -221,6 +221,11 @@ class CommandSeat:
         ):
             raise ValueError("invalid seat command environment")
 
+    def require_executable(self) -> None:
+        path = Path(self._argv[0])
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError("seat command executable is missing or not executable")
+
     def __call__(self, prompt: str) -> str:
         deadline = time.monotonic() + self._timeout
         try:

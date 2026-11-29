@@ -1,0 +1,17 @@
+{
+  "accepted_http": {
+    "speaker-listener-message.otlp.json": 200,
+    "speaker-listener-neither.otlp.json": 200,
+    "tic-tac-toe-board.otlp.json": 200
+  },
+  "collector": "otelcol version 0.166.0",
+  "decoded_spans": 117,
+  "native_requests": 114,
+  "per_file": {
+    "speaker-listener-message.otlp.json": 52,
+    "speaker-listener-neither.otlp.json": 51,
+    "tic-tac-toe-board.otlp.json": 14
+  },
+  "release_archive_sha256": "9109647af93b40ed737d21c7f7e00d82abbf1726d73a53f1ce65411006648c79",
+  "study_root_spans": 3
+}
