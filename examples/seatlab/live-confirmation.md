@@ -45,6 +45,31 @@ python3.12 -BS -m examples.seatlab.dispatch_guard apply --view dispatch-view.jso
 
 `audit` checks for at least 20 repairs in the flagged group, no lost correct choices, and no edits without a current report. Exit `0` means pass, `1` means fail, `2` means invalid evidence, and `3` means missing or invalid first replies. `packets` replays actual recorded actions from **8 separate native teams**. The check made no edits there: **25/32** optimal before and after. `apply` emits a native dispatch submission, not an explanation or a grade. Use `apply --explain` to inspect changes before submitting. Use `example` to print a valid view and proposal.
 
+### Run the check on an actual two-seat team
+
+The dispatcher receives only the delivery view and produces one draft. In `raw`, the world receives that draft. In `guarded`, the check can correct the draft before the world receives it. The inventory seat remains independent. Neither seat sees the trial arm in its prompt. The collector keeps the first draft, the actual submission, both view acknowledgments and the stock reward. It never treats an unfinished trial as a loss.
+
+Try both arms without a model or an API key. Use this fork's Python environment and a running Docker daemon:
+
+```sh
+root=$(mktemp -d)
+mod=examples.seatlab.dispatch_guard
+python -m "$mod.reference_command" commands > "$root/seats.json"
+for arm in raw guarded; do
+  python -m "$mod.live" stage "$root/910099-$arm" --seed 910099 --arm "$arm"
+  python -m "$mod.live" run "$root/910099-$arm" --seat-commands "$root/seats.json"
+done
+python -m "$mod.live_report" collect "$root" --seeds 910099 \
+  --episodes 8 --condition reordered --out "$root/native.json"
+python3.12 -BS -m "$mod.live_report" report "$root/native.json"
+```
+
+The reference inventory copies its bulletins. The reference dispatcher selects its favorite bay before the check. This control tests the integration, not model skill. Supply two trusted seat commands instead to test your own agents. A command reads one JSON frame with `schema` and `prompt` on stdin and returns one JSON object with `text` on stdout. Only explicitly named environment variables reach that command. Model credentials do not belong in the task or the result.
+
+On seed 910099, these 2 native teams shipped **3/8** and **8/8** orders to the best available bay. The check corrected 5 drafts. To reproduce the comparison without Docker, pass the [two recorded teams](results/dispatch-commit-control.json) to `live_report report`. One pair does not pass the model study's statistical test.
+
+Use a fresh directory per team. Supply every registered seed to `collect`, including failed runs. The report compares **separate teams** by seed for the native reward. It separately grades both possible submissions of **the same draft** to count repairs and damage. `report --require-gain` requires a complete cohort, positive paired mean gain, a one-sided sign test at 0.05 or below, and no correct draft broken by the check. `report` exits `3` when any team lacks a native reward.
+
 ### Did the flag make every favorite more attractive?
 
 No general increase was established. When the peer already listed the favorite, the original receiver chose it **94/96** times. The flagged receiver chose it **96/96** times. That left little room for a gain. The 8-world test gave **p = 1** for that difference.
