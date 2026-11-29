@@ -4,6 +4,8 @@ Use this check before buying model calls. It answers 3 different questions: Can 
 
 The checker compares legal decisions, not message similarity. It returns 2 worlds where the receiver sees identical information but must take different actions, when such a pair exists. A task author can inspect both worlds. The world label is never a policy input.
 
+For a complete worked example, see [which agent missed the goal?](navigation-case-study.md). It links the original team, the diagnosis, the measured fix, and a model-free control. You can run it without an API key.
+
 From the fork root, with Python 3.12 or later:
 
 ```sh
@@ -270,6 +272,8 @@ SDL_VIDEODRIVER=dummy python -m "$p.navigation_panel" "$f" --pin "$pin" --requir
 SDL_VIDEODRIVER=dummy python -m "$p.navigation_map" "$f" --pin "$pin" \
   --world 19424013 --turn 8 --out /tmp/turn-8.svg
 ```
+
+**Did a real team with a new controller reproduce the replay prediction?** [Deployment result, control arms and runnable command seats](navigation-case-study.md).
 
 ## Use it on your task
 
