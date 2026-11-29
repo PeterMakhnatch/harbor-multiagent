@@ -100,6 +100,14 @@ python3.12 -BS -m "$mod.live_cost" "$r.json" "$r-cost.json" \
 
 [Native outcomes and drafts](results/dispatch-native-commit.json) · [Itemized token counts and charges](results/dispatch-native-commit-cost.json). No participant sessions, Docker, or API keys are needed to reproduce these numbers.
 
+### What failed in those 32 teams?
+
+The inventory agents sent correct current reports for all 256 shipments. Of the 23 wrong first proposals, **6** named a bay the current report ruled out. The other **17** named an available bay, but the dispatcher’s own utilities ranked the other available bay higher. The deployed check detects only the first kind. The issue was not a missing message in this cohort.
+
+Run `python3.12 -BS -m examples.seatlab.dispatch_guard.incidents "$r.json"` to classify all drafts. Add `--phase submitted` to classify the actual commitments. Add `--case 912001 raw 0` to inspect one miss: the report listed B and C, the dispatcher valued C more, and it chose B. The output keeps the evidence available at decision time separate from evidence only the scorer sees.
+
+As an offline comparison, ranking the options in the actual current reports changes **233/256** optimal first proposals to **256/256**. This is a task-specific reference policy, **not a new team result**. Without a current report, the reference keeps the draft. With a false report, the same rule can break a correct decision. The report counts both repairs and damage instead of assigning blame from a failed stock reward alone.
+
 ### Did the flag make every favorite more attractive?
 
 No general increase was established. When the peer already listed the favorite, the original receiver chose it **94/96** times. The flagged receiver chose it **96/96** times. That left little room for a gain. The 8-world test gave **p = 1** for that difference.
