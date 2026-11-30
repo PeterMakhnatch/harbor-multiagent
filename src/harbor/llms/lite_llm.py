@@ -1,5 +1,8 @@
+import asyncio
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 from typing import Any, NoReturn, override
 
@@ -14,6 +17,7 @@ from litellm.exceptions import (
 from litellm.exceptions import (
     ContextWindowExceededError as LiteLLMContextWindowExceededError,
 )
+from litellm.exceptions import Timeout as LiteLLMTimeoutError
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
@@ -30,6 +34,7 @@ from tenacity import (
 from harbor.llms.base import (
     BaseLLM,
     ContextLengthExceededError,
+    LLMRequestTimeoutError,
     LLMResponse,
     OutputLengthExceededError,
 )
@@ -42,6 +47,9 @@ from harbor.llms.utils import (
 from harbor.models.model_api_format import ModelApiFormat
 from harbor.models.metric import UsageInfo
 from harbor.utils.logger import logger
+
+DEFAULT_REQUEST_TIMEOUT_SEC = 300.0
+REQUEST_TIMEOUT_ENV_VAR = "HARBOR_LLM_REQUEST_TIMEOUT_SEC"
 
 # This is used as a fallback for when the model does not support response_format
 
@@ -74,9 +82,15 @@ class LiteLLM(BaseLLM):
         use_responses_api: bool = False,
         model_api_format: ModelApiFormat | str | None = None,
         skip_model_parsing: bool = False,
+        request_timeout_sec: float | None = None,
         **kwargs,
     ):
         super().__init__()
+        legacy_timeout = kwargs.pop("timeout", None)
+        legacy_request_timeout = kwargs.pop("request_timeout", None)
+        self._request_timeout_sec = self._resolve_request_timeout_sec(
+            request_timeout_sec, legacy_timeout, legacy_request_timeout
+        )
         if model_api_format is not None:
             model_api_format = ModelApiFormat(model_api_format)
         self._model_name = model_name
@@ -146,6 +160,47 @@ class LiteLLM(BaseLLM):
             else use_responses_api
         )
         self._structured_response_prompt_template = STRUCTURED_RESPONSE_PROMPT_TEMPLATE
+
+    @staticmethod
+    def _validate_request_timeout_sec(value: Any) -> float:
+        if isinstance(value, bool):
+            raise ValueError(f"Invalid LLM request timeout: {value!r}")
+        try:
+            timeout_sec = float(value)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise ValueError(f"Invalid LLM request timeout: {value!r}") from e
+        if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+            raise ValueError(f"Invalid LLM request timeout: {value!r}")
+        return timeout_sec
+
+    @staticmethod
+    def _resolve_request_timeout_sec(
+        request_timeout_sec: float | None,
+        legacy_timeout: Any,
+        legacy_request_timeout: Any,
+    ) -> float:
+        value = request_timeout_sec
+        if value is None:
+            value = legacy_timeout
+        if value is None:
+            value = legacy_request_timeout
+        if value is None:
+            value = os.environ.get(REQUEST_TIMEOUT_ENV_VAR, DEFAULT_REQUEST_TIMEOUT_SEC)
+        return LiteLLM._validate_request_timeout_sec(value)
+
+    async def _await_with_deadline(
+        self, request: Any, request_kwargs: dict[str, Any]
+    ) -> Any:
+        deadline_sec = self._validate_request_timeout_sec(
+            request_kwargs.get("timeout", self._request_timeout_sec)
+        )
+        try:
+            async with asyncio.timeout(deadline_sec):
+                return await request(**request_kwargs)
+        except (TimeoutError, LiteLLMTimeoutError) as e:
+            raise LLMRequestTimeoutError(
+                f"Model {self._model_name} request exceeded {deadline_sec:g}s"
+            ) from e
 
     @property
     def _lookup_model_name(self) -> str:
@@ -386,7 +441,9 @@ class LiteLLM(BaseLLM):
                 extra_headers["X-Session-ID"] = self._session_id
 
             try:
-                response = await litellm.acompletion(**completion_kwargs)
+                response = await self._await_with_deadline(
+                    litellm.acompletion, completion_kwargs
+                )
             except LiteLLMBadRequestError as e:
                 # If provider (e.g., OpenAI) rejects extra_body parameters, retry without them
                 # Some providers reject custom parameters like: return_token_ids, session_id, etc.
@@ -416,7 +473,9 @@ class LiteLLM(BaseLLM):
                             if not extra_body:
                                 del completion_kwargs["extra_body"]
 
-                        response = await litellm.acompletion(**completion_kwargs)
+                        response = await self._await_with_deadline(
+                            litellm.acompletion, completion_kwargs
+                        )
                     else:
                         raise e
                 else:
@@ -650,6 +709,8 @@ class LiteLLM(BaseLLM):
 
         Always re-raises; never returns normally.
         """
+        if isinstance(e, LLMRequestTimeoutError):
+            raise e
         if isinstance(e, LiteLLMContextWindowExceededError):
             raise ContextLengthExceededError
         if isinstance(e, LiteLLMAuthenticationError):
@@ -667,6 +728,7 @@ class LiteLLM(BaseLLM):
         return {
             **self._llm_kwargs,
             "model": self._model_name,
+            "timeout": self._request_timeout_sec,
             "drop_params": True,
             "logger_fn": logger_fn,
             "api_base": self._api_base,
@@ -766,7 +828,9 @@ class LiteLLM(BaseLLM):
                 input_items.append({"role": "user", "content": prompt})
                 responses_kwargs["input"] = input_items
 
-            response = await litellm.aresponses(**responses_kwargs)
+            response = await self._await_with_deadline(
+                litellm.aresponses, responses_kwargs
+            )
 
         except Exception as e:
             self._handle_litellm_error(e)

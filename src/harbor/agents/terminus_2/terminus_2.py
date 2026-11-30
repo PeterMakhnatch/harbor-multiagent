@@ -37,6 +37,7 @@ from harbor.llms.base import (
     BaseLLM,
     ContextLengthExceededError,
     LLMBackend,
+    LLMRequestTimeoutError,
     LLMResponse,
     OutputLengthExceededError,
 )
@@ -1196,10 +1197,12 @@ so ask everything you need to know."""
 
     @retry(
         stop=stop_after_attempt(3),
-        # Do not retry since it is only raised when summarization is OFF, and we will
-        # likely hit the context length limit again despite retrying.
+        # Context errors have dedicated handling, and LiteLLM already retries
+        # LLMRequestTimeoutError, so neither should be outer-retried here.
         retry=(
-            retry_if_not_exception_type(ContextLengthExceededError)
+            retry_if_not_exception_type(
+                (ContextLengthExceededError, LLMRequestTimeoutError)
+            )
             # To avoid asyncio.CancelledError retries which inherits from BaseException
             # rather than Exception
             & retry_if_exception_type(Exception)
