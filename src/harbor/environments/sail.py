@@ -28,8 +28,7 @@ from contextlib import aclosing
 from pathlib import Path
 from typing import Any, cast, override
 
-import httpx
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import Field
 
 from harbor.constants import MAIN_SERVICE_NAME
 from harbor.environments.base import (
@@ -68,8 +67,8 @@ from harbor.environments.docker.compose_env import (
 from harbor.environments.docker.docker import _sanitize_docker_image_name
 from harbor.environments.options import EnvironmentOptions
 from harbor.environments.sail_exec import SailExecScope
-from harbor.environments.ssh import SSHAccess, SSHAccessError, StreamHandle, run_local
-from harbor.models.asp import ASPConfig, ASPConnection, ASPIdentityFile
+from harbor.environments.sail_stream import SailExecAccess, SailStreamReference
+from harbor.environments.ssh import SSHAccess, SSHAccessError, StreamHandle
 from harbor.models.environment_type import EnvironmentType
 from harbor.models.task.config import (
     EnvironmentConfig,
@@ -93,7 +92,6 @@ try:
         RegistryLogin,
         Sailbox,
         Secret,
-        TcpEndpoint,
     )
     from sail._core_client import MIN_DISK_GIB, memory_range_gib
 
@@ -996,16 +994,7 @@ class SailEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     @override
     async def start(self, force_build: bool) -> None:
         try:
-            if self.stream_enabled and any(
-                policy.network_mode == NetworkMode.NO_NETWORK
-                for policy in [self.network_policy, *self._phase_network_policies]
-            ):
-                raise ValueError(
-                    "Sail stream mode requires SSH ingress and cannot use a no_network policy."
-                )
             await self._strategy.start(force_build)
-            if self.stream_enabled:
-                await self._require_sailbox().enable_ssh.aio()
         except BaseException:
             try:
                 await self._release_sailbox(delete=True)
@@ -1113,168 +1102,16 @@ class SailEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         await self._strategy.attach()
 
 
-class SailStreamReference(BaseModel):
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    sailbox_id: str = Field(min_length=1, max_length=256, pattern=r"^[\w.-]+$")
-    project: str | None = Field(
-        default=None, min_length=1, max_length=256, pattern=r"^[a-z0-9][a-z0-9_-]*$"
-    )
-    service: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=256,
-        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$",
-    )
-
-    @model_validator(mode="after")
-    def require_compose_project_and_service(self) -> SailStreamReference:
-        if (self.project is None) != (self.service is None):
-            raise ValueError("Compose SSH access requires both project and service")
-        return self
-
-
-class _SailComposeSSHAccess(SSHAccess):
-    def __init__(
-        self, config: ASPConfig, reference: SailStreamReference, workspace: str | None
-    ):
-        super().__init__(config)
-        self._host = SSHAccess(config.model_copy(update={"workspace": "/"}))
-        self._reference = reference
-        self._workspace = workspace
-        self._container: str | None = None
-
-    @override
-    async def __aenter__(self) -> _SailComposeSSHAccess:
-        await self._host.__aenter__()
-        try:
-            containers = (
-                (
-                    await self._host.run(
-                        shlex.join(
-                            [
-                                "/usr/bin/docker",
-                                "ps",
-                                "-q",
-                                "--filter",
-                                f"label=com.docker.compose.project={self._reference.project}",
-                                "--filter",
-                                f"label=com.docker.compose.service={self._reference.service}",
-                            ]
-                        )
-                    )
-                )
-                .decode()
-                .split()
-            )
-            if len(containers) != 1:
-                raise SSHAccessError(
-                    "Compose SSH access requires exactly one running container for the service"
-                )
-            self._container = containers[0]
-            workspace = self._workspace
-            if workspace is None:
-                workspace = (
-                    json.loads(
-                        (
-                            await self._host.run(
-                                shlex.join(
-                                    [
-                                        "/usr/bin/docker",
-                                        "inspect",
-                                        "--format",
-                                        "{{json .Config.WorkingDir}}",
-                                        self._container,
-                                    ]
-                                )
-                            )
-                        ).decode()
-                    )
-                    or "/"
-                )
-            self.config = self.config.model_copy(update={"workspace": workspace})
-            return self
-        except BaseException:
-            await self._host.__aexit__(None, None, None)
-            raise
-
-    @override
-    async def __aexit__(self, *exc: object) -> None:
-        self._container = None
-        await self._host.__aexit__(*exc)
-
-    @contextlib.asynccontextmanager
-    @override
-    async def process(
-        self, command: str, *, forward: tuple[int, int] | None = None
-    ) -> AsyncIterator[asyncio.subprocess.Process]:
-        if self._container is None:
-            raise SSHAccessError("Compose SSH access must be opened before use")
-        if forward is not None:
-            raise SSHAccessError(
-                "Sail Compose stream access runs commands in the service container; port forwarding is not supported"
-            )
-        wrapped = shlex.join(
-            [
-                "/usr/bin/docker",
-                "exec",
-                "-i",
-                "-w",
-                self.config.workspace,
-                self._container,
-                "sh",
-                "-c",
-                command,
-            ]
-        )
-        async with self._host.process(wrapped) as process:
-            yield process
-
-
 @contextlib.asynccontextmanager
 async def _connect_ssh(handle: StreamHandle) -> AsyncIterator[SSHAccess]:
     reference = SailStreamReference.model_validate(handle.reference)
     sailbox = await Sailbox.get.aio(reference.sailbox_id)
     if sailbox.status != "running":
         raise SSHAccessError("Sailbox is not running. Resume it before connecting.")
-    listener = await sailbox.listener.aio(22, protocol="tcp")
-    endpoint = listener.endpoint
-    if not isinstance(endpoint, TcpEndpoint):
-        raise SSHAccessError(
-            "Sail SSH access is unavailable. Start the trial with --stream."
-        )
-    host_key = await sailbox.fs.read.aio("/etc/ssh/ssh_host_ed25519_key.pub")
-    config = Config.from_env()
-    with tempfile.TemporaryDirectory(prefix="harbor-sail-ssh-") as temporary:
-        identity = Path(temporary) / "identity"
-        await run_local(
-            "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(identity)
-        )
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f"{config.sailbox_api_url.rstrip('/')}/v1/ssh/certificate",
-                headers={"Authorization": f"Bearer {config.api_key}"},
-                json={"public_key": identity.with_suffix(".pub").read_text()},
-            )
-            response.raise_for_status()
-        identity.with_name("identity-cert.pub").write_text(
-            response.json()["certificate"]
-        )
-        access_config = ASPConfig(
-            version="0",
-            transport="ssh",
-            connection=ASPConnection(
-                host=endpoint.host,
-                port=endpoint.port,
-                user="root",
-                identity=ASPIdentityFile(file=str(identity)),
-                host_key=" ".join(host_key.decode().split()[:2]),
-            ),
-            workspace=handle.workspace or "/",
-        )
-        access = (
-            _SailComposeSSHAccess(access_config, reference, handle.workspace)
-            if reference.service is not None
-            else SSHAccess(access_config)
-        )
-        async with access:
-            yield access
+    async with SailExecAccess(
+        sailbox,
+        reference,
+        handle.workspace,
+        config_loader=Config.from_env,
+    ) as access:
+        yield access

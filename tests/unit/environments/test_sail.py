@@ -5,7 +5,6 @@ import base64
 import contextlib
 import json
 import logging
-import shlex
 import shutil
 import subprocess
 import sys
@@ -13,12 +12,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import socket
+
 import pytest
-import httpx
+from websockets.asyncio.server import serve as ws_serve
 
 pytest.importorskip("sail")
 
 import harbor.environments.sail as sail_mod
+from harbor.environments.sail_stream import SailExecAccess
 from harbor.environments.base import (
     ExecResult,
     HealthcheckError,
@@ -223,11 +225,7 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     sailbox.sailbox_id = "sbx_123"
     sailbox.status = "running"
     sailbox.enable_ssh.aio = AsyncMock()
-    sailbox.listener.aio = AsyncMock(
-        return_value=SimpleNamespace(
-            endpoint=sail_mod.TcpEndpoint(host="ssh.example.com", port=2222)
-        )
-    )
+    sailbox.listener.aio = AsyncMock()
     sailbox.run.aio = AsyncMock(return_value=_run_result())
     run = AsyncMock(return_value=_run_result())
 
@@ -672,9 +670,67 @@ class TestDirectStart:
         assert sdk.Sailbox.create.aio.await_args.kwargs["max_lifetime_seconds"] == 3600
 
 
-class TestSSHStream:
+def _fake_stream_process(
+    *,
+    stdout_chunks: list[bytes] | None = None,
+    stderr_chunks: list[bytes] | None = None,
+    exit_code: int = 0,
+    wait_delay: float = 0.0,
+    hold_open: asyncio.Event | None = None,
+):
+    stdin_writes: list[bytes] = []
+    stdin_closed = asyncio.Event()
+    cancelled = []
+    closed = []
+
+    class FakeStdin:
+        async def write(self, data: bytes) -> None:
+            stdin_writes.append(bytes(data))
+
+        async def close(self) -> None:
+            stdin_closed.set()
+
+    async def iter_chunks(chunks: list[bytes]):
+        for chunk in chunks:
+            yield chunk
+
+    async def wait():
+        if wait_delay:
+            await asyncio.sleep(wait_delay)
+        if hold_open is not None:
+            await hold_open.wait()
+        proc._polled = exit_code
+        return _run_result(
+            stdout=b"".join(stdout_chunks or []).decode("utf-8", errors="replace"),
+            stderr=b"".join(stderr_chunks or []).decode("utf-8", errors="replace"),
+            exit_code=exit_code,
+        )
+
+    async def cancel(*, force: bool = False) -> None:
+        cancelled.append(force)
+        if hold_open is not None:
+            hold_open.set()
+
+    proc = SimpleNamespace(
+        stdin=FakeStdin(),
+        stdout_bytes=iter_chunks(stdout_chunks or []),
+        stderr_bytes=iter_chunks(stderr_chunks or []),
+        wait=wait,
+        cancel=cancel,
+        close=lambda: closed.append(True),
+        poll=lambda: proc._polled,
+        _polled=None,
+        stdin_writes=stdin_writes,
+        stdin_closed=stdin_closed,
+        cancelled=cancelled,
+        closed=closed,
+    )
+    return proc
+
+
+class TestExecStream:
     @pytest.mark.parametrize("compose", [False, True])
-    async def test_stream_start_enables_native_ssh_and_exports_handle(
+    async def test_stream_start_uses_no_ssh_and_exports_handle(
         self, temp_dir, sdk, compose
     ):
         env = _make_env(
@@ -686,7 +742,8 @@ class TestSSHStream:
 
         await env.start(force_build=False)
 
-        sdk.sailbox.enable_ssh.aio.assert_awaited_once_with()
+        sdk.sailbox.enable_ssh.aio.assert_not_awaited()
+        sdk.sailbox.listener.aio.assert_not_awaited()
         assert env.stream_handle == StreamHandle(
             provider="sail",
             reference={
@@ -696,13 +753,8 @@ class TestSSHStream:
             workspace="/app",
         )
 
-    async def test_without_stream_does_not_enable_ssh(self, temp_dir, sdk):
-        await _make_env(temp_dir).start(force_build=False)
-
-        sdk.sailbox.enable_ssh.aio.assert_not_awaited()
-
     @pytest.mark.parametrize("phase_policy", [False, True])
-    async def test_no_network_fails_before_creation(self, temp_dir, sdk, phase_policy):
+    async def test_stream_allows_no_network_policy(self, temp_dir, sdk, phase_policy):
         env = _make_env(
             temp_dir,
             network_policy=None if phase_policy else NO_NETWORK,
@@ -710,161 +762,94 @@ class TestSSHStream:
             environment_kwargs={"stream": True},
         )
 
-        with pytest.raises(ValueError, match="requires SSH ingress.*no_network"):
-            await env.start(force_build=False)
+        await env.start(force_build=False)
 
-        sdk.Sailbox.create.aio.assert_not_awaited()
-
-    async def test_ssh_start_failure_terminates_sailbox(self, temp_dir, sdk):
-        env = _make_env(temp_dir, environment_kwargs={"stream": True})
-        sdk.sailbox.enable_ssh.aio.side_effect = RuntimeError("SSH failed")
-
-        with pytest.raises(RuntimeError, match="SSH failed"):
-            await env.start(force_build=False)
-
-        sdk.sailbox.terminate.aio.assert_awaited_once()
-        assert env._sailbox is None
+        sdk.Sailbox.create.aio.assert_awaited_once()
+        sdk.sailbox.enable_ssh.aio.assert_not_awaited()
+        assert env.stream_handle == StreamHandle(
+            provider="sail",
+            reference={"sailbox_id": "sbx_123"},
+            workspace=None,
+        )
 
     def test_handle_requires_started_sailbox(self, temp_dir):
         with pytest.raises(RuntimeError, match="start the environment first"):
             _make_env(temp_dir).stream_handle
 
-    @pytest.fixture
-    def ssh(self, monkeypatch):
-        config = SimpleNamespace(
-            sailbox_api_url="https://sail.example/", api_key="synthetic-key"
+    async def test_connect_runs_via_pipe_exec_without_ssh(self, sdk):
+        fake = _fake_stream_process(
+            stdout_chunks=[b"part-1 ", b"\xffpart-2"],
+            stderr_chunks=[b"ignored-stderr"],
+            exit_code=0,
         )
-        monkeypatch.setattr(sail_mod.Config, "from_env", lambda: config)
-
-        async def keygen(*args):
-            identity = Path(args[-1])
-            identity.write_text("synthetic-private-key")
-            identity.with_suffix(".pub").write_text("ssh-ed25519 synthetic-public-key")
-
-        monkeypatch.setattr(sail_mod, "run_local", AsyncMock(side_effect=keygen))
-        client = MagicMock()
-        client.post = AsyncMock(
-            return_value=httpx.Response(
-                200,
-                json={"certificate": "synthetic-certificate", "key_id": "test"},
-                request=httpx.Request(
-                    "POST", "https://sail.example/v1/ssh/certificate"
-                ),
-            )
-        )
-        client.__aenter__ = AsyncMock(return_value=client)
-        client.__aexit__ = AsyncMock(return_value=False)
-        monkeypatch.setattr(
-            sail_mod.httpx, "AsyncClient", MagicMock(return_value=client)
-        )
-        access = MagicMock()
-        access.__aenter__ = AsyncMock(return_value=access)
-        access.__aexit__ = AsyncMock(return_value=False)
-        access_cls = MagicMock(return_value=access)
-        monkeypatch.setattr(sail_mod, "SSHAccess", access_cls)
-        return SimpleNamespace(client=client, access=access, access_cls=access_cls)
-
-    async def test_connect_uses_persisted_id_and_ephemeral_certificate(self, sdk, ssh):
+        sdk.sailbox.exec.aio = AsyncMock(return_value=fake)
         handle = StreamHandle(
             provider="sail", reference={"sailbox_id": "sbx_123"}, workspace="/app"
         )
 
         async with SailEnvironment.connect_ssh(handle) as access:
-            assert access is ssh.access
-            config = ssh.access_cls.call_args.args[0]
-            assert config.connection.host == "ssh.example.com"
-            assert config.connection.port == 2222
-            assert config.connection.user == "root"
-            assert config.connection.host_key == "ssh-ed25519 AAAA"
-            assert config.workspace == "/app"
-            identity = Path(config.connection.identity.file)
-            assert identity.exists()
-            assert (
-                identity.with_name("identity-cert.pub").read_text()
-                == "synthetic-certificate"
-            )
+            assert isinstance(access, SailExecAccess)
+            assert access.config.workspace == "/app"
+            out = await access.run("cat", input=b"hello")
 
-        assert not identity.exists()
-        ssh.access.__aexit__.assert_awaited_once()
+        assert out == b"part-1 \xffpart-2"
+        assert fake.stdin_writes == [b"hello"]
+        assert fake.stdin_closed.is_set()
+        assert fake.closed == [True]
         sdk.Sailbox.get.aio.assert_awaited_once_with("sbx_123")
-        sdk.sailbox.listener.aio.assert_awaited_once_with(22, protocol="tcp")
-        sdk.sailbox.fs.read.aio.assert_awaited_once_with(
-            "/etc/ssh/ssh_host_ed25519_key.pub"
-        )
-        sail_mod.httpx.AsyncClient.assert_called_once_with()
-        ssh.client.post.assert_awaited_once_with(
-            "https://sail.example/v1/ssh/certificate",
-            headers={"Authorization": "Bearer synthetic-key"},
-            json={"public_key": "ssh-ed25519 synthetic-public-key"},
+        sdk.sailbox.exec.aio.assert_awaited_once_with(
+            ["sh", "-c", "cd /app || exit\ncat"],
+            open_stdin=True,
+            output_mode="pipe",
         )
         sdk.sailbox.enable_ssh.aio.assert_not_awaited()
+        sdk.sailbox.listener.aio.assert_not_awaited()
         sdk.Sailbox.create.aio.assert_not_awaited()
         sdk.Sailbox.list.assert_not_called()
         sdk.sailbox.terminate.aio.assert_not_awaited()
 
-    async def test_connect_never_resumes_stopped_box(self, sdk, ssh):
+    async def test_connect_never_resumes_stopped_box(self, sdk):
         sdk.sailbox.status = "paused"
         handle = StreamHandle(provider="sail", reference={"sailbox_id": "sbx_123"})
 
         with pytest.raises(SSHAccessError, match="not running"):
             async with SailEnvironment.connect_ssh(handle):
-                pytest.fail("SSH connected to paused Sailbox")
+                pytest.fail("Stream connected to paused Sailbox")
 
         sdk.sailbox.resume.assert_not_called()
         sdk.sailbox.enable_ssh.aio.assert_not_awaited()
-        ssh.client.post.assert_not_awaited()
+        sdk.sailbox.exec.aio.assert_not_awaited()
 
-    async def test_connect_requires_tcp_listener(self, sdk, ssh):
-        sdk.sailbox.listener.aio.return_value = SimpleNamespace(endpoint=None)
+    async def test_run_raises_on_nonzero_exit_and_cancels_on_timeout(self, sdk):
+        failing = _fake_stream_process(exit_code=2)
+        hanging = _fake_stream_process(wait_delay=5.0)
+        sdk.sailbox.exec.aio = AsyncMock(side_effect=[failing, hanging])
         handle = StreamHandle(provider="sail", reference={"sailbox_id": "sbx_123"})
 
-        with pytest.raises(SSHAccessError, match="Start the trial with --stream"):
-            async with SailEnvironment.connect_ssh(handle):
-                pytest.fail("SSH connected without TCP endpoint")
+        async with SailEnvironment.connect_ssh(handle) as access:
+            with pytest.raises(SSHAccessError, match="Sail exec command failed"):
+                await access.run("false")
+            with pytest.raises(TimeoutError):
+                await access.run("sleep 10", timeout=0.05)
 
-        ssh.client.post.assert_not_awaited()
-
-    async def test_certificate_failure_propagates_without_connecting(self, sdk, ssh):
-        ssh.client.post.return_value = httpx.Response(
-            403,
-            request=httpx.Request("POST", "https://sail.example/v1/ssh/certificate"),
-        )
-        handle = StreamHandle(provider="sail", reference={"sailbox_id": "sbx_123"})
-
-        with pytest.raises(httpx.HTTPStatusError):
-            async with SailEnvironment.connect_ssh(handle):
-                pytest.fail("SSH connected without certificate")
-
-        ssh.access_cls.assert_not_called()
-
-    async def test_certificate_transport_error_is_not_retried(self, sdk, ssh):
-        ssh.client.post.side_effect = httpx.ReadTimeout("Certificate request timed out")
-        handle = StreamHandle(provider="sail", reference={"sailbox_id": "sbx_123"})
-
-        with pytest.raises(httpx.ReadTimeout):
-            async with SailEnvironment.connect_ssh(handle):
-                pytest.fail("SSH connected without certificate")
-
-        ssh.client.post.assert_awaited_once()
-        ssh.access_cls.assert_not_called()
-        identity = Path(sail_mod.run_local.await_args.args[-1])
-        assert not identity.exists()
+        assert failing.closed == [True]
+        assert hanging.cancelled == [True]
+        assert hanging.closed == [True]
 
     @pytest.mark.parametrize("workspace", [None, "/task workdir"])
     async def test_compose_connect_runs_inside_service_with_its_default_user(
-        self, sdk, ssh, workspace
+        self, sdk, workspace
     ):
-        ssh.access.run = AsyncMock(side_effect=[b"abc123\n", b'"/home/player"\n'])
-        commands = []
-        process = MagicMock(returncode=0)
-        process.communicate = AsyncMock(return_value=(b"output", b""))
-
-        @contextlib.asynccontextmanager
-        async def host_process(command, **kwargs):
-            commands.append((command, kwargs))
-            yield process
-
-        ssh.access.process = host_process
+        procs = [
+            _fake_stream_process(stdout_chunks=[b"abc123\n"]),
+            *(
+                [_fake_stream_process(stdout_chunks=[b'"/home/player"\n'])]
+                if workspace is None
+                else []
+            ),
+            _fake_stream_process(stdout_chunks=[b"output"]),
+        ]
+        sdk.sailbox.exec.aio = AsyncMock(side_effect=procs)
         handle = StreamHandle(
             provider="sail",
             reference={
@@ -876,11 +861,20 @@ class TestSSHStream:
         )
         command = "printf '%s' \"a'b\"; cat"
         async with SailEnvironment.connect_ssh(handle) as access:
-            assert isinstance(access, sail_mod._SailComposeSSHAccess)
+            assert isinstance(access, SailExecAccess)
             assert access.config.workspace == (workspace or "/home/player")
             assert await access.run(command, input=b"payload") == b"output"
 
-        assert shlex.split(commands[0][0]) == [
+        assert sdk.sailbox.exec.aio.await_args_list[0].args[0] == [
+            "/usr/bin/docker",
+            "ps",
+            "-q",
+            "--filter",
+            "label=com.docker.compose.project=harbor",
+            "--filter",
+            "label=com.docker.compose.service=player",
+        ]
+        assert sdk.sailbox.exec.aio.await_args_list[-1].args[0] == [
             "/usr/bin/docker",
             "exec",
             "-i",
@@ -891,26 +885,16 @@ class TestSSHStream:
             "-c",
             command,
         ]
-        assert commands[0][1] == {}
-        process.communicate.assert_awaited_once_with(b"payload")
-        assert shlex.split(ssh.access.run.await_args_list[0].args[0]) == [
-            "/usr/bin/docker",
-            "ps",
-            "-q",
-            "--filter",
-            "label=com.docker.compose.project=harbor",
-            "--filter",
-            "label=com.docker.compose.service=player",
-        ]
-        assert ssh.access.run.await_count == (2 if workspace is None else 1)
-        assert ssh.access_cls.call_args.args[0].workspace == "/"
-        ssh.access.__aexit__.assert_awaited_once()
+        assert procs[-1].stdin_writes == [b"payload"]
+        assert sdk.sailbox.exec.aio.await_count == (3 if workspace is None else 2)
 
     @pytest.mark.parametrize("containers", [b"", b"abc\ndef\n"])
     async def test_compose_requires_exactly_one_running_service_container(
-        self, sdk, ssh, containers
+        self, sdk, containers
     ):
-        ssh.access.run = AsyncMock(return_value=containers)
+        sdk.sailbox.exec.aio = AsyncMock(
+            return_value=_fake_stream_process(stdout_chunks=[containers])
+        )
         handle = StreamHandle(
             provider="sail",
             reference={
@@ -924,10 +908,10 @@ class TestSSHStream:
             async with SailEnvironment.connect_ssh(handle):
                 pytest.fail("Ambiguous service container was accepted")
 
-        ssh.access.__aexit__.assert_awaited_once()
-
-    async def test_compose_forwarding_is_explicitly_unsupported(self, sdk, ssh):
-        ssh.access.run = AsyncMock(return_value=b"abc123\n")
+    async def test_compose_forwarding_is_explicitly_unsupported(self, sdk):
+        sdk.sailbox.exec.aio = AsyncMock(
+            return_value=_fake_stream_process(stdout_chunks=[b"abc123\n"])
+        )
         handle = StreamHandle(
             provider="sail",
             reference={"sailbox_id": "sbx_123", "project": "harbor", "service": "main"},
@@ -942,31 +926,67 @@ class TestSSHStream:
                 async with access.process("serve", forward=(12345, 54321)):
                     pytest.fail("Compose port forwarding was accepted")
 
-        ssh.access.process.assert_not_called()
+        assert sdk.sailbox.exec.aio.await_count == 1
 
-    async def test_each_connection_pins_the_current_box_host_key(self, sdk, ssh):
-        sdk.sailbox.fs.read.aio.side_effect = [
-            b"ssh-ed25519 AAAA first\n",
-            b"ssh-ed25519 BBBB second\n",
-        ]
-        for key in ["AAAA", "BBBB"]:
-            async with SailEnvironment.connect_ssh(
-                StreamHandle(provider="sail", reference={"sailbox_id": "sbx_123"})
-            ):
-                assert (
-                    ssh.access_cls.call_args.args[0].connection.host_key
-                    == f"ssh-ed25519 {key}"
-                )
+    async def test_single_container_forward_bridges_sail_websocket_tunnel(
+        self, sdk, monkeypatch
+    ):
+        seen_paths: list[str] = []
+        seen_auth: list[str | None] = []
 
-    async def test_missing_host_key_never_disables_verification(self, sdk, ssh):
-        sdk.sailbox.fs.read.aio.side_effect = FileNotFoundError("host key missing")
-        with pytest.raises(FileNotFoundError, match="host key missing"):
-            async with SailEnvironment.connect_ssh(
-                StreamHandle(provider="sail", reference={"sailbox_id": "sbx_123"})
-            ):
-                pytest.fail("SSH connected without a pinned host key")
-        ssh.access_cls.assert_not_called()
-        ssh.client.post.assert_not_awaited()
+        async def tunnel_handler(websocket):
+            seen_paths.append(websocket.request.path)
+            seen_auth.append(websocket.request.headers.get("Authorization"))
+            data = bytearray()
+            async for message in websocket:
+                if isinstance(message, bytes):
+                    data.extend(message)
+                elif json.loads(message).get("type") == "eof":
+                    break
+            await websocket.send(b"echo:" + bytes(data))
+            await websocket.send('{"type":"eof"}')
+
+        async with ws_serve(tunnel_handler, "127.0.0.1", 0) as server:
+            ws_port = server.sockets[0].getsockname()[1]
+            monkeypatch.setattr(
+                sail_mod.Config,
+                "from_env",
+                lambda: SimpleNamespace(
+                    sailbox_api_url=f"http://127.0.0.1:{ws_port}",
+                    api_key="synthetic-key",
+                ),
+            )
+            hold = asyncio.Event()
+            proc = _fake_stream_process(hold_open=hold)
+            sdk.sailbox.exec.aio = AsyncMock(return_value=proc)
+
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                local_port = sock.getsockname()[1]
+
+            handle = StreamHandle(
+                provider="sail", reference={"sailbox_id": "sbx_123"}, workspace="/app"
+            )
+            async with SailEnvironment.connect_ssh(handle) as access:
+                async with access.process("serve", forward=(local_port, 54321)) as p:
+                    assert p.returncode is None
+                    reader, writer = await asyncio.open_connection(
+                        "127.0.0.1", local_port
+                    )
+                    writer.write(b"ping")
+                    await writer.drain()
+                    writer.write_eof()
+                    reply = await reader.read()
+                    writer.close()
+                    await writer.wait_closed()
+                    assert reply == b"echo:ping"
+                    p.stdin.close()
+                    await asyncio.wait_for(proc.stdin_closed.wait(), 2)
+
+        assert seen_paths == ["/v1/sailboxes/sbx_123/tunnel?port=54321"]
+        assert seen_auth == ["Bearer synthetic-key"]
+        assert proc.cancelled == [True]
+        assert proc.closed == [True]
 
     @pytest.mark.parametrize(
         "reference",
