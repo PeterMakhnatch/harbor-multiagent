@@ -92,6 +92,14 @@ while :; do
 done
 """
 
+_KILL_EXEC_PROCESSES_TIMEOUT_SEC = 30
+
+
+def _is_exec_timeout_error(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or (
+        isinstance(exc, RuntimeError) and "timed out after" in str(exc).lower()
+    )
+
 
 class SeatEnvironment(BaseEnvironment):
     """The seat's image, resources, env, user and workdir are its service's, in
@@ -185,10 +193,25 @@ class SeatEnvironment(BaseEnvironment):
         """Kill the seat's exec processes and their descendants before grading.
         The service's initial process and its descendants stay running, even
         if another service owns PID 1 in a shared PID namespace."""
+        result: ExecResult | None = None
         with self.project.scoped_output_callback(self._output_callback()):
-            result = await self.project.service_exec(
-                _KILL_EXEC_PROCESSES, service=self.service, user="root"
+            try:
+                result = await self.project.service_exec(
+                    _KILL_EXEC_PROCESSES,
+                    service=self.service,
+                    user="root",
+                    timeout_sec=_KILL_EXEC_PROCESSES_TIMEOUT_SEC,
+                )
+            except Exception as exc:
+                if not _is_exec_timeout_error(exc):
+                    raise
+        if result is None or result.return_code == 124:
+            self.logger.warning(
+                "Seat %r: timed out killing exec processes after %ss; continuing.",
+                self.service,
+                _KILL_EXEC_PROCESSES_TIMEOUT_SEC,
             )
+            return
         if result.return_code != 0:
             raise RuntimeError(
                 f"Seat {self.service!r}: could not kill its agent's processes "
