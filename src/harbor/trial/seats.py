@@ -305,9 +305,9 @@ class SeatsTrial(SingleStepTrial):
 
     async def _play(self) -> None:
         """Start every seat at once. Play ends when every agent under test has
-        ended or the agent timeout ([agent] timeout_sec) runs out; the runs
+        ended or the agent timeout ([agent] timeout_sec) runs out; any runs
         still going are then cancelled, as Trial cancels a single agent at its
-        timeout, and their processes in the seat are killed so nothing acts
+        timeout, and every seat's exec processes are killed so nothing acts
         during collection and verification. The containers stay up. A seat's
         error is recorded on the seat and does not stop the others; the trial
         then grades by its error policy, as a single-agent trial does."""
@@ -332,8 +332,7 @@ class SeatsTrial(SingleStepTrial):
                     tasks[seat.name].cancel()
             await asyncio.gather(*tasks.values(), return_exceptions=True)
         for seat in self.seats:
-            if seat.stopped:
-                await seat.environment.kill_exec_processes()
+            await seat.environment.kill_exec_processes()
 
     async def _play_seat(self, seat: Seat) -> None:
         """Mirrors Trial._run_agent_phase for one seat, without a timeout of
