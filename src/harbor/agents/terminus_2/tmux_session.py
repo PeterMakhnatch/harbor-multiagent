@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import math
 import re
 import shlex
 import time
@@ -12,7 +13,19 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.utils.logger import logger
 
 
+def _is_exec_timeout_error(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or (
+        isinstance(exc, RuntimeError) and "timed out after" in str(exc).lower()
+    )
+
+
 class TmuxSession:
+    _PROBE_TIMEOUT_SEC = 10
+    _SESSION_START_TIMEOUT_SEC = 30
+    _SEND_KEYS_TIMEOUT_SEC = 30
+    _CAPTURE_PANE_TIMEOUT_SEC = 30
+    _TMUX_WAIT_TIMEOUT_MARGIN_SEC = 30
+    _FILE_TRANSFER_TIMEOUT_SEC = 60
     _ENTER_KEYS = {"Enter", "C-m", "KPEnter", "C-j", "^M", "^J"}
     _ENDS_WITH_NEWLINE_PATTERN = r"[\r\n]$"
     _NEWLINE_CHARS = "\r\n"
@@ -98,6 +111,19 @@ class TmuxSession:
     #         / f"{self._session_name}.cast"
     #     )
 
+    async def _exec_with_timeout(self, action: str, **kwargs: Any) -> ExecResult:
+        try:
+            return await self.environment.exec(**kwargs)
+        except TimeoutError as exc:
+            raise RuntimeError(f"Timed out {action}") from exc
+
+    async def _best_effort_exec(self, command: str, user: str | int | None) -> ExecResult:
+        try:
+            return await self.environment.exec(command=command, user=user, timeout_sec=self._PROBE_TIMEOUT_SEC)
+        except Exception:
+            self._logger.debug("Best-effort exec failed: %s", command, exc_info=True)
+            return ExecResult(return_code=1)
+
     async def _attempt_tmux_installation(self) -> None:
         """Install tmux and asciinema, bounded so a hung install cannot consume
         the agent-setup budget.
@@ -108,12 +134,13 @@ class TmuxSession:
         fails the whole trial. Cap the entire step at ``_TOOL_INSTALL_BUDGET_SEC``
         and, on expiry, proceed without recording rather than dying.
         """
+        budget = asyncio.timeout(self._TOOL_INSTALL_BUDGET_SEC)
         try:
-            await asyncio.wait_for(
-                self._install_recording_tools(),
-                timeout=self._TOOL_INSTALL_BUDGET_SEC,
-            )
-        except asyncio.TimeoutError:
+            async with budget:
+                await self._install_recording_tools()
+        except TimeoutError:
+            if not budget.expired():
+                raise
             self._logger.warning(
                 "Tool installation exceeded its %ss budget; proceeding without "
                 "guaranteed tmux/asciinema (session recording may be "
@@ -126,13 +153,15 @@ class TmuxSession:
         Install both tmux and asciinema in a single operation for efficiency.
         """
         # Check what's already installed
-        tmux_result = await self.environment.exec(command="tmux -V", user="root")
+        tmux_result = await self._exec_with_timeout(
+            "checking tmux installation", command="tmux -V", user="root", timeout_sec=self._PROBE_TIMEOUT_SEC
+        )
         tmux_installed = tmux_result.return_code == 0
 
         needs_asciinema = self._remote_asciinema_recording_path is not None
         if needs_asciinema:
-            asciinema_result = await self.environment.exec(
-                command="asciinema --version", user="root"
+            asciinema_result = await self._exec_with_timeout(
+                "checking asciinema installation", command="asciinema --version", user="root", timeout_sec=self._PROBE_TIMEOUT_SEC
             )
             asciinema_installed = asciinema_result.return_code == 0
         else:
@@ -176,23 +205,15 @@ class TmuxSession:
                     if result.return_code == 0:
                         # Verify installations
                         if not tmux_installed:
-                            verify_tmux = await self.environment.exec(
-                                command="tmux -V", user="root"
-                            )
+                            verify_tmux = await self._best_effort_exec("tmux -V", "root")
                             if verify_tmux.return_code != 0:
-                                self._logger.warning(
-                                    "tmux installation verification failed"
-                                )
+                                self._logger.warning("tmux installation verification failed")
                                 await self._build_tmux_from_source()
 
                         if needs_asciinema and not asciinema_installed:
-                            verify_asciinema = await self.environment.exec(
-                                command="asciinema --version", user="root"
-                            )
+                            verify_asciinema = await self._best_effort_exec("asciinema --version", "root")
                             if verify_asciinema.return_code != 0:
-                                self._logger.warning(
-                                    "asciinema installation verification failed"
-                                )
+                                self._logger.warning("asciinema installation verification failed")
                                 await self._install_asciinema_with_pip()
 
                         return
@@ -217,13 +238,12 @@ class TmuxSession:
         }
 
         # Check for OS release files
-        os_release_result = await self.environment.exec(
-            command="cat /etc/os-release 2>/dev/null || echo 'not found'",
-            user="root",
+        os_release_result = await self._best_effort_exec(
+            "cat /etc/os-release 2>/dev/null || echo 'not found'", "root"
         )
 
         # Check uname for system type
-        uname_result = await self.environment.exec(command="uname -s", user="root")
+        uname_result = await self._best_effort_exec("uname -s", "root")
 
         # Detect package managers by checking if they exist
         package_managers = [
@@ -238,8 +258,8 @@ class TmuxSession:
         ]
 
         for pm_name in package_managers:
-            check_result = await self.environment.exec(
-                command=f"which {pm_name} >/dev/null 2>&1", user="root"
+            check_result = await self._best_effort_exec(
+                f"which {pm_name} >/dev/null 2>&1", "root"
             )
             if check_result.return_code == 0:
                 system_info["package_manager"] = pm_name
@@ -340,7 +360,7 @@ class TmuxSession:
 
             # Verify installation
             verify_result = await self.environment.exec(
-                command="tmux -V || /usr/local/bin/tmux -V", user="root"
+                command="tmux -V || /usr/local/bin/tmux -V", user="root", timeout_sec=self._PROBE_TIMEOUT_SEC
             )
             if verify_result.return_code == 0:
                 self._logger.debug("tmux successfully built and installed from source")
@@ -385,7 +405,7 @@ class TmuxSession:
                 if result.return_code == 0:
                     # Verify installation
                     verify_result = await self.environment.exec(
-                        command="asciinema --version", user="root"
+                        command="asciinema --version", user="root", timeout_sec=self._PROBE_TIMEOUT_SEC
                     )
                     if verify_result.return_code == 0:
                         self._logger.debug("asciinema successfully installed using pip")
@@ -504,8 +524,8 @@ class TmuxSession:
 
     async def start(self) -> None:
         await self._attempt_tmux_installation()
-        start_session_result = await self.environment.exec(
-            command=self._tmux_start_session, user=self._user
+        start_session_result = await self._exec_with_timeout(
+            "starting tmux session", command=self._tmux_start_session, user=self._user, timeout_sec=self._SESSION_START_TIMEOUT_SEC
         )
         if start_session_result.return_code != 0:
             raise RuntimeError(
@@ -514,9 +534,7 @@ class TmuxSession:
 
         history_limit = 10_000_000
         command = f"tmux set-option -g history-limit {history_limit}"
-        set_history_result = await self.environment.exec(
-            command=command, user=self._user
-        )
+        set_history_result = await self._best_effort_exec(command, self._user)
         if set_history_result.return_code != 0:
             self._logger.debug(
                 "Failed to increase tmux history-limit: %s",
@@ -540,10 +558,16 @@ class TmuxSession:
             )
 
         if self._remote_asciinema_recording_path:
-            await self.environment.upload_file(
-                source_path=self._GET_ASCIINEMA_TIMESTAMP_SCRIPT_HOST_PATH,
-                target_path=str(self.GET_ASCIINEMA_TIMESTAMP_SCRIPT_CONTAINER_PATH),
-            )
+            try:
+                await asyncio.wait_for(
+                    self.environment.upload_file(
+                        source_path=self._GET_ASCIINEMA_TIMESTAMP_SCRIPT_HOST_PATH,
+                        target_path=str(self.GET_ASCIINEMA_TIMESTAMP_SCRIPT_CONTAINER_PATH),
+                    ),
+                    timeout=self._FILE_TRANSFER_TIMEOUT_SEC,
+                )
+            except TimeoutError as exc:
+                raise RuntimeError("Timed out uploading asciinema timestamp script") from exc
 
     async def stop(self) -> None:
         if self._remote_asciinema_recording_path:
@@ -563,10 +587,15 @@ class TmuxSession:
                     parents=True, exist_ok=True
                 )
                 # Ensure recording exists locally before merging markers
-                await self.environment.download_file(
-                    source_path=str(self._remote_asciinema_recording_path),
-                    target_path=self._local_asciinema_recording_path,
-                )
+                try:
+                    await asyncio.wait_for(
+                        self.environment.download_file(
+                            source_path=str(self._remote_asciinema_recording_path), target_path=self._local_asciinema_recording_path,
+                        ),
+                        timeout=self._FILE_TRANSFER_TIMEOUT_SEC,
+                    )
+                except TimeoutError as exc:
+                    raise RuntimeError("Timed out downloading asciinema recording") from exc
 
             # Merge markers into the recording
             if self._markers and self._local_asciinema_recording_path:
@@ -593,10 +622,18 @@ class TmuxSession:
 
     async def is_session_alive(self) -> bool:
         """Check if the tmux session is still alive."""
-        result = await self.environment.exec(
-            command="tmux has-session -t {}".format(self._session_name),
-            user=self._user,
-        )
+        try:
+            result = await self.environment.exec(
+                command=f"tmux has-session -t {self._session_name}", user=self._user, timeout_sec=self._PROBE_TIMEOUT_SEC
+            )
+        except Exception as exc:
+            if _is_exec_timeout_error(exc):
+                self._logger.warning("Timed out checking tmux session; assuming stopped")
+                return False
+            raise
+        if result.return_code == 124:
+            self._logger.warning("Timed out checking tmux session; assuming stopped")
+            return False
         return result.return_code == 0
 
     def _is_executing_command(self, key: str) -> bool:
@@ -658,6 +695,11 @@ class TmuxSession:
             result.stderr or ""
         )
 
+    async def _exec_send_keys(self, command: str, action: str) -> ExecResult:
+        return await self._exec_with_timeout(
+            f"sending {action} keys", command=command, user=self._user, timeout_sec=self._SEND_KEYS_TIMEOUT_SEC
+        )
+
     async def _paste_key(self, key: str, action: str) -> None:
         """Deliver *key* to the pane via a tmux paste buffer.
 
@@ -680,7 +722,7 @@ class TmuxSession:
         payload = base64.b64encode(key.encode("utf-8")).decode("ascii")
 
         async def _run(command: str) -> None:
-            result = await self.environment.exec(command=command, user=self._user)
+            result = await self._exec_send_keys(command, action)
             if result.return_code != 0:
                 raise self._send_keys_error(action, command, result)
 
@@ -696,11 +738,11 @@ class TmuxSession:
                 f"-t {shlex.quote(self._session_name)}"
             )
         finally:
-            await self.environment.exec(command=f"rm -f {quoted_path}", user=self._user)
+            await self._best_effort_exec(f"rm -f {quoted_path}", self._user)
 
     async def _send_single_key(self, key: str, action: str) -> None:
         command = self._send_keys_command([key])
-        result = await self.environment.exec(command=command, user=self._user)
+        result = await self._exec_send_keys(command, action)
         if result.return_code == 0:
             return
         if self._is_command_too_long_error(result):
@@ -713,7 +755,7 @@ class TmuxSession:
     async def _send_key_batches(self, keys: list[str], action: str) -> None:
         for batch in self._batch_keys_for_send(keys):
             command = self._send_keys_command(batch)
-            result = await self.environment.exec(command=command, user=self._user)
+            result = await self._exec_send_keys(command, action)
             if result.return_code == 0:
                 continue
             if self._is_command_too_long_error(result):
@@ -761,9 +803,15 @@ class TmuxSession:
 
         await self._send_keys_to_session(keys, action="blocking")
 
-        result = await self.environment.exec(
-            f"timeout {max_timeout_sec}s tmux wait done", user=self._user
-        )
+        wait_timeout_sec = max(1, math.ceil(max_timeout_sec)) + self._TMUX_WAIT_TIMEOUT_MARGIN_SEC
+        try:
+            result = await self.environment.exec(
+                f"timeout {max_timeout_sec}s tmux wait done", user=self._user, timeout_sec=wait_timeout_sec
+            )
+        except Exception as exc:
+            if _is_exec_timeout_error(exc):
+                raise TimeoutError(f"Command timed out after {max_timeout_sec} seconds") from exc
+            raise
         if result.return_code != 0:
             raise TimeoutError(f"Command timed out after {max_timeout_sec} seconds")
 
@@ -828,9 +876,11 @@ class TmuxSession:
             )
 
     async def capture_pane(self, capture_entire: bool = False) -> str:
-        result = await self.environment.exec(
-            self._tmux_capture_pane(capture_entire=capture_entire), user=self._user
+        result = await self._exec_with_timeout(
+            "capturing tmux pane", user=self._user, timeout_sec=self._CAPTURE_PANE_TIMEOUT_SEC, command=self._tmux_capture_pane(capture_entire=capture_entire)
         )
+        if result.return_code == 124:
+            raise RuntimeError("Timed out capturing tmux pane")
         return result.stdout or ""
 
     async def _get_visible_screen(self) -> str:
