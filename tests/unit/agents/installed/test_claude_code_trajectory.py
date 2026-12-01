@@ -1304,6 +1304,230 @@ class TestConvertEventsTurnBundling:
 
 
 class TestCostFallback:
+    @pytest.fixture(autouse=True)
+    def _no_ambient_redirect(self, monkeypatch):
+        for name in (
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_BASE",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+            "CLAUDE_FORCE_OAUTH",
+            "OPENROUTER_BASE_URL",
+            "OPENROUTER_API_BASE",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+    @pytest.mark.parametrize(
+        ("process_env", "settings_env", "expected_cost"),
+        [
+            ({}, {"ANTHROPIC_BASE_URL": "https://proxy.example.com"}, 1.15),
+            *[
+                (
+                    {
+                        "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+                        "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST": value,
+                    },
+                    {"ANTHROPIC_BASE_URL": "https://proxy.example.com"},
+                    1.15,
+                )
+                for value in ("0", "false", "FALSE", "no", "")
+            ],
+            (
+                {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
+                {"ANTHROPIC_BASE_URL": "https://proxy.example.com"},
+                1.15,
+            ),
+            (
+                {"ANTHROPIC_BASE_URL": "https://proxy.example.com"},
+                {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
+                1.25,
+            ),
+            (
+                {"ANTHROPIC_BASE_URL": "https://proxy.example.com"},
+                {"ANTHROPIC_BASE_URL": ""},
+                1.25,
+            ),
+            (
+                {"CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST": "1"},
+                {"ANTHROPIC_BASE_URL": "https://proxy.example.com"},
+                1.25,
+            ),
+            (
+                {},
+                {
+                    "ANTHROPIC_BASE_URL": "https://proxy.example.com",
+                    "CLAUDE_CODE_USE_BEDROCK": "1",
+                },
+                1.25,
+            ),
+            (
+                {"CLAUDE_CODE_USE_BEDROCK": "1"},
+                {
+                    "ANTHROPIC_BASE_URL": "https://proxy.example.com",
+                    "CLAUDE_CODE_USE_BEDROCK": "",
+                },
+                1.15,
+            ),
+            (
+                {"CLAUDE_CODE_USE_BEDROCK": "1"},
+                {
+                    "ANTHROPIC_BASE_URL": "https://proxy.example.com",
+                    "CLAUDE_CODE_USE_BEDROCK": "0",
+                },
+                1.15,
+            ),
+        ],
+    )
+    def test_settings_endpoint_cost_precedence(
+        self, temp_dir, monkeypatch, process_env, settings_env, expected_cost
+    ):
+        for name, value in process_env.items():
+            monkeypatch.setenv(name, value)
+        agent = ClaudeCode(
+            logs_dir=temp_dir,
+            model_name="claude-opus-4-6",
+            config={"env": settings_env},
+        )
+        session_dir = _write_session(
+            temp_dir,
+            [_make_assistant_event([{"type": "text", "text": "Done."}])],
+        )
+        (temp_dir / "claude-code.txt").write_text(
+            json.dumps({"type": "result", "total_cost_usd": 1.25}) + "\n"
+        )
+        monkeypatch.setattr("litellm.cost_per_token", lambda **kwargs: (0.9, 0.25))
+
+        trajectory = agent._convert_events_to_trajectory(session_dir)
+
+        assert trajectory is not None
+        assert trajectory.final_metrics is not None
+        assert trajectory.final_metrics.total_cost_usd == pytest.approx(expected_cost)
+
+    @pytest.mark.parametrize(
+        "base_url",
+        [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/",
+            "https://api.anthropic.com/v1",
+            "https://API.ANTHROPIC.COM:443/v1/",
+        ],
+    )
+    def test_explicit_anthropic_endpoint_keeps_cost_when_unpriceable(
+        self, temp_dir, monkeypatch, base_url
+    ):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", base_url)
+        agent = ClaudeCode(logs_dir=temp_dir, model_name="claude-opus-4-6")
+        session_dir = _write_session(
+            temp_dir,
+            [_make_assistant_event([{"type": "text", "text": "Done."}])],
+        )
+        (temp_dir / "claude-code.txt").write_text(
+            json.dumps({"type": "result", "total_cost_usd": 1.25}) + "\n"
+        )
+
+        def unknown_model(**kwargs):
+            raise ValueError("unknown model")
+
+        monkeypatch.setattr("litellm.cost_per_token", unknown_model)
+
+        trajectory = agent._convert_events_to_trajectory(session_dir)
+
+        assert trajectory is not None
+        assert trajectory.final_metrics is not None
+        assert trajectory.final_metrics.total_cost_usd == 1.25
+
+    @pytest.mark.parametrize(
+        ("bedrock_env", "expected_cost"),
+        [
+            ({}, 1.15),
+            ({"CLAUDE_CODE_USE_BEDROCK": "1"}, 32.000542),
+            ({"AWS_BEARER_TOKEN_BEDROCK": "test-token"}, 32.000542),
+        ],
+    )
+    def test_reported_cost_under_custom_base_url(
+        self, temp_dir, monkeypatch, bedrock_env, expected_cost
+    ):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://proxy.example.com")
+        for name, value in bedrock_env.items():
+            monkeypatch.setenv(name, value)
+        model = "claude-opus-4-6" if bedrock_env else "deepseek/deepseek-v4-flash"
+        agent = ClaudeCode(logs_dir=temp_dir, model_name=model)
+        session_dir = _write_session(
+            temp_dir,
+            [
+                _make_assistant_event(
+                    [{"type": "text", "text": "Done."}],
+                    model=model,
+                    msg_id="msg_done",
+                )
+            ],
+        )
+        (temp_dir / "claude-code.txt").write_text(
+            json.dumps({"type": "result", "total_cost_usd": 32.000542}) + "\n"
+        )
+        monkeypatch.setattr("litellm.cost_per_token", lambda **kwargs: (0.9, 0.25))
+
+        trajectory = agent._convert_events_to_trajectory(session_dir)
+
+        assert trajectory is not None
+        assert trajectory.final_metrics is not None
+        assert trajectory.final_metrics.total_cost_usd == pytest.approx(expected_cost)
+        if not bedrock_env:
+            assert trajectory.final_metrics.extra == {"cost_source": "litellm_estimate"}
+        else:
+            assert trajectory.final_metrics.extra is None
+
+    @pytest.mark.parametrize("priceable", [True, False])
+    def test_default_openrouter_endpoint_uses_step_costs(
+        self, temp_dir, monkeypatch, priceable
+    ):
+        step_model = "deepseek/deepseek-v4.1-flash-1017"
+        agent = ClaudeCode(
+            logs_dir=temp_dir,
+            model_name=f"openrouter/{step_model}:nitro",
+            extra_env={"OPENROUTER_API_KEY": "test-token"},
+        )
+        assert (
+            agent._resolve_auth_env()["ANTHROPIC_BASE_URL"]
+            == "https://openrouter.ai/api"
+        )
+        assert agent._should_use_cli_reported_cost() is False
+        session_dir = _write_session(
+            temp_dir,
+            [
+                _make_assistant_event(
+                    [{"type": "text", "text": "Done."}],
+                    model=step_model,
+                    msg_id="msg_done",
+                )
+            ],
+        )
+        (temp_dir / "claude-code.txt").write_text(
+            json.dumps({"type": "result", "total_cost_usd": 32.000542}) + "\n"
+        )
+        calls = []
+
+        def cost_per_token(*, model, **kwargs):
+            calls.append(model)
+            if not priceable:
+                raise ValueError(f"unknown model: {model}")
+            return 0.9, 0.25
+
+        monkeypatch.setattr("litellm.cost_per_token", cost_per_token)
+
+        trajectory = agent._convert_events_to_trajectory(session_dir)
+
+        assert calls == [step_model]
+        assert trajectory is not None
+        assert trajectory.final_metrics is not None
+        if priceable:
+            assert trajectory.final_metrics.total_cost_usd == pytest.approx(1.15)
+            assert trajectory.final_metrics.extra == {"cost_source": "litellm_estimate"}
+        else:
+            assert trajectory.final_metrics.total_cost_usd is None
+            assert trajectory.final_metrics.extra is None
+
     def test_missing_result_event_estimates_cost_per_resolved_model(
         self, temp_dir, monkeypatch
     ):
@@ -1375,7 +1599,7 @@ class TestCostFallback:
             },
         ]
 
-    def test_reported_cost_remains_authoritative(self, temp_dir, monkeypatch):
+    def test_reported_cost_is_preferred_without_redirect(self, temp_dir, monkeypatch):
         agent = ClaudeCode(logs_dir=temp_dir, model_name=None)
         session_dir = _write_session(
             temp_dir,
@@ -1404,7 +1628,15 @@ class TestCostFallback:
         assert agent_step.metrics.cost_usd == 1.5
         assert agent_step.metrics.extra == {"cost_source": "litellm_estimate"}
 
-    def test_unpriceable_step_leaves_cost_unknown(self, temp_dir, monkeypatch):
+    @pytest.mark.parametrize("redirected", [False, True])
+    def test_unpriceable_step_leaves_cost_unknown(
+        self, temp_dir, monkeypatch, redirected
+    ):
+        if redirected:
+            monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://proxy.example.com")
+            (temp_dir / "claude-code.txt").write_text(
+                json.dumps({"type": "result", "total_cost_usd": 32.000542}) + "\n"
+            )
         agent = ClaudeCode(logs_dir=temp_dir, model_name=None)
         session_dir = _write_session(
             temp_dir,
