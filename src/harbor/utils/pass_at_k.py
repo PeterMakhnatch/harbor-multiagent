@@ -1,38 +1,122 @@
 from collections import defaultdict
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 
 from harbor.models.job.result import JobStats
 from harbor.models.trial.result import TrialResult
 
 
+@dataclass(frozen=True, slots=True)
+class RosterReliability:
+    eval_key: str
+    pass_at_k: dict[int, float]
+    pass_pow_k: dict[int, float]
+    n_tasks: int
+    min_trials_per_task: int
+
+
+@dataclass(slots=True)
+class _TaskCounts:
+    n_trials: int = 0
+    n_successes: int = 0
+
+
+def _format_agent_evals_key(trial_result: TrialResult) -> str:
+    agent = trial_result.agent_info
+    return JobStats.format_agent_evals_key(
+        agent.name,
+        agent.model_info.name if agent.model_info else None,
+        trial_result.source or "adhoc",
+    )
+
+
+def format_roster_evals_key(trial_result: TrialResult) -> str:
+    if not trial_result.seat_results:
+        return _format_agent_evals_key(trial_result)
+
+    roles = []
+    for seat in sorted(trial_result.seat_results, key=lambda seat: seat.seat):
+        agent = seat.agent_info
+        agent_name = agent.name if agent else "unknown"
+        model_name = agent.model_info.name if agent and agent.model_info else "-"
+        roles.append(f"{seat.seat}={agent_name}@{model_name}")
+    return f"{','.join(roles)}@{trial_result.source or 'adhoc'}"
+
+
 def compute_pass_at_k_by_evals(
     trial_results: list[TrialResult],
 ) -> dict[str, dict[int, float]]:
-    eval_groups: defaultdict[str, list[TrialResult]] = defaultdict(list)
+    return _compute_metric_by_groups(
+        trial_results, _format_agent_evals_key, _pass_at_k_for_task
+    )
 
-    for trial_result in trial_results:
-        evals_key = JobStats.format_agent_evals_key(
-            trial_result.agent_info.name,
-            (
-                trial_result.agent_info.model_info.name
-                if trial_result.agent_info.model_info
-                else None
-            ),
-            trial_result.source or "adhoc",
+
+def compute_pass_pow_k_by_evals(
+    trial_results: list[TrialResult],
+) -> dict[str, dict[int, float]]:
+    return _compute_metric_by_groups(
+        trial_results, _format_agent_evals_key, _pass_pow_k_for_task
+    )
+
+
+def compute_reliability_by_roster(
+    trial_results: list[TrialResult],
+) -> dict[str, RosterReliability]:
+    reliability = {}
+    for eval_key, task_counts, min_trials_per_task, k_values in _eligible_groups(
+        trial_results, format_roster_evals_key
+    ):
+        pass_at_k = _compute_metric(task_counts, k_values, _pass_at_k_for_task)
+        pass_pow_k = _compute_metric(task_counts, k_values, _pass_pow_k_for_task)
+        for k in k_values:
+            if not (
+                -1e-12 <= pass_pow_k[k] <= pass_at_k[k] + 1e-12
+                and pass_at_k[k] <= 1.0 + 1e-12
+            ):
+                raise AssertionError(
+                    f"Invalid roster reliability for {eval_key}, k={k}: "
+                    f"pass^k={pass_pow_k[k]}, pass@k={pass_at_k[k]}"
+                )
+        reliability[eval_key] = RosterReliability(
+            eval_key=eval_key,
+            pass_at_k=pass_at_k,
+            pass_pow_k=pass_pow_k,
+            n_tasks=len(task_counts),
+            min_trials_per_task=min_trials_per_task,
         )
-        eval_groups[evals_key].append(trial_result)
-
-    return {
-        evals_key: pass_at_k
-        for evals_key, trials in eval_groups.items()
-        if (pass_at_k := _compute_pass_at_k_for_trials(trials))
-    }
+    return reliability
 
 
 def _compute_pass_at_k_for_trials(trial_results: list[TrialResult]) -> dict[int, float]:
-    task_successes: defaultdict[str, list[int]] = defaultdict(list)
+    return _compute_metric_by_groups(
+        trial_results, lambda _: "", _pass_at_k_for_task
+    ).get("", {})
 
+
+def _compute_metric_by_groups(
+    trial_results: list[TrialResult],
+    format_key: Callable[[TrialResult], str],
+    metric: Callable[[int, int, int], float],
+) -> dict[str, dict[int, float]]:
+    return {
+        eval_key: _compute_metric(task_counts, k_values, metric)
+        for eval_key, task_counts, _, k_values in _eligible_groups(
+            trial_results, format_key
+        )
+    }
+
+
+def _eligible_groups(
+    trial_results: list[TrialResult],
+    format_key: Callable[[TrialResult], str],
+) -> Iterator[tuple[str, dict[str, _TaskCounts], int, list[int]]]:
+    groups: defaultdict[str, defaultdict[str, _TaskCounts] | None] = defaultdict(
+        lambda: defaultdict(_TaskCounts)
+    )
     for trial_result in trial_results:
-        if not trial_result.reward_valid:
+        eval_key = format_key(trial_result)
+        task_counts = groups[eval_key]
+        if task_counts is None or not trial_result.reward_valid:
             continue
         rewards = (
             trial_result.verifier_result.rewards
@@ -42,28 +126,41 @@ def _compute_pass_at_k_for_trials(trial_results: list[TrialResult]) -> dict[int,
         if rewards is None:
             continue
         if len(rewards) != 1:
-            return {}
+            groups[eval_key] = None
+            continue
 
         reward_value = next(iter(rewards.values()))
-        if not isinstance(reward_value, int | float):
-            return {}
-        if reward_value not in (0, 1):
-            return {}
+        if (
+            isinstance(reward_value, bool)
+            or not isinstance(reward_value, int | float)
+            or reward_value not in (0, 1)
+        ):
+            groups[eval_key] = None
+            continue
 
-        task_successes[trial_result.task_name].append(int(reward_value))
+        counts = task_counts[trial_result.task_name]
+        counts.n_trials += 1
+        counts.n_successes += int(reward_value)
 
-    if not task_successes:
-        return {}
+    for eval_key, task_counts in groups.items():
+        if not task_counts:
+            continue
+        min_trials_per_task = min(counts.n_trials for counts in task_counts.values())
+        if k_values := _eligible_k_values(min_trials_per_task):
+            yield eval_key, task_counts, min_trials_per_task, k_values
 
-    min_trials_per_task = min(len(successes) for successes in task_successes.values())
-    k_values = _eligible_k_values(min_trials_per_task)
 
+def _compute_metric(
+    task_counts: dict[str, _TaskCounts],
+    k_values: list[int],
+    metric: Callable[[int, int, int], float],
+) -> dict[int, float]:
     return {
         k: sum(
-            _pass_at_k_for_task(len(successes), sum(successes), k)
-            for successes in task_successes.values()
+            metric(counts.n_trials, counts.n_successes, k)
+            for counts in task_counts.values()
         )
-        / len(task_successes)
+        / len(task_counts)
         for k in k_values
     }
 
@@ -92,3 +189,17 @@ def _pass_at_k_for_task(n: int, c: int, k: int) -> float:
     for i in range(k):
         product *= (n - c - i) / (n - i)
     return 1.0 - product
+
+
+def _pass_pow_k_for_task(n: int, c: int, k: int) -> float:
+    if k <= 0 or k > n:
+        raise ValueError(f"k must be between 1 and n={n}, got {k}")
+    if c < k:
+        return 0.0
+    if c == n:
+        return 1.0
+
+    product = 1.0
+    for i in range(k):
+        product *= (c - i) / (n - i)
+    return product
