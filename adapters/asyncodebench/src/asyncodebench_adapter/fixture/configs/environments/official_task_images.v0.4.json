@@ -1,0 +1,1 @@
+{"records": [{"task_id": "asyncodebench:cachetools", "image": "docker.io/wentingzhao/cachetools:v0", "digest": "sha256:704f2e901689cc0693b02046a0577eb6c7e824edeb0ef032a0894bcecd9f3e8d"}]}
