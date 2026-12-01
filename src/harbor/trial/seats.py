@@ -13,6 +13,8 @@ container still up.
 import asyncio
 import contextlib
 import logging
+import random
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, override
@@ -33,12 +35,22 @@ from harbor.models.trial.config import AgentConfig, Participant, TrialConfig
 from harbor.models.trial.paths import TrialPaths
 from harbor.models.trial.result import ExceptionInfo, SeatResult, TimingInfo
 from harbor.tasks.client import TaskDownloadResult
-from harbor.trial.errors import AgentSetupTimeoutError, AgentTimeoutError
+from harbor.trial.errors import (
+    AgentSetupTimeoutError,
+    AgentTimeoutError,
+    EnvironmentStartTimeoutError,
+)
 from harbor.trial.hooks import TrialEvent
 from harbor.trial.network_policy import resolve_trial_network_plan
 from harbor.trial.single_step import SingleStepTrial
 from harbor.trial.sync_trajectory import sync_trajectory
 from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
+
+_EXIT_CODE = re.compile(r"\b(?:Command failed \(exit|exited with code) (\d+)")
+
+
+def _semaphore(limit: int | None) -> asyncio.Semaphore | None:
+    return None if limit is None else asyncio.Semaphore(limit)
 
 
 @dataclass
@@ -217,12 +229,8 @@ class SeatsTrial(SingleStepTrial):
         self.result.agent_setup = setup
         try:
             await self.agent_environment.run_healthcheck()
-            await self.agent_environment.wait_for_services(
-                [seat.name for seat in self.seats]
-            )
-            async with _seat_tasks() as group:
-                for seat in self.seats:
-                    group.create_task(self._setup_seat(seat))
+            await self._wait_for_seat_services()
+            await self._setup_seats()
         finally:
             setup.finished_at = self._now()
             self._write_stream_handle()
@@ -230,9 +238,61 @@ class SeatsTrial(SingleStepTrial):
             seat.result.agent_info = seat.agent.to_agent_info()
         self.result.agent_info = self.agent.to_agent_info()
 
-    async def _setup_seat(self, seat: Seat) -> None:
+    async def _wait_for_seat_services(self) -> None:
+        """Wait for the seats' services a batch at a time, so one Compose call
+        never waits on every seat of a large task, all under one timeout."""
+        scale = self.config.seat_scale
+        names = [seat.name for seat in self.seats]
+        timeout_sec = scale.readiness_timeout_sec or self._environment_build_timeout_sec
+        batch: list[str] = []
+        scope = asyncio.timeout(timeout_sec)
+        try:
+            async with scope:
+                for start in range(0, len(names), scale.readiness_batch_size):
+                    batch = names[start : start + scale.readiness_batch_size]
+                    await self.agent_environment.wait_for_services(batch)
+        except TimeoutError as exc:
+            if not scope.expired():
+                raise
+            raise EnvironmentStartTimeoutError(
+                f"Seat services {batch} were not ready after {timeout_sec} seconds"
+            ) from exc
+
+    def _seat_startup_delay(
+        self, seat: Seat, index: int, *, concurrency: int | None
+    ) -> float:
+        """Seconds before a seat starts: its place times the stagger, unless it
+        waits on a free slot anyway, plus a jitter this trial always repeats."""
+        scale = self.config.seat_scale
+        delay = 0.0
+        if concurrency is None or index < concurrency:
+            delay = index * scale.startup_stagger_sec
+        if scale.startup_jitter_sec > 0:
+            jitter = random.Random(f"{self._id}:{seat.name}")
+            delay += jitter.uniform(0.0, scale.startup_jitter_sec)
+        return delay
+
+    async def _setup_seats(self) -> None:
+        semaphore = _semaphore(self.config.seat_scale.max_concurrent_setup)
+        async with _seat_tasks() as group:
+            for index, seat in enumerate(self.seats):
+                group.create_task(
+                    self._setup_seat(seat, index=index, semaphore=semaphore)
+                )
+
+    async def _setup_seat(
+        self, seat: Seat, *, index: int = 0, semaphore: asyncio.Semaphore | None = None
+    ) -> None:
         """Mirrors Trial._setup_agent for one seat, recording a failure on the
         seat as well as failing the trial."""
+        delay_sec = self._seat_startup_delay(
+            seat, index, concurrency=self.config.seat_scale.max_concurrent_setup
+        )
+        if delay_sec > 0:
+            await asyncio.sleep(delay_sec)
+        # The setup timeout starts with the slot, so waiting in line never uses it.
+        if semaphore is not None:
+            await semaphore.acquire()
         setup = TimingInfo(started_at=self._now())
         seat.result.agent_setup = setup
         try:
@@ -251,6 +311,8 @@ class SeatsTrial(SingleStepTrial):
             raise
         finally:
             setup.finished_at = self._now()
+            if semaphore is not None:
+                semaphore.release()
 
     async def _install_seat(self, seat: Seat) -> None:
         """Set the seat's Compose user as its default_user, so agents' file
@@ -312,9 +374,7 @@ class SeatsTrial(SingleStepTrial):
         error is recorded on the seat and does not stop the others; the trial
         then grades by its error policy, as a single-agent trial does."""
         timeout_sec = self._agent_timeout_sec
-        tasks = {
-            seat.name: asyncio.create_task(self._play_seat(seat)) for seat in self.seats
-        }
+        tasks = self._start_play_tasks()
         try:
             under_test = [tasks[seat.name] for seat in self.seats if seat.under_test]
             _, pending = await asyncio.wait(under_test, timeout=timeout_sec)
@@ -366,16 +426,21 @@ class SeatsTrial(SingleStepTrial):
         """Mirrors Trial._sync_agent_output for every seat, under test or not."""
         if self._are_agent_logs_downloaded:
             return
+        semaphore = _semaphore(self.config.seat_scale.max_concurrent_collect)
         async with _seat_tasks() as group:
             for seat in self.seats:
-                group.create_task(self._collect_seat(seat))
+                group.create_task(self._collect_seat(seat, semaphore=semaphore))
         self._are_agent_logs_downloaded = True
 
-    async def _collect_seat(self, seat: Seat) -> None:
+    async def _collect_seat(
+        self, seat: Seat, *, semaphore: asyncio.Semaphore | None = None
+    ) -> None:
         """Mirrors Trial._download_role_logs into trial/seats/<seat>/agent,
         then the trajectory and usage from Trial._sync_agent_output."""
         source_dir = self.agent_env_paths.agent_dir.as_posix()
         participant = seat.participant
+        if semaphore is not None:
+            await semaphore.acquire()
         try:
             if participant.include_logs or participant.exclude_logs:
                 await seat.environment.download_dir_filtered(
@@ -393,15 +458,66 @@ class SeatsTrial(SingleStepTrial):
                 f"Failed to download logs to {seat.paths.agent_dir}: {e}",
                 exc_info=True,
             )
+        finally:
+            if semaphore is not None:
+                semaphore.release()
+        self._ensure_seat_exit_code_file(seat)
         context = seat.result.agent_result
         if context is None:
             return
         if context.is_empty():
             seat.agent.populate_context_post_run(context)
         if context.model_usage is None:
-            context.model_usage = load_model_usage_from_trajectory(
-                seat.agent.logs_dir / "trajectory.json"
+            context.model_usage = await asyncio.to_thread(
+                load_model_usage_from_trajectory,
+                seat.agent.logs_dir / "trajectory.json",
             )
+
+    def _start_play_tasks(self) -> dict[str, asyncio.Task[None]]:
+        """One task per seat. With max_concurrent_play set, that many seats
+        play at a time and the rest wait their turn inside the agent timeout."""
+        semaphore = _semaphore(self.config.seat_scale.max_concurrent_play)
+        return {
+            seat.name: asyncio.create_task(
+                self._run_play_seat(seat, index=index, semaphore=semaphore)
+            )
+            for index, seat in enumerate(self.seats)
+        }
+
+    async def _run_play_seat(
+        self, seat: Seat, *, index: int, semaphore: asyncio.Semaphore | None
+    ) -> None:
+        delay_sec = self._seat_startup_delay(
+            seat, index, concurrency=self.config.seat_scale.max_concurrent_play
+        )
+        if delay_sec > 0:
+            await asyncio.sleep(delay_sec)
+        async with semaphore or contextlib.nullcontext():
+            await self._play_seat(seat)
+
+    def _ensure_seat_exit_code_file(self, seat: Seat) -> None:
+        """Write the seat's exit code as a bare integer, as the oracle agent
+        does, unless the agent left a file or a symlink there."""
+        path = seat.paths.agent_dir / "exit-code.txt"
+        code = self._resolve_seat_exit_code(seat)
+        if code is None or path.exists() or path.is_symlink():
+            return
+        path.write_text(str(code))
+
+    def _resolve_seat_exit_code(self, seat: Seat) -> int | None:
+        """0 for a clean end, 124 for the agent timeout, 143 for a seat the
+        trial stopped, the code an agent's error names, else 1. None for a
+        seat that never started and has no error."""
+        info = seat.result.exception_info
+        kind = None if info is None else info.exception_type
+        if kind == AgentTimeoutError.__name__:
+            return 124
+        if seat.stopped or kind == asyncio.CancelledError.__name__:
+            return 143
+        if info is None:
+            return None if seat.result.agent_execution is None else 0
+        parsed = _EXIT_CODE.search(info.exception_message)
+        return int(parsed.group(1)) if parsed else 1
 
     def _record_seat_errors(self) -> None:
         """Put a seat's error on the trial, as SingleStepTrial._run_agent
