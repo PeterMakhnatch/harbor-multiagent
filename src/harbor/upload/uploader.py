@@ -87,6 +87,7 @@ _TRIAL_ARCHIVE_INCLUDES: tuple[str, ...] = (
     "result.json",
     "analysis.md",
     "agent",
+    "seats",
     "user-agent",
     "user-agent-inputs",
     "verifier",
@@ -670,6 +671,19 @@ class Uploader:
                         "trajectory.json", traj_file, "trajectory", optional=True
                     )
                 )
+            seats_dir = trial_dir / "seats"
+            if seats_dir.is_dir():
+                for seat_dir in sorted(seats_dir.iterdir()):
+                    seat_traj = seat_dir / "agent" / "trajectory.json"
+                    if seat_dir.is_dir() and seat_traj.is_file():
+                        files.append(
+                            UploadFile(
+                                f"seats/{seat_dir.name}/agent/trajectory.json",
+                                seat_traj,
+                                "trajectory",
+                                optional=True,
+                            )
+                        )
             await self._upload_artifacts(
                 kind="trial",
                 resource_id=trial_result.id,

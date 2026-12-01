@@ -34,6 +34,7 @@ Schema of exported rows (per episode):
     - tool_definitions: Optional[list] # tool definitions available to the agent
     - instruction: Optional[str] # task description (included when requested)
     - verifier_output: Optional[str] # concatenated verifier stdout/stderr (optional)
+    - seat: Optional[str]       # seat name (multi-seat trials only)
 
 Notes and options:
     - Only trials that contain agent/trajectory.json are discovered.
@@ -186,10 +187,15 @@ def convert_openai_to_sharegpt(
 # --------------------
 
 
+def _has_seat_agent_dirs(p: Path) -> bool:
+    seats = p / "seats"
+    return seats.is_dir() and any((d / "agent").exists() for d in seats.iterdir())
+
+
 def is_trial_dir(p: Path) -> bool:
     """Heuristic: a trial directory has an agent directory with episodes."""
     agent = p / "agent"
-    return agent.exists()
+    return agent.exists() or _has_seat_agent_dirs(p)
 
 
 def iter_trial_dirs(root: Path, recursive: bool = True) -> Iterator[Path]:
@@ -204,14 +210,23 @@ def iter_trial_dirs(root: Path, recursive: bool = True) -> Iterator[Path]:
         return
     if not recursive:
         return
-    for p in root.rglob("*"):
-        if p.is_dir() and is_trial_dir(p):
+    stack = [root]
+    while stack:
+        p = stack.pop()
+        if is_trial_dir(p):
             yield p
+        elif p is root or not p.is_symlink():
+            stack.extend(sorted(p.glob("*/"), reverse=True))
 
 
 # --------------------
 # Extraction logic
 # --------------------
+
+
+def _by_seat(entries: Any) -> dict[Any, dict[str, Any]]:
+    entries = entries if isinstance(entries, list) else []
+    return {e.get("seat"): e for e in entries if isinstance(e, dict)}
 
 
 def _normalize_run_metadata(raw: dict[str, Any]) -> dict[str, Any]:
@@ -225,9 +240,15 @@ def _normalize_run_metadata(raw: dict[str, Any]) -> dict[str, Any]:
         return value if isinstance(value, dict) else {}
 
     config = _as_dict(raw.get("config"))
+    participants = _by_seat(config.get("participants"))
+    seat_results = _by_seat(raw.get("seat_results"))
+    is_seat_run = bool(participants or seat_results)
 
     agent_cfg: dict[str, Any] = {}
-    if isinstance(config.get("agent"), dict):
+    if is_seat_run:
+        seat = next((s for s, r in seat_results.items() if r.get("under_test")), None)
+        agent_cfg = participants.get(seat) or next(iter(participants.values()), {})
+    elif isinstance(config.get("agent"), dict):
         agent_cfg = config["agent"]
     elif isinstance(config.get("agents"), list) and config["agents"]:
         first_agent = config["agents"][0]
@@ -238,7 +259,8 @@ def _normalize_run_metadata(raw: dict[str, Any]) -> dict[str, Any]:
     model_info = _as_dict(agent_info.get("model_info"))
 
     agent_name = (
-        agent_cfg.get("name")
+        (is_seat_run and agent_info.get("name"))
+        or agent_cfg.get("name")
         or agent_info.get("name")
         or config.get("agent_name")
         or raw.get("agent_name")
@@ -291,6 +313,19 @@ def _normalize_run_metadata(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _seat_run_metadata(run_meta: dict[str, Any], seat_name: str) -> dict[str, Any]:
+    raw = run_meta.get("raw_metadata") or {}
+    cfg = _by_seat((raw.get("config") or {}).get("participants")).get(seat_name, {})
+    info = _by_seat(raw.get("seat_results")).get(seat_name, {}).get("agent_info") or {}
+    model = info.get("model_info") or {}
+    seat_meta = {
+        "agent_name": info.get("name") or cfg.get("name"),
+        "model_name": model.get("name") or cfg.get("model_name"),
+        "model_provider": model.get("provider"),
+    }
+    return {**run_meta, **{key: value for key, value in seat_meta.items() if value}}
+
+
 def _find_result_json(trial_dir: Path) -> Path | None:
     """Search upwards from a trial directory for result.json."""
     cur = trial_dir
@@ -334,7 +369,10 @@ def _load_job_result_data(trial_dir: Path) -> dict[str, Any] | None:
 
 def _extract_instruction(trial_dir: Path, agent_name: str) -> Optional[str]:
     """Return the initial instruction text extracted from the main trajectory."""
-    agent_dir = trial_dir / "agent"
+    return _extract_instruction_from_dir(trial_dir / "agent")
+
+
+def _extract_instruction_from_dir(agent_dir: Path) -> Optional[str]:
     if not agent_dir.exists():
         return None
 
@@ -777,19 +815,51 @@ def collect_conversations_from_trial(
     Returns:
         List of conversation dicts
     """
+    targets = list(_iter_agent_dirs(trial_dir, run_meta))
+    targets = [t for t in targets if (t[0] / "trajectory.json").exists()] or targets[:1]
+    rows: list[dict[str, Any]] = []
+    for target in targets:
+        rows += _collect_agent_dir_conversations(
+            trial_dir,
+            target,
+            episodes,
+            verbose,
+            include_instruction,
+            include_verifier_output,
+            embed_tools_in_conversation,
+        )
+    return rows
+
+
+def _iter_agent_dirs(
+    trial_dir: Path, run_meta: dict[str, Any]
+) -> Iterator[tuple[Path, str | None, dict[str, Any]]]:
+    yield trial_dir / "agent", None, run_meta
+    seats_dir = trial_dir / "seats"
+    for d in sorted(seats_dir.iterdir()) if seats_dir.is_dir() else ():
+        if (d / "agent").is_dir():
+            yield d / "agent", d.name, _seat_run_metadata(run_meta, d.name)
+
+
+def _collect_agent_dir_conversations(
+    trial_dir: Path,
+    target: tuple[Path, str | None, dict[str, Any]],
+    episodes: str,
+    verbose: bool,
+    include_instruction: bool,
+    include_verifier_output: bool,
+    embed_tools_in_conversation: bool,
+) -> list[dict[str, Any]]:
+    agent_dir, seat, run_meta = target
     task_name = run_meta["task_name"]
     trial_name = run_meta["trial_name"]
     result_value = _extract_trial_result_value(trial_dir, trial_name)
     instruction_text = (
-        _extract_instruction(trial_dir, run_meta["agent_name"])
-        if include_instruction
-        else None
+        _extract_instruction_from_dir(agent_dir) if include_instruction else None
     )
     verifier_output = (
         _read_verifier_output(trial_dir) if include_verifier_output else None
     )
-
-    agent_dir = trial_dir / "agent"
 
     # Build trajectory processing order
     # Only include main trajectory and continuation trajectories
@@ -808,6 +878,7 @@ def collect_conversations_from_trial(
     # Follow continuation chain using continued_trajectory_ref from each trajectory
     # (Subagent trajectories are NOT added here - they go to separate trace files)
     current_traj_path = main_traj
+    seen_paths = {main_traj.resolve()}
     while True:
         try:
             trajectory_data = json.loads(current_traj_path.read_text())
@@ -821,6 +892,8 @@ def collect_conversations_from_trial(
 
         # Resolve the continuation path relative to the agent directory
         next_traj_path = agent_dir / continued_ref
+        if next_traj_path.resolve() in seen_paths:
+            break
         if not next_traj_path.exists():
             if verbose:
                 print(
@@ -828,6 +901,7 @@ def collect_conversations_from_trial(
                 )
             break
 
+        seen_paths.add(next_traj_path.resolve())
         trajectory_order.append(next_traj_path)
         current_traj_path = next_traj_path
 
@@ -872,6 +946,8 @@ def collect_conversations_from_trial(
             conv["instruction"] = instruction_text
         if include_verifier_output:
             conv["verifier_output"] = verifier_output
+        if seat is not None:
+            conv["seat"] = seat
 
     if verbose:
         traj_count = len(trajectory_order)
@@ -1046,14 +1122,8 @@ def collect_subagent_traces(
     Returns:
         Dictionary mapping subagent trajectory types to lists of conversation dicts
     """
-    agent_dir = trial_dir / "agent"
     subagent_traces: dict[str, list[dict[str, Any]]] = {}
     result_value = _extract_trial_result_value(trial_dir, run_meta["trial_name"])
-    instruction_text = (
-        _extract_instruction(trial_dir, run_meta["agent_name"])
-        if include_instruction
-        else None
-    )
     verifier_output = (
         _read_verifier_output(trial_dir) if include_verifier_output else None
     )
@@ -1061,7 +1131,8 @@ def collect_subagent_traces(
     # Find all subagent trajectory files
     # They follow the pattern: trajectory.*.json (but not trajectory.cont-*.json)
     subagent_files = []
-    for traj_file in sorted(agent_dir.glob("trajectory.*.json")):
+    dirs = {d: (seat, meta) for d, seat, meta in _iter_agent_dirs(trial_dir, run_meta)}
+    for traj_file in (f for d in dirs for f in sorted(d.glob("trajectory.*.json"))):
         # Skip continuation files
         if ".cont-" in traj_file.name:
             continue
@@ -1072,6 +1143,7 @@ def collect_subagent_traces(
 
     # Extract a single complete conversation from each subagent trajectory
     for traj_file in subagent_files:
+        seat, run_meta = dirs[traj_file.parent]
         # Extract the subagent type from the filename (e.g., "summarization-1-summary")
         # Filename format: trajectory.summarization-1-summary.json
         filename = traj_file.name
@@ -1094,11 +1166,13 @@ def collect_subagent_traces(
         conv["trial_name"] = run_meta["trial_name"]
         conv["result"] = result_value
         if include_instruction:
-            conv["instruction"] = instruction_text
+            conv["instruction"] = _extract_instruction_from_dir(traj_file.parent)
         if include_verifier_output:
             conv["verifier_output"] = verifier_output
+        if seat is not None:
+            conv["seat"] = seat
 
-        subagent_traces[subagent_type] = [conv]
+        subagent_traces.setdefault(subagent_type, []).append(conv)
 
         if verbose:
             print(
@@ -1128,7 +1202,31 @@ def _require_hf_datasets():
 
 def rows_to_dataset(rows: list[dict[str, Any]]) -> "Dataset":
     Dataset, _ = _require_hf_datasets()
+    if any("seat" in row for row in rows):
+        rows = [{**row, "seat": row.get("seat")} for row in rows]
     return Dataset.from_list(rows)
+
+
+def _concatenate_trace_chunks(chunks: list["Dataset"]) -> "Dataset":
+    _, concatenate_datasets = _require_hf_datasets()
+    if any("seat" in ds.column_names for ds in chunks):
+        chunks = [
+            ds if "seat" in ds.column_names else ds.add_column("seat", [None] * len(ds))
+            for ds in chunks
+        ]
+    return concatenate_datasets(chunks)
+
+
+def _assert_atif_supported(agent_name: str) -> None:
+    agent_enum = AgentName(agent_name)
+    try:
+        agent_class = AgentFactory.get_agent_class(agent_enum)
+    except ValueError:
+        agent_class = None
+    if agent_class is None or not agent_class.capabilities.atif:
+        raise NotImplementedError(
+            f"{agent_name} does not support Harbor's trajectory format (ATIF), cannot export traces"
+        )
 
 
 def push_dataset(dataset: "Dataset", repo_id: str, token: Optional[str] = None) -> None:
@@ -1235,18 +1333,19 @@ def export_traces(
                 if verbose:
                     print(f"[traces] Skipping {trial_dir.name}: {exc}")
                 continue
-            agent_name = run_meta["agent_name"]
 
             # Check if agent supports ATIF trajectory format
-            agent_enum = AgentName(agent_name)
-            try:
-                agent_class = AgentFactory.get_agent_class(agent_enum)
-            except ValueError:
-                agent_class = None
-            if agent_class is None or not agent_class.capabilities.atif:
-                raise NotImplementedError(
-                    f"{agent_name} does not support Harbor's trajectory format (ATIF), cannot export traces"
-                )
+            targets = list(_iter_agent_dirs(trial_dir, run_meta))
+            failures: list[Exception] = []
+            for agent_dir, _, meta in targets:
+                try:
+                    _assert_atif_supported(meta["agent_name"])
+                except (NotImplementedError, ValueError) as exc:
+                    if (agent_dir / "trajectory.json").exists():
+                        raise
+                    failures.append(exc)
+            if len(failures) == len(targets):
+                raise failures[0]
 
             # Optional trial-level success/failure filter based on result.json
             if success_filter in ("success", "failure"):
@@ -1343,8 +1442,7 @@ def export_traces(
     if len(main_chunks) == 1:
         main_ds = main_chunks[0]
     elif len(main_chunks) > 1:
-        _, concatenate_datasets = _require_hf_datasets()
-        main_ds = concatenate_datasets(main_chunks)
+        main_ds = _concatenate_trace_chunks(main_chunks)
     else:
         main_ds = rows_to_dataset([])
 
@@ -1375,8 +1473,7 @@ def export_traces(
         if len(chunks) == 1:
             subagent_ds = chunks[0]
         else:
-            _, concatenate_datasets = _require_hf_datasets()
-            subagent_ds = concatenate_datasets(chunks)
+            subagent_ds = _concatenate_trace_chunks(chunks)
         subagent_datasets[subagent_type] = subagent_ds
 
         if verbose:
@@ -1386,8 +1483,6 @@ def export_traces(
 
     # If merge_subagents=True, concatenate all datasets into one with trace_source column
     if merge_subagents:
-        _, concatenate_datasets = _require_hf_datasets()
-
         # Add trace_source column to main dataset
         main_ds_with_source = main_ds.map(
             lambda x: {**x, "trace_source": "main"}, load_from_cache_file=False
@@ -1402,7 +1497,7 @@ def export_traces(
             )
             datasets_to_merge.append(ds_with_source)
 
-        merged_ds = concatenate_datasets(datasets_to_merge)
+        merged_ds = _concatenate_trace_chunks(datasets_to_merge)
 
         if push and repo_id:
             push_dataset(merged_ds, repo_id)
