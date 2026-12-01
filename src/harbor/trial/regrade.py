@@ -650,8 +650,8 @@ class RegradeTrial(Trial):
                 raise RegradeError(f"Cannot resolve recorded output: {path}") from exc
             if not any(resolved.is_relative_to(root) for root in roots):
                 raise RegradeError(
-                    f"Recorded output links must stay within agent/artifact "
-                    f"directories: {path} -> {resolved}"
+                    f"Recorded output links must stay within the recorded "
+                    f"output directories: {path} -> {resolved}"
                 )
             if not resolved.is_dir():
                 return
@@ -902,3 +902,51 @@ class MultiStepRegradeTrial(RegradeTrial):
         else:
             self.result.verifier_result = self._select_multi_step_reward()
         self.paths.cleanup_empty_mount_dirs()
+
+
+def is_seats_source_trial(source_trial_dir: Path) -> bool:
+    """True when the record is a multi-agent (seat) trial.
+
+    A seat trial records ``seats/<seat>/`` and ``seat_results``; either marks it.
+    """
+    if (source_trial_dir / "seats").exists(follow_symlinks=False):
+        return True
+    try:
+        result = json.loads((source_trial_dir / "result.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(result, dict) and result.get("seat_results") is not None
+
+
+def regrade_trial_class(task: Task, source_trial_dir: Path) -> type[RegradeTrial]:
+    """The regrade trial class for a task and its resolved source record."""
+    if task.config.agents or is_seats_source_trial(source_trial_dir):
+        from harbor.trial.seats_regrade import SeatsRegradeTrial
+
+        return SeatsRegradeTrial
+    return MultiStepRegradeTrial if task.has_steps else RegradeTrial
+
+
+async def create_regrade_trial(
+    config: TrialConfig, *, trial_id: UUID | None = None
+) -> RegradeTrial:
+    """Load the task, resolve the source and build the matching regrade trial.
+
+    ``Trial.create`` refuses seat tasks; this also builds seat regrades.
+    """
+    source = config.source_trial
+    if source is None or source.action != "regrade":
+        raise ValueError("create_regrade_trial requires a regrade source_trial.")
+    task, task_download_result = await Trial._load_task(config)
+    source_trial_dir = await resolve_source_trial_dir(
+        source_trial_path=source.path,
+        source_trial_id=source.trial_id,
+        trials_dir=config.trials_dir,
+    )
+    return regrade_trial_class(task, source_trial_dir)(
+        config,
+        _task=task,
+        _task_download_result=task_download_result,
+        _source_trial_dir=source_trial_dir,
+        _trial_id=trial_id,
+    )
