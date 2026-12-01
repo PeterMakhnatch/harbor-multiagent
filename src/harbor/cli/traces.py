@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Annotated, Sized
 
-from typer import Option, Typer
+from typer import BadParameter, Option, Typer
 
 traces_app = Typer(
     no_args_is_help=True, context_settings={"help_option_names": ["-h", "--help"]}
@@ -178,6 +178,61 @@ def export(
     else:
         # Single dataset returned (main only)
         print(f"Exported {len(ds)} rows from {path}")
+
+
+@traces_app.command("export-rl")
+def export_rl(
+    path: Annotated[
+        Path,
+        Option("--path", "-p", help="Path to a trial dir or a job dir of trials"),
+    ],
+    output: Annotated[
+        Path,
+        Option("--output", "-o", help="Output .jsonl file", show_default=False),
+    ],
+    format: Annotated[
+        str,
+        Option("--format", "-f", help="verifiers, prime-rl, skyrl, verl, or c3"),
+    ] = "verifiers",
+    recursive: Annotated[
+        bool,
+        Option("--recursive/--no-recursive", help="Search subdirectories for trials"),
+    ] = True,
+    include_invalid: Annotated[
+        bool,
+        Option("--include-invalid", help="Also export invalid rows, valid=false"),
+    ] = False,
+    seat: Annotated[
+        str | None,
+        Option("--seat", help="Only export this seat", show_default=False),
+    ] = None,
+    json_output: Annotated[
+        bool, Option("--json", help="Print the export summary as JSON")
+    ] = False,
+):
+    """Export observation-masked RL training rows, one per trial seat episode."""
+    import json
+
+    from harbor.utils.traces_rl import export_rl_traces
+
+    try:
+        summary = export_rl_traces(
+            path,
+            output,
+            format=format,
+            recursive=recursive,
+            valid_only=not include_invalid,
+            seat=seat,
+        )
+    except (ValueError, FileNotFoundError) as error:
+        raise BadParameter(str(error)) from error
+    if json_output:
+        print(json.dumps(summary))
+        return
+    print(
+        f"Exported {summary['exported_rows']} {format} rows to {output} "
+        f"(skipped {summary['skipped_rows']}: {summary['skipped_reasons']})"
+    )
 
 
 def _export_otel(
