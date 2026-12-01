@@ -26,6 +26,8 @@ from itertools import combinations
 from pathlib import Path
 from typing import Iterable
 
+from .native_seats import MODES, PROTOCOLS, write_native_seats_task
+
 # ---------------------------------------------------------------------------
 # Docker image naming (matches CooperBench's utils.py)
 # ---------------------------------------------------------------------------
@@ -245,7 +247,7 @@ class CooperBenchLoader:
 
 
 class HarborTaskPaths:
-    def __init__(self, task_dir: Path):
+    def __init__(self, task_dir: Path, *, sidecar_dirs: bool = True):
         self.task_dir = Path(task_dir)
         self.environment_dir = self.task_dir / "environment"
         self.agent1_dir = self.environment_dir / "agent1"
@@ -256,10 +258,10 @@ class HarborTaskPaths:
         self.instruction_path = self.task_dir / "instruction.md"
         self.task_toml_path = self.task_dir / "task.toml"
 
+        sidecars = (self.agent1_dir, self.agent2_dir) if sidecar_dirs else ()
         for d in (
             self.environment_dir,
-            self.agent1_dir,
-            self.agent2_dir,
+            *sidecars,
             self.tests_dir,
             self.solution_dir,
         ):
@@ -299,6 +301,8 @@ class CooperBenchAdapter:
         agent_harness: str = "mini-swe-agent",
         subset: str | None = None,
         instance_ids: list[str] | None = None,
+        mode: str = "sidecar",
+        protocol: str = "talk",
     ):
         """Initialize the adapter.
 
@@ -314,6 +318,11 @@ class CooperBenchAdapter:
             subset: Subset name (lite, flash) or path to subset JSON.
             instance_ids: CooperBench instance_ids to filter to
                 (e.g., dottxt-ai__outlines-1371-1).
+            mode: "sidecar" (harness baked into sidecar containers, run with
+                the nop agent) or "native-seats" (Harbor [agents.*] seats).
+            protocol: native-seats collaboration protocol: "talk" (Redis
+                messaging), "silent" (no channel) or "solo" (one agent,
+                both features). Sidecar mode is always "talk".
         """
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -333,6 +342,19 @@ class CooperBenchAdapter:
                 f"Choose from: {', '.join(self.AGENT_HARNESSES)}"
             )
         self.agent_harness = agent_harness
+        if mode not in MODES:
+            raise ValueError(f"Unknown mode: {mode}. Choose from: {', '.join(MODES)}")
+        if protocol not in PROTOCOLS:
+            raise ValueError(
+                f"Unknown protocol: {protocol}. Choose from: {', '.join(PROTOCOLS)}"
+            )
+        if mode == "sidecar" and protocol != "talk":
+            raise ValueError(
+                f"Protocol {protocol!r} needs --mode native-seats; sidecar mode"
+                " only supports 'talk'."
+            )
+        self.mode = mode
+        self.protocol = protocol
 
     def run(self) -> tuple[list[Path], list[tuple[str, str]]]:
         """Load the dataset, apply filters, and generate tasks.
@@ -660,7 +682,7 @@ class CooperBenchAdapter:
                 raise FileExistsError(f"Target already exists: {task_dir}")
             shutil.rmtree(task_dir)
 
-        paths = HarborTaskPaths(task_dir)
+        paths = HarborTaskPaths(task_dir, sidecar_dirs=self.mode == "sidecar")
         gh_dir = GITHUB_DIR_FOR_REPO[pair.repo]
         image_name = get_image_name(gh_dir, pair.task_id)
 
@@ -675,6 +697,17 @@ class CooperBenchAdapter:
             feature_b=pair.feature_b.cooperbench_feature_id,
         )
         paths.task_toml_path.write_text(task_toml, encoding="utf-8")
+
+        if self.mode == "native-seats":
+            self._write_tests_and_solution(pair, paths)
+            write_native_seats_task(
+                pair,
+                paths,
+                template_dir=self.template_dir,
+                image_name=image_name,
+                protocol=self.protocol,
+            )
+            return task_dir
 
         # -- instruction.md (coordinator — nop agent ignores this) ----------
         paths.instruction_path.write_text(
@@ -723,6 +756,13 @@ class CooperBenchAdapter:
             feature_description=pair.feature_b.problem_statement,
         )
 
+        self._write_tests_and_solution(pair, paths)
+        return task_dir
+
+    def _write_tests_and_solution(
+        self, pair: CooperBenchPair, paths: HarborTaskPaths
+    ) -> None:
+
         # -- tests/ --------------------------------------------------------
         (paths.tests_dir / "tests1.patch").write_text(
             pair.feature_a.test_patch, encoding="utf-8"
@@ -749,8 +789,6 @@ class CooperBenchAdapter:
 
         # -- upstream bug fixes ------------------------------------------------
         self._apply_upstream_fixes(pair, paths)
-
-        return task_dir
 
     # -- batch generation ---------------------------------------------------
 
