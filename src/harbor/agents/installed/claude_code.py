@@ -29,6 +29,7 @@ from harbor.agents.agent_auth_resolution import (
     parse_model_name,
     ResolvedModelConnection,
     ModelConnectionSpec,
+    SKIP_MODEL_PARSING_PROVIDER,
     without_inferred_endpoint,
     with_api_key_destination,
     ProviderAccess,
@@ -298,6 +299,7 @@ class ClaudeCode(BaseInstalledAgent, ACPAgentMixin):
 
     # Zed ACP adapter version (bridges ACP <-> the Claude Agent SDK).
     CLAUDE_CODE_ACP_VERSION = "0.16.2"
+    _MODEL_TIERS = ("opus", "sonnet", "haiku", "fable")
     _REMOTE_SETTINGS_DIR = PurePosixPath("/tmp/claude-code-settings")
     _REMOTE_SETTINGS_PATH = _REMOTE_SETTINGS_DIR / "settings.json"
 
@@ -1191,7 +1193,7 @@ class ClaudeCode(BaseInstalledAgent, ACPAgentMixin):
     def _parse_total_cost_from_stream_json(
         self, logs_dir: Path | None = None
     ) -> float | None:
-        """Extract authoritative `total_cost_usd` from Claude Code's stdout stream.
+        """Extract the reported `total_cost_usd` from Claude Code's stdout stream.
 
         Claude Code's `--output-format=stream-json --print` mode emits a final
         ``{"type":"result", ..., "total_cost_usd": <float>, ...}`` line to stdout,
@@ -1223,7 +1225,50 @@ class ClaudeCode(BaseInstalledAgent, ACPAgentMixin):
                     return None
         return None
 
-    def _estimate_step_costs(self, steps: list[Step]) -> float | None:
+    def _uses_custom_endpoint_pricing(self) -> bool:
+        """Claude Code applies Anthropic list prices even on third-party endpoints."""
+        access = self.model_connection
+        if access.provider is None:  # Bedrock ignores ANTHROPIC_BASE_URL.
+            return False
+        if access.provider not in ("anthropic", SKIP_MODEL_PARSING_PROVIDER):
+            return True
+        url = access.execution_base_url
+        if not url:
+            return False
+        default_url = self.MODEL_CONNECTION.default_base_url(
+            "anthropic", ModelApiFormat.ANTHROPIC_MESSAGES
+        )
+        return url.rstrip("/") != default_url
+
+    def _custom_cost_model(self, step_model_name: str | None) -> str | None:
+        if not self.model_name or not step_model_name:
+            return self.model_name or step_model_name
+        if step_model_name in self._MODEL_TIERS:
+            alias = self._get_env(f"ANTHROPIC_DEFAULT_{step_model_name.upper()}_MODEL")
+            if alias is None:
+                return self.model_name
+            step_model_name = alias
+        model_id = self._parsed_model_name or self.model_name
+        # Gateways can use a dotted Claude version where the transcript uses dashes.
+        if (
+            model_id == step_model_name
+            or model_id.endswith(f"/{step_model_name}")
+            or (
+                step_model_name.startswith("claude-")
+                and model_id.rsplit("/", 1)[-1].replace(".", "-") == step_model_name
+            )
+        ):
+            return self.model_name
+        provider = self._parsed_model_provider
+        if provider in (None, "anthropic", SKIP_MODEL_PARSING_PROVIDER) or (
+            step_model_name.startswith(f"{provider}/")
+        ):
+            return step_model_name
+        return f"{provider}/{step_model_name}"
+
+    def _estimate_step_costs(
+        self, steps: list[Step], *, custom_endpoint_pricing: bool
+    ) -> float | None:
         """Price each step with LiteLLM, writing ``metrics.cost_usd`` on it.
 
         Returns the sum, or None when any step with token usage could not be
@@ -1247,7 +1292,12 @@ class ClaudeCode(BaseInstalledAgent, ACPAgentMixin):
             completion_tokens = metrics.completion_tokens or 0
             if prompt_tokens <= 0 and completion_tokens <= 0:
                 continue
-            if not step.model_name:
+            model_name = (
+                self._custom_cost_model(step.model_name)
+                if custom_endpoint_pricing
+                else step.model_name
+            )
+            if not model_name:
                 self.logger.debug("Cannot estimate Claude cost without a step model")
                 priced_all_steps = False
                 continue
@@ -1265,7 +1315,7 @@ class ClaudeCode(BaseInstalledAgent, ACPAgentMixin):
 
             try:
                 prompt_cost, completion_cost = litellm.cost_per_token(
-                    model=step.model_name,
+                    model=model_name,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     cache_creation_input_tokens=cache_creation_tokens,
@@ -1275,7 +1325,7 @@ class ClaudeCode(BaseInstalledAgent, ACPAgentMixin):
             except Exception as exc:
                 self.logger.debug(
                     "Cannot estimate Claude cost for model '%s': %s",
-                    step.model_name,
+                    model_name,
                     exc,
                 )
                 priced_all_steps = False
@@ -1414,6 +1464,12 @@ class ClaudeCode(BaseInstalledAgent, ACPAgentMixin):
             or self._first_event_model(events, include_sidechain=True)
             or self.model_name
         )
+        custom_endpoint_pricing = self._uses_custom_endpoint_pricing()
+        fallback_model_name = (
+            self.model_name
+            if custom_endpoint_pricing and self.model_name
+            else default_model_name
+        )
 
         # Per message id, keep the last usage (streaming updates it on each chunk).
         last_usage_by_msg_id: dict[str, Any] = {}
@@ -1478,7 +1534,7 @@ class ClaudeCode(BaseInstalledAgent, ACPAgentMixin):
                 if event.get("userType") and event.get("userType") != "external":
                     extra["user_type"] = event["userType"]
 
-                model_name = message.get("model") or default_model_name
+                model_name = message.get("model") or fallback_model_name
 
                 # Bundle one LLM inference (text, reasoning, and all tool_use
                 # calls share a `message.id`) into a single ATIF step, per
@@ -1812,8 +1868,14 @@ class ClaudeCode(BaseInstalledAgent, ACPAgentMixin):
         if cache_read_seen:
             final_extra["total_cache_read_input_tokens"] = cache_read_total
 
-        estimated_cost_usd = self._estimate_step_costs(steps)
-        total_cost_usd = self._parse_total_cost_from_stream_json(logs_dir)
+        estimated_cost_usd = self._estimate_step_costs(
+            steps, custom_endpoint_pricing=custom_endpoint_pricing
+        )
+        total_cost_usd = (
+            None
+            if custom_endpoint_pricing
+            else self._parse_total_cost_from_stream_json(logs_dir)
+        )
         if total_cost_usd is None:
             total_cost_usd = estimated_cost_usd
             if total_cost_usd is not None:
@@ -1956,13 +2018,13 @@ class ClaudeCode(BaseInstalledAgent, ACPAgentMixin):
             return model
         return self._get_env("ANTHROPIC_MODEL") or None
 
-    @staticmethod
-    def _model_alias_env_var(model: str) -> str | None:
+    @classmethod
+    def _model_alias_env_var(cls, model: str) -> str | None:
         """Tier-alias env var (``ANTHROPIC_DEFAULT_*_MODEL``) to pin, since
         the ACP adapter may resolve the session model through a tier alias
         ("opus"/"sonnet"/"haiku"/"fable") rather than the exact ID."""
         lowered = model.lower()
-        for tier in ("opus", "sonnet", "haiku", "fable"):
+        for tier in cls._MODEL_TIERS:
             if tier in lowered:
                 return f"ANTHROPIC_DEFAULT_{tier.upper()}_MODEL"
         return None
