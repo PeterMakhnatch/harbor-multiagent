@@ -646,3 +646,247 @@ class TestTrajectoryValidatorImagePaths:
         assert returncode != 0
         assert "/nonexistent/absolute/path/image.png" in stderr
         assert "does not exist" in stderr
+
+
+def _atif_trajectory(
+    *, trajectory_id=None, refs=(), children=(), message="Done", content=None
+):
+    step = {"step_id": 1, "source": "agent", "message": message}
+    result = {}
+    if refs:
+        result["subagent_trajectory_ref"] = list(refs)
+    if content is not None:
+        result["content"] = content
+    if result:
+        step["observation"] = {"results": [result]}
+    trajectory = {"agent": {"name": "agent", "version": "1.0"}, "steps": [step]}
+    if trajectory_id is not None:
+        trajectory["trajectory_id"] = trajectory_id
+    if children:
+        trajectory["subagent_trajectories"] = list(children)
+    return trajectory
+
+
+def _media_part(kind, path):
+    mime = {"image": "image/png", "audio": "audio/wav"}[kind]
+    return {"type": kind, "source": {"media_type": mime, "path": path}}
+
+
+def _write_trajectory(path, trajectory):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(trajectory))
+    return path
+
+
+class TestTrajectoryValidatorSubagents:
+    @pytest.mark.parametrize("kind", ["image", "audio"])
+    @pytest.mark.parametrize("field", ["message", "observation"])
+    def test_embedded_media(self, tmp_path, kind, field):
+        parts = [_media_part(kind, "missing")]
+        child = _atif_trajectory(
+            trajectory_id="child",
+            message=parts if field == "message" else "Done",
+            content=parts if field == "observation" else None,
+        )
+        trajectory = _atif_trajectory(children=[child])
+        root = _write_trajectory(tmp_path / "root.json", trajectory)
+        validator = TrajectoryValidator()
+        assert validator.validate(trajectory)
+        assert validator.validate(json.dumps(trajectory))
+        assert validator.validate(root, validate_images=False)
+        assert not validator.validate(root)
+        assert any(
+            "subagent_trajectories[0]" in error
+            and field in error
+            and f"referenced {kind} file does not exist" in error
+            for error in validator.get_errors()
+        )
+        (tmp_path / "missing").touch()
+        assert validator.validate(root)
+
+    @pytest.mark.parametrize("kind", ["media", "ref"])
+    @pytest.mark.parametrize(
+        ("unsafe", "reason"),
+        [
+            ("absolute", "absolute"),
+            ("nested/../target.json", "traversal"),
+            ("link.json", "escape"),
+            ("nested\\target.json", "backslash"),
+            ("target\x00.json", "nul"),
+            ("C:/target.json", "absolute"),
+            ("C:target.json", "absolute"),
+            ("https://example.invalid/child.json", "url"),
+        ],
+    )
+    def test_strict_local_paths(self, tmp_path, kind, unsafe, reason):
+        directory = tmp_path / "trajectories"
+        target = _write_trajectory(directory / "target.json", _atif_trajectory())
+        if unsafe == "absolute":
+            unsafe = str(target)
+        elif reason == "traversal":
+            (directory / "nested").mkdir()
+        elif reason == "escape":
+            outside = _write_trajectory(tmp_path / "outside.json", _atif_trajectory())
+            try:
+                (directory / "link.json").symlink_to(outside)
+            except OSError:
+                pytest.skip("symlinks unavailable")
+        trajectory = (
+            _atif_trajectory(refs=[{"trajectory_path": unsafe}])
+            if kind == "ref"
+            else _atif_trajectory(message=[_media_part("image", unsafe)])
+        )
+        root = _write_trajectory(directory / "root.json", trajectory)
+        validator = TrajectoryValidator()
+        if kind == "media" and reason == "url":
+            assert validator.validate(root, strict_paths=True)
+            return
+        if kind == "ref" or reason in {"traversal", "escape"}:
+            assert validator.validate(root)
+        assert not validator.validate(
+            root, validate_subagent_refs=True, strict_paths=True
+        )
+        location = "subagent_trajectory_ref" if kind == "ref" else "message"
+        assert any(
+            location in error and reason in error.lower()
+            for error in validator.get_errors()
+        )
+        if kind == "ref" and reason == "escape":
+            assert not validator.validate(root, validate_subagent_refs=True)
+
+    @pytest.mark.parametrize(
+        ("root_id", "child_id", "valid"),
+        [("child", "leaf", True), ("leaf", "leaf", False), ("child", "sibling", False)],
+    )
+    def test_embedded_id_scope(self, root_id, child_id, valid):
+        child = _atif_trajectory(
+            trajectory_id="child",
+            refs=[{"trajectory_id": child_id}],
+            children=[_atif_trajectory(trajectory_id="leaf")],
+        )
+        root = _atif_trajectory(
+            refs=[{"trajectory_id": root_id}],
+            children=[child, _atif_trajectory(trajectory_id="sibling")],
+        )
+        validator = TrajectoryValidator()
+        assert validator.validate(root)
+        assert validator.validate(root, validate_subagent_refs=True) is valid
+        if not valid:
+            assert any("dangling" in error for error in validator.get_errors())
+
+    @pytest.mark.parametrize(
+        ("contents", "reason"),
+        [
+            (json.dumps(_atif_trajectory()), None),
+            (None, "does not exist"),
+            ("{invalid JSON", "cannot read"),
+            ('{"steps": []}', "required field"),
+            ("[]", "JSON object"),
+        ],
+    )
+    def test_reference_file_and_path_precedence(self, tmp_path, contents, reason):
+        if contents is not None:
+            (tmp_path / "child.json").write_text(contents)
+        ref = {
+            "trajectory_path": "child.json",
+            "trajectory_id": "missing" if reason is None else "embedded",
+        }
+        root = _write_trajectory(
+            tmp_path / "root.json",
+            _atif_trajectory(
+                refs=[ref], children=[_atif_trajectory(trajectory_id="embedded")]
+            ),
+        )
+        validator = TrajectoryValidator()
+        assert validator.validate(root)
+        assert validator.validate(root, validate_subagent_refs=True) is (reason is None)
+        if reason:
+            assert any(
+                "subagent_trajectory_ref" in error and reason in error
+                for error in validator.get_errors()
+            )
+
+    def test_referenced_media_and_public_flags(self, tmp_path):
+        embedded = _atif_trajectory(
+            trajectory_id="embedded", refs=[{"trajectory_path": "nested/child.json"}]
+        )
+        root = _write_trajectory(
+            tmp_path / "root.json", _atif_trajectory(children=[embedded])
+        )
+        child = _atif_trajectory(
+            refs=[{"trajectory_path": "leaf.json"}],
+            message=[_media_part("audio", "audio.wav")],
+        )
+        child_path = _write_trajectory(tmp_path / "nested" / "child.json", child)
+        _write_trajectory(child_path.parent / "leaf.json", _atif_trajectory())
+        media = child_path.parent / "audio.wav"
+        media.touch()
+        options = {"validate_subagent_refs": True, "strict_paths": True}
+        assert validate_trajectory(root, **options)
+        media.unlink()
+        (tmp_path / media.name).touch()
+        assert not validate_trajectory(root, **options)
+        assert validate_trajectory(root, False, **options)
+        child["steps"][0]["message"] = [
+            _media_part("audio", str(tmp_path / media.name))
+        ]
+        _write_trajectory(child_path, child)
+        assert validate_trajectory(root, validate_subagent_refs=True)
+        assert validate_trajectory(root, strict_paths=True)
+        assert not validate_trajectory(root, **options)
+        flags = ["--validate-subagents", "--strict-paths"]
+        assert run_validator_cli(root, extra_args=flags)[0] != 0
+        assert (
+            run_validator_cli(root, extra_args=[*flags, "--no-validate-images"])[0] == 0
+        )
+
+    def test_shared_reference_is_not_a_cycle(self, tmp_path):
+        root = _write_trajectory(
+            tmp_path / "root.json",
+            _atif_trajectory(
+                refs=[{"trajectory_path": "a.json"}, {"trajectory_path": "shared.json"}]
+            ),
+        )
+        _write_trajectory(
+            tmp_path / "a.json",
+            _atif_trajectory(refs=[{"trajectory_path": "shared.json"}]),
+        )
+        shared = _write_trajectory(tmp_path / "shared.json", _atif_trajectory())
+        validator = TrajectoryValidator()
+        assert validator.validate(root, validate_subagent_refs=True)
+        _write_trajectory(
+            shared, _atif_trajectory(refs=[{"trajectory_path": "./root.json"}])
+        )
+        assert not validator.validate(root, validate_subagent_refs=True)
+        assert any("cycle" in error.lower() for error in validator.get_errors())
+
+    def test_embedded_object_cycle(self):
+        root = _atif_trajectory(trajectory_id="root")
+        root["subagent_trajectories"] = [root]
+        validator = TrajectoryValidator()
+
+        assert not validator.validate(root, validate_subagent_refs=True)
+        assert any("cycle" in error.lower() for error in validator.get_errors())
+
+    @pytest.mark.parametrize("depth", [16, 17])
+    @pytest.mark.parametrize("embedded", [True, False])
+    def test_subagent_depth_boundary(self, tmp_path, depth, embedded):
+        if embedded:
+            root = _atif_trajectory(trajectory_id=f"child-{depth}")
+            for index in reversed(range(depth)):
+                root = _atif_trajectory(trajectory_id=f"child-{index}", children=[root])
+        else:
+            for index in range(depth + 1):
+                refs = (
+                    [{"trajectory_path": f"{index + 1}.json"}] if index < depth else []
+                )
+                if index == 0:
+                    refs.insert(0, {"trajectory_path": f"{depth - 1}.json"})
+                _write_trajectory(
+                    tmp_path / f"{index}.json", _atif_trajectory(refs=refs)
+                )
+            root = tmp_path / "0.json"
+        validator = TrajectoryValidator()
+        assert validator.validate(root, validate_subagent_refs=True) is (depth == 16)
+        if depth == 17:
+            assert any("depth" in error.lower() for error in validator.get_errors())
