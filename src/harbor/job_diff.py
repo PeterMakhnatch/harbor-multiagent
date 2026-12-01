@@ -55,9 +55,9 @@ class SourceTrial:
     def completed_successfully(self) -> bool:
         if self.result.finished_at is None:
             return False
-        return self.result.reward_valid or (
-            self.lock.verifier.disable and not self.result.recorded_exceptions()
-        )
+        if self.lock.verifier.disable:
+            return not self.result.recorded_exceptions()
+        return self.result.reward_valid
 
     @property
     def job_label(self) -> str:
@@ -306,10 +306,13 @@ def compare_job_trials(
             continue
 
         if action == DiffAction.REGRADE:
-            task_dir = target_task_dirs[task_id]
-            if task_dir not in regradability:
-                regradability[task_dir] = check_task_regradable(task_dir)
-            regrade_error = regradability[task_dir]
+            if target_lock.participants:
+                regrade_error = f"Regrade does not support seat tasks ({task_name})."
+            else:
+                task_dir = target_task_dirs[task_id]
+                if task_dir not in regradability:
+                    regradability[task_dir] = check_task_regradable(task_dir)
+                regrade_error = regradability[task_dir]
             if regrade_error is not None:
                 results.append(
                     TrialDiff(
