@@ -28,6 +28,7 @@ from harbor.models.trial.config import (
     TrialConfig,
     UserAgentConfig,
     VerifierConfig,
+    validate_participants,
 )
 from harbor.models.trial.error_policy import ErrorPolicyOverride
 from harbor.publisher.packager import Packager
@@ -201,6 +202,11 @@ class TrialLock(BaseModel):
     artifacts: list[str | ArtifactConfig] = Field(default_factory=list)
     override_error_policy: dict[str, ErrorPolicyOverride] = Field(default_factory=dict)
     source_trial: SourceTrialLock | None = None
+
+    @field_validator("participants")
+    @classmethod
+    def _validate_participants(cls, value: list[Participant]) -> list[Participant]:
+        return validate_participants(value)
 
     @override
     def __eq__(self, other):
