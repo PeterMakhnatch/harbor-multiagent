@@ -969,11 +969,13 @@ class TaskConfig(BaseModel):
         validate_artifact_entries(
             self.artifacts,
             convention_source=convention_source,
+            seat_services=self.agents.keys(),
         )
         for step in self.steps or []:
             validate_artifact_entries(
                 [*self.artifacts, *step.artifacts],
                 convention_source=convention_source,
+                seat_services=self.agents.keys(),
             )
         return self
 

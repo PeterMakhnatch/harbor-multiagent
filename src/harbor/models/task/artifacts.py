@@ -8,7 +8,7 @@ and define the canonical mapping from entries to host paths.
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -17,7 +17,7 @@ from harbor.constants import MAIN_SERVICE_NAME
 from harbor.models.task.config import ArtifactConfig, TaskOS
 
 # The manifest records what was collected; destination-set entries may not
-# shadow it. All services share one flat ``artifacts/`` base dir.
+# shadow it. Seat outputs use separate namespaces beneath ``artifacts/``.
 ARTIFACT_MANIFEST_FILENAME = "manifest.json"
 
 _WINDOWS_DRIVE_PATTERN = re.compile(r"^[A-Za-z]:[/\\]")
@@ -98,9 +98,33 @@ def source_relative_path(source: str) -> PurePosixPath:
     artifacts directory.
     """
     parts = [
-        part for part in PurePosixPath(source).parts if part not in ("", "/", "..")
+        part
+        for part in PurePosixPath(source).parts
+        if part not in ("", "/", "//", "..")
     ]
     return PurePosixPath(*parts) if parts else PurePosixPath(".")
+
+
+def artifact_seat_namespace(
+    artifact: ArtifactConfig, seat_services: Collection[str]
+) -> PurePosixPath | None:
+    service = effective_artifact_service(artifact)
+    if service != MAIN_SERVICE_NAME and service in seat_services:
+        return PurePosixPath("seats", service)
+    return None
+
+
+def artifact_output_relative_path(
+    artifact: ArtifactConfig,
+    *,
+    seat_services: Collection[str] = (),
+) -> PurePosixPath:
+    """Map an artifact declaration to its relative host output path."""
+    if artifact.destination:
+        return source_relative_path(artifact.destination)
+    output = source_relative_path(artifact.source)
+    namespace = artifact_seat_namespace(artifact, seat_services)
+    return namespace / output if namespace is not None else output
 
 
 def source_host_path(artifacts_dir: Path, source: str) -> Path:
@@ -128,7 +152,12 @@ def _paths_overlap(a: str, b: str) -> bool:
     return path_a == path_b or path_a in path_b.parents or path_b in path_a.parents
 
 
-def artifact_is_covered_by(prior: ArtifactConfig, artifact: ArtifactConfig) -> bool:
+def artifact_is_covered_by(
+    prior: ArtifactConfig,
+    artifact: ArtifactConfig,
+    *,
+    seat_services: Collection[str] = (),
+) -> bool:
     """Whether a prior entry covers this source at the same relative output path."""
     if effective_artifact_service(prior) != effective_artifact_service(artifact):
         return False
@@ -136,8 +165,8 @@ def artifact_is_covered_by(prior: ArtifactConfig, artifact: ArtifactConfig) -> b
     source = PurePosixPath(artifact.source)
     if not source.is_relative_to(prior_source):
         return False
-    prior_output = source_relative_path(prior.destination or prior.source)
-    output = source_relative_path(artifact.destination or artifact.source)
+    prior_output = artifact_output_relative_path(prior, seat_services=seat_services)
+    output = artifact_output_relative_path(artifact, seat_services=seat_services)
     if source == prior_source and output == prior_output:
         return prior.exclude == artifact.exclude
     return not prior.exclude and output == prior_output / source.relative_to(
@@ -149,11 +178,16 @@ def artifact_is_covered_by(prior: ArtifactConfig, artifact: ArtifactConfig) -> b
 class ArtifactCollision:
     first: ArtifactConfig
     second: ArtifactConfig
+    seat_services: Collection[str] = ()
 
     def describe(self) -> str:
         first, second = self.first, self.second
-        first_output = source_relative_path(first.destination or first.source)
-        second_output = source_relative_path(second.destination or second.source)
+        first_output = artifact_output_relative_path(
+            first, seat_services=self.seat_services
+        )
+        second_output = artifact_output_relative_path(
+            second, seat_services=self.seat_services
+        )
         return (
             f"Artifact destinations overlap: {first.source!r} "
             f"(service {effective_artifact_service(first)!r}) maps to {str(first_output)!r}; "
@@ -167,6 +201,7 @@ def validate_artifact_entries(
     entries: Sequence[str | ArtifactConfig],
     *,
     convention_source: str,
+    seat_services: Collection[str] = (),
 ) -> list[ArtifactCollision]:
     """Validate one collection set of artifact entries.
 
@@ -192,11 +227,13 @@ def validate_artifact_entries(
     collisions = []
 
     for first, second in combinations(full, 2):
-        if artifact_is_covered_by(first, second):
+        if artifact_is_covered_by(first, second, seat_services=seat_services):
             continue
-        first_output = source_relative_path(first.destination or first.source)
-        second_output = source_relative_path(second.destination or second.source)
+        first_output = artifact_output_relative_path(first, seat_services=seat_services)
+        second_output = artifact_output_relative_path(
+            second, seat_services=seat_services
+        )
         if not _paths_overlap(str(first_output), str(second_output)):
             continue
-        collisions.append(ArtifactCollision(first, second))
+        collisions.append(ArtifactCollision(first, second, seat_services))
     return collisions
