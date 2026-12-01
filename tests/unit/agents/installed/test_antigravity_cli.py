@@ -2391,3 +2391,72 @@ class TestInstallBinaryPath:
 
         env.upload_file.assert_not_awaited()
         env.exec.assert_not_awaited()
+
+
+class TestAntigravityCliTrajectoryStreaming:
+    @pytest.mark.asyncio
+    async def test_configure_sets_remote_session_logs_dir(self, temp_dir):
+        from pathlib import PurePosixPath
+
+        agent = AntigravityCli(logs_dir=temp_dir, model_name="gemini/gemini-3-pro")
+        assert agent.remote_session_logs_dir is None
+
+        env = _mock_environment()
+        env.exec.return_value.stdout = "/home/agent\n"
+        await agent.configure(env)
+
+        assert agent.remote_session_logs_dir == PurePosixPath(
+            "/home/agent/.gemini/antigravity-cli/brain"
+        )
+
+    @pytest.mark.asyncio
+    async def test_configure_ignores_non_absolute_home(self, temp_dir):
+        agent = AntigravityCli(logs_dir=temp_dir, model_name="gemini/gemini-3-pro")
+        env = _mock_environment()
+        env.exec.return_value.stdout = ""
+        await agent.configure(env)
+
+        assert agent.remote_session_logs_dir is None
+
+    def test_convert_trajectory_reads_latest_transcript_full_only(self, temp_dir):
+        import os
+
+        agent = AntigravityCli(logs_dir=temp_dir, model_name="gemini/gemini-3-pro")
+        assert agent.convert_trajectory(temp_dir) is None
+
+        old_logs = temp_dir / "sessions" / "conv-old" / ".system_generated" / "logs"
+        new_logs = temp_dir / "sessions" / "conv-new" / ".system_generated" / "logs"
+        chunks = new_logs / "chunks" / "transcript_full"
+        old_logs.mkdir(parents=True)
+        chunks.mkdir(parents=True)
+
+        old_file = old_logs / "transcript_full.jsonl"
+        old_file.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "old"}) + "\n"
+        )
+        new_file = new_logs / "transcript_full.jsonl"
+        new_file.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "new"}) + "\n"
+            + json.dumps(
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "thinking": "checking",
+                    "content": "hello",
+                }
+            )
+            + "\n"
+        )
+        (new_logs / "transcript.jsonl").write_text("not json\n")
+        (chunks / "00000000.jsonl").write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "chunk"}) + "\n"
+        )
+        os.utime(old_file, (1_000_000, 1_000_000))
+        os.utime(new_file, (2_000_000, 2_000_000))
+
+        trajectory = agent.convert_trajectory(temp_dir)
+        assert trajectory is not None
+        assert [s.message for s in trajectory.steps] == ["new", "hello"]
+        assert trajectory.steps[1].reasoning_content == "checking"

@@ -4,7 +4,7 @@ import shlex
 from collections.abc import Iterable
 from dataclasses import replace
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, ClassVar, Literal, override
 
 from pydantic import BeforeValidator, Field
@@ -157,6 +157,7 @@ class AntigravityCli(BaseInstalledAgent):
     )
     options_model = AntigravityCliOptions
     options: AntigravityCliOptions
+    _remote_home: str | None = None
 
     @classmethod
     @override
@@ -460,6 +461,42 @@ class AntigravityCli(BaseInstalledAgent):
             raise RuntimeError(
                 f"Expected Antigravity CLI {self._version}, got {result.stdout!r}"
             )
+
+    @property
+    @override
+    def remote_session_logs_dir(self) -> PurePosixPath | None:
+        if self._remote_home is None:
+            return None
+        return (
+            PurePosixPath(self._remote_home)
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+        )
+
+    @override
+    def convert_trajectory(self, logs_dir: Path) -> Trajectory | None:
+        sessions_dir = logs_dir / "sessions"
+        if not sessions_dir.is_dir():
+            return None
+        candidates = [
+            path
+            for path in sessions_dir.rglob("transcript_full.jsonl")
+            if path.is_file()
+        ]
+        if not candidates:
+            return None
+        latest = max(candidates, key=lambda path: (path.stat().st_mtime_ns, str(path)))
+        step_records = self._load_step_transcript(latest)
+        if step_records is None:
+            return None
+        return self._convert_step_transcript_to_atif(step_records)
+
+    @override
+    async def configure(self, environment: BaseEnvironment) -> None:
+        home = await self.exec_as_agent(environment, command='printf %s "$HOME"')
+        home_text = (getattr(home, "stdout", None) or "").strip()
+        self._remote_home = home_text if home_text.startswith("/") else None
 
     def _use_adc_auth(self) -> bool:
         """True when AGY_ADC_AUTH opts this run into enterprise ADC auth.
@@ -914,7 +951,9 @@ class AntigravityCli(BaseInstalledAgent):
         # snapshots in place instead of rescanning the list per line.
         entries: list[tuple[int, int, dict[str, Any]] | None] = []
         last_by_key: dict[tuple[int, str, str], int] = {}
-        for line_number, line in enumerate(path.read_text().splitlines()):
+        for line_number, line in enumerate(
+            path.read_text(encoding="utf-8", errors="replace").splitlines()
+        ):
             try:
                 record = json.loads(line)
             except json.JSONDecodeError:

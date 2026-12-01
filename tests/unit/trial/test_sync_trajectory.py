@@ -10,6 +10,7 @@ from unittest.mock import PropertyMock, patch
 
 import pytest
 
+from harbor.agents.installed.antigravity_cli import AntigravityCli
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.agents.installed.codex import Codex
 from harbor.environments.factory import EnvironmentFactory
@@ -31,6 +32,15 @@ from harbor.trial.sync_trajectory import (
 
 
 def native_message(agent_type, text):
+    if agent_type is AntigravityCli:
+        return {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-01-01T00:00:00Z",
+            "content": text,
+        }
     if agent_type is Codex:
         return {
             "type": "response_item",
@@ -53,14 +63,22 @@ def native_message(agent_type, text):
     }
 
 
-@pytest.fixture(params=[ClaudeCode, Codex])
+@pytest.fixture(params=[ClaudeCode, Codex, AntigravityCli])
 def sync(request, tmp_path, monkeypatch):
     agent_type = request.param
     agent = agent_type(logs_dir=tmp_path / "agent", model_name="test/model")
     remote = tmp_path / "remote" / "sessions"
-    session = remote / ("projects/-app" if agent_type is ClaudeCode else "2026/01/01")
+    if agent_type is AntigravityCli:
+        session = remote / "conv-1" / ".system_generated" / "logs"
+        filename = "transcript_full.jsonl"
+    elif agent_type is ClaudeCode:
+        session = remote / "projects/-app"
+        filename = "session.jsonl"
+    else:
+        session = remote / "2026/01/01"
+        filename = "session.jsonl"
     session.mkdir(parents=True)
-    source = session / "session.jsonl"
+    source = session / filename
     source.touch()
     closed = []
     synced = asyncio.Event()
@@ -201,7 +219,7 @@ async def test_download_includes_new_transcripts_and_excludes_secrets(
     await download(sync)
     subagent.unlink()
     await download(sync)
-    assert snapshots == [{"session.jsonl", "agent-one.jsonl"}, {"session.jsonl"}]
+    assert snapshots == [{sync.source.name, "agent-one.jsonl"}, {sync.source.name}]
 
 
 def _image_tool_call_events(image_bytes: bytes) -> list[dict]:
@@ -442,7 +460,10 @@ async def test_sync_preserves_agent_error_and_finalizes(sync, error):
     assert sync.closed == [True]
     # Post-run conversion owns the same file after the sync has stopped.
     sync.source.write_text(json.dumps(native_message(type(sync.agent), "Final")) + "\n")
-    shutil.copytree(sync.remote, sync.directory / "sessions")
+    if isinstance(sync.agent, AntigravityCli):
+        shutil.copy2(sync.source, sync.directory / "antigravity-cli.trajectory.jsonl")
+    else:
+        shutil.copytree(sync.remote, sync.directory / "sessions")
     sync.agent.populate_context_post_run(AgentContext())
     final = json.loads((sync.directory / "trajectory.json").read_text(encoding="utf-8"))
     assert final["steps"][-1]["message"] == "Final"
