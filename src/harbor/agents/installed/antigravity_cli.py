@@ -468,10 +468,7 @@ class AntigravityCli(BaseInstalledAgent):
         if self._remote_home is None:
             return None
         return (
-            PurePosixPath(self._remote_home)
-            / ".gemini"
-            / "antigravity-cli"
-            / "brain"
+            PurePosixPath(self._remote_home) / ".gemini" / "antigravity-cli" / "brain"
         )
 
     @override

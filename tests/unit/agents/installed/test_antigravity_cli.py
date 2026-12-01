@@ -2436,7 +2436,8 @@ class TestAntigravityCliTrajectoryStreaming:
         )
         new_file = new_logs / "transcript_full.jsonl"
         new_file.write_text(
-            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "new"}) + "\n"
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "new"})
+            + "\n"
             + json.dumps(
                 {
                     "step_index": 1,
@@ -2451,7 +2452,8 @@ class TestAntigravityCliTrajectoryStreaming:
         )
         (new_logs / "transcript.jsonl").write_text("not json\n")
         (chunks / "00000000.jsonl").write_text(
-            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "chunk"}) + "\n"
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "chunk"})
+            + "\n"
         )
         os.utime(old_file, (1_000_000, 1_000_000))
         os.utime(new_file, (2_000_000, 2_000_000))
