@@ -1023,6 +1023,7 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
                 if group is None:
                     continue
                 group["tool_calls"].sort(key=lambda tc: tc.get("tool_order", 0))
+                group["reasoning"] = "\n".join(group.pop("reasoning_parts")) or None
                 message_parts = [
                     part
                     for part in group.pop("message_parts")
@@ -1054,25 +1055,24 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
                     "codex_turn_id": event.get("codex_turn_id"),
                     "timestamp": event.get("timestamp"),
                     "message_parts": [],
-                    "reasoning": None,
+                    "reasoning_parts": {},
                     "tool_calls": [],
                     "metrics": event.get("metrics"),
                 }
                 group_order.append(api_call_id)
 
             group = groups[api_call_id]
+            reasoning = event.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                group["reasoning_parts"][reasoning] = None
             if kind == "message":
                 text = event.get("text")
                 if isinstance(text, str) and text:
                     group["message_parts"].append(text)
-                if event.get("reasoning"):
-                    group["reasoning"] = event["reasoning"]
                 if event.get("timestamp"):
                     group["timestamp"] = event["timestamp"]
             elif kind == "tool_call":
                 group["tool_calls"].append(event)
-                if not group["reasoning"] and event.get("reasoning"):
-                    group["reasoning"] = event["reasoning"]
                 if not group.get("metrics") and event.get("metrics"):
                     group["metrics"] = event["metrics"]
 
@@ -1232,12 +1232,13 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
                         arguments=arguments,
                     )
                 )
-                observation_results.append(
-                    ObservationResult(
-                        source_call_id=call_id or None,
-                        content=tc.get("output"),
+                if "output" in tc:
+                    observation_results.append(
+                        ObservationResult(
+                            source_call_id=call_id or None,
+                            content=tc.get("output"),
+                        )
                     )
-                )
 
             extra: dict[str, Any] | None = None
             api_call_id = event.get("api_call_id")
@@ -1648,17 +1649,19 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
                 if isinstance(summary, list) and summary:
                     reasoning_parts: list[str] = []
                     for item in summary:
-                        if isinstance(item, str):
+                        if isinstance(item, str) and item:
                             reasoning_parts.append(item)
                         elif isinstance(item, dict):
                             text = item.get("text")
-                            if isinstance(text, str):
+                            if isinstance(text, str) and text:
                                 reasoning_parts.append(text)
-                    pending_reasoning = (
-                        "\n".join(reasoning_parts) if reasoning_parts else None
-                    )
-                else:
-                    pending_reasoning = None
+                    joined_reasoning = "\n".join(reasoning_parts)
+                    if joined_reasoning:
+                        pending_reasoning = (
+                            f"{pending_reasoning}\n{joined_reasoning}"
+                            if pending_reasoning
+                            else joined_reasoning
+                        )
                 continue
 
             if payload_type == "message":
@@ -1715,6 +1718,8 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
                         "tool_name": "web_search_call",
                         "arguments": arguments,
                         "raw_arguments": None,
+                        # Native single-item calls have a result without an output event.
+                        "output": None,
                         "reasoning": pending_reasoning,
                         "status": payload.get("status"),
                         "message": None,
@@ -1744,7 +1749,7 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
                     else:
                         parsed_args = {"value": raw_arguments}
 
-                pending_calls[call_id] = {
+                call_info = {
                     "kind": "tool_call",
                     "api_call_id": current_api_call_id,
                     "codex_turn_id": codex_turn_id,
@@ -1759,6 +1764,8 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
                     "status": payload.get("status"),
                     "message": None,
                 }
+                pending_calls[call_id] = call_info
+                normalized_events.append(call_info)
                 tool_order_counter += 1
                 record_model_output()
                 pending_reasoning = None
@@ -1786,11 +1793,11 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
                         "message": None,
                     }
                     tool_order_counter += 1
+                    normalized_events.append(call_info)
 
                 call_info["output"] = output
                 call_info["metadata"] = metadata
                 call_info["timestamp"] = call_info.get("timestamp") or timestamp
-                normalized_events.append(call_info)
                 pending_reasoning = None
                 continue
 
