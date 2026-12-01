@@ -1,0 +1,1 @@
+Specialists run one at a time, in team order. Start only when `/shared/<seat>.done` exists for every seat listed before yours; their worktrees are mounted read-only at `/seats/<seat>`, so first copy the files they changed into your worktree. When your part is complete, run `touch /shared/{seat}.done` and stop editing.
