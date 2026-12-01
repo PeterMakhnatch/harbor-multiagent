@@ -239,7 +239,7 @@ async def test_inherited_helpers_run_in_the_seat(project, seat):
     is_dir, ensure = _commands(project)[-2:]
     assert is_dir[1] == "maya" and "test -d /logs/agent" in is_dir[-1]
     assert ensure[1:4] == ["-u", "root", "maya"]
-    assert "mkdir -p /logs/agent && chmod 777 /logs/agent" in ensure[-1]
+    assert "mkdir -p /logs/agent && chmod 1777 /logs/agent" in ensure[-1]
 
 
 async def test_seat_output_streams_through_its_own_callbacks(project, seat):

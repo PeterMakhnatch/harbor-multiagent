@@ -565,7 +565,7 @@ async def test_override_error_policy_reaches_every_seat_error(tmp_path: Path):
     assert not _verified(trial)
 
 
-async def test_stopped_seats_have_their_processes_killed_before_collection(
+async def test_all_seats_have_their_exec_processes_killed_before_collection(
     tmp_path: Path,
 ):
     trial = await _seats_trial(
@@ -581,11 +581,20 @@ async def test_stopped_seats_have_their_processes_killed_before_collection(
 
     assert result.exception_info is None
     kills = [e for e in EVENTS if e[:2] == ("compose", "exec") and "/proc/" in e[-1]]
-    assert [_service_and_user(list(e[1:])) for e in kills] == [("lee", "root")]
-    lee = trial.seats[2]
-    download = ("compose", "cp", "lee:/logs/agent/.", str(lee.paths.agent_dir))
-    assert index("stopped", "lee") < index(*kills[0]) < index(*download)
-    assert index(*download) < index("verify")
+    assert [_service_and_user(list(e[1:])) for e in kills] == [
+        ("maya", "root"),
+        ("raj", "root"),
+        ("lee", "root"),
+    ]
+    for seat, kill in zip(trial.seats, kills, strict=True):
+        download = (
+            "compose",
+            "cp",
+            f"{seat.name}:/logs/agent/.",
+            str(seat.paths.agent_dir),
+        )
+        assert index("stopped", "lee") < index(*kill) < index(*download)
+        assert index(*download) < index("verify")
 
 
 async def test_an_error_while_stopping_a_seat_does_not_fail_the_trial(

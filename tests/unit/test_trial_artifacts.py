@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -66,7 +67,12 @@ async def test_downloads_configured_file_to_destination(tmp_path: Path) -> None:
     )
 
     artifacts_dir = tmp_path / "artifacts"
+    payload = b'{"answer": 42}\n'
 
+    async def download_file(source_path, target_path, service=None):
+        Path(target_path).write_bytes(payload)
+
+    environment.service_download_file.side_effect = download_file
     manifest = await handler.download_artifacts(
         environment,
         artifacts_dir,
@@ -83,6 +89,8 @@ async def test_downloads_configured_file_to_destination(tmp_path: Path) -> None:
     assert manifest.entries[1].type == "file"
     assert manifest.entries[1].status == "ok"
     assert manifest.entries[1].service is None
+    assert manifest.entries[1].sha256 == hashlib.sha256(payload).hexdigest()
+    assert manifest.entries[1].size_bytes == len(payload)
 
 
 @pytest.mark.unit
@@ -224,6 +232,33 @@ async def test_mounted_convention_dir_skips_download(tmp_path: Path) -> None:
 
     environment.service_download_dir.assert_not_awaited()
     assert manifest.entries[0].status == "ok"
+    file_digest = hashlib.sha256(b"ok").hexdigest()
+    expected = hashlib.sha256(
+        f"F\0result.txt\0{len(b'ok')}\0{file_digest}\n".encode()
+    ).hexdigest()
+    assert manifest.entries[0].sha256 == expected
+    assert manifest.entries[0].size_bytes == 2
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_empty_mounted_convention_dir_records_empty_digest_metadata(
+    tmp_path: Path,
+) -> None:
+    environment = _mock_env(mounted=True, is_dir=True)
+    handler = _handler([])
+    artifacts_dir = tmp_path / "artifacts"
+    _convention_host_dir(artifacts_dir).mkdir(parents=True)
+
+    manifest = await handler.download_artifacts(
+        environment,
+        artifacts_dir,
+        source_artifacts_dir=ENV_ARTIFACTS_DIR,
+    )
+
+    assert manifest.entries[0].status == "empty"
+    assert manifest.entries[0].sha256 is None
+    assert manifest.entries[0].size_bytes == 0
 
 
 @pytest.mark.unit
@@ -276,6 +311,8 @@ async def test_download_failure_records_failed_manifest_entry(
     assert len(failed) == 1
     assert failed[0].source == "/data/dump.sql"
     assert failed[0].service == "db"
+    assert failed[0].sha256 is None
+    assert failed[0].size_bytes is None
 
 
 @pytest.mark.unit
@@ -382,6 +419,8 @@ async def test_claims_persist_across_main_and_sidecar_phases(
     entry = next(e for e in manifest.entries if e.source == "/app/logs")
     assert entry.status == "skipped"
     assert entry.service == "api"
+    assert entry.sha256 is None
+    assert entry.size_bytes is None
 
 
 @pytest.mark.unit
@@ -460,7 +499,7 @@ async def test_uploads_convention_dir_to_verifier_convention_dir(
         target_artifacts_dir=ENV_ARTIFACTS_DIR,
     )
 
-    environment.empty_dirs.assert_awaited_once_with(["/logs/artifacts"], chmod=True)
+    environment.empty_dirs.assert_awaited_once_with(["/logs/artifacts"], chmod=True, sticky=False)
     assert uploads == {"/logs/artifacts": {"result.txt": "ok"}}
 
 
@@ -491,7 +530,7 @@ async def test_uploads_configured_file_back_to_source_path(tmp_path: Path) -> No
     )
 
     # Parent dirs are created so verifier images need not pre-create them.
-    environment.ensure_dirs.assert_awaited_once_with(["/tmp"], chmod=True)
+    environment.ensure_dirs.assert_awaited_once_with(["/tmp"], chmod=True, sticky=False)
     assert uploads == {"/tmp/answer.json": "ok"}
 
 
@@ -518,7 +557,7 @@ async def test_uploads_sidecar_artifact_to_original_source_path(
         target_artifacts_dir=ENV_ARTIFACTS_DIR,
     )
 
-    environment.ensure_dirs.assert_awaited_once_with(["/data"], chmod=True)
+    environment.ensure_dirs.assert_awaited_once_with(["/data"], chmod=True, sticky=False)
     assert uploads == {"/data/dump.sql": "SELECT 1;"}
 
 
@@ -544,7 +583,7 @@ async def test_uploads_configured_directory_from_destination_to_source(
         target_artifacts_dir=ENV_ARTIFACTS_DIR,
     )
 
-    environment.empty_dirs.assert_any_await(["/tmp/output"], chmod=True)
+    environment.empty_dirs.assert_any_await(["/tmp/output"], chmod=True, sticky=False)
     assert uploads["/tmp/output"] == {"result.txt": "ok"}
 
 
@@ -588,7 +627,7 @@ async def test_uploads_convention_dir_to_windows_target_convention(
     )
 
     windows_artifacts_dir = WINDOWS_ARTIFACTS_DIR.as_posix()
-    environment.empty_dirs.assert_awaited_once_with([windows_artifacts_dir], chmod=True)
+    environment.empty_dirs.assert_awaited_once_with([windows_artifacts_dir], chmod=True, sticky=False)
     assert uploads == {windows_artifacts_dir: {"result.txt": "ok"}}
 
 

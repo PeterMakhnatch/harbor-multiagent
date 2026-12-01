@@ -5,9 +5,9 @@ has a service per agent, each named by an ``[agents.<service>]`` table in
 task.toml. We call that service the agent's seat. The trial starts the project
 as any Compose task, installs every participant's agent into its seat at once,
 starts them together under the task's agent timeout, and ends play when every
-agent under test has ended. It then collects every seat alike, gives ``main``
-the seats' logs at /logs/seats, and runs the shared verifier once with every
-container still up.
+agent under test has ended. It then collects every seat alike, stops the seat
+containers, gives ``main`` the seats' logs at /logs/seats, and runs the shared
+verifier once with the main container still up.
 """
 
 import asyncio
@@ -20,6 +20,7 @@ from uuid import UUID
 
 from harbor.agents.base import BaseAgent
 from harbor.agents.factory import AgentFactory
+from harbor.environments.base import ServiceOperationsUnsupportedError
 from harbor.environments.seat import SeatEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
@@ -39,6 +40,8 @@ from harbor.trial.network_policy import resolve_trial_network_plan
 from harbor.trial.single_step import SingleStepTrial
 from harbor.trial.sync_trajectory import sync_trajectory
 from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
+
+_SEAT_STOP_TIMEOUT_SEC = 30.0
 
 
 @dataclass
@@ -275,8 +278,8 @@ class SeatsTrial(SingleStepTrial):
     @override
     async def _run(self) -> None:
         """Mirrors SingleStepTrial._run for one agent per seat: play, collect
-        every seat and the task's artifacts, upload trial/seats/ to main's
-        /logs/seats/, then call Trial._run_verifier and
+        every seat and the task's artifacts, stop the seat containers, upload
+        trial/seats/ to main's /logs/seats/, then call Trial._run_verifier and
         _stop_agent_environment."""
         await self._emit(TrialEvent.AGENT_START)
         execution = TimingInfo(started_at=self._now())
@@ -289,6 +292,7 @@ class SeatsTrial(SingleStepTrial):
         await self._collect_seats()
         self._record_seat_errors()
         await self._collect_artifacts()
+        await self._stop_seat_containers()
         if not self.config.verifier.disable:
             await self.agent_environment.upload_dir(
                 self.paths.trial_dir / "seats",
@@ -303,11 +307,38 @@ class SeatsTrial(SingleStepTrial):
         await self._collect_artifacts(stop_main_before_sidecars=False)
         await self._stop_agent_environment()
 
+    async def _stop_seat_containers(self) -> None:
+        if self._is_agent_environment_stopped or (
+            self.agent_environment.stream_enabled and not self.config.environment.delete
+        ):
+            return
+        async with asyncio.TaskGroup() as group:
+            for seat in self.seats:
+                group.create_task(self._stop_seat_container(seat))
+
+    async def _stop_seat_container(self, seat: Seat) -> None:
+        try:
+            await asyncio.wait_for(
+                self.agent_environment.stop_service(seat.name),
+                timeout=_SEAT_STOP_TIMEOUT_SEC,
+            )
+        except ServiceOperationsUnsupportedError as exc:
+            self.logger.debug(
+                f"Stopping seat {seat.name!r} container is unsupported: {exc}"
+            )
+        except TimeoutError:
+            self.logger.warning(
+                f"Timed out stopping seat {seat.name!r} container after "
+                f"{_SEAT_STOP_TIMEOUT_SEC} seconds"
+            )
+        except Exception as exc:
+            self.logger.warning(f"Failed to stop seat {seat.name!r} container: {exc}")
+
     async def _play(self) -> None:
         """Start every seat at once. Play ends when every agent under test has
-        ended or the agent timeout ([agent] timeout_sec) runs out; the runs
+        ended or the agent timeout ([agent] timeout_sec) runs out; any runs
         still going are then cancelled, as Trial cancels a single agent at its
-        timeout, and their processes in the seat are killed so nothing acts
+        timeout, and every seat's exec processes are killed so nothing acts
         during collection and verification. The containers stay up. A seat's
         error is recorded on the seat and does not stop the others; the trial
         then grades by its error policy, as a single-agent trial does."""
@@ -332,8 +363,7 @@ class SeatsTrial(SingleStepTrial):
                     tasks[seat.name].cancel()
             await asyncio.gather(*tasks.values(), return_exceptions=True)
         for seat in self.seats:
-            if seat.stopped:
-                await seat.environment.kill_exec_processes()
+            await seat.environment.kill_exec_processes()
 
     async def _play_seat(self, seat: Seat) -> None:
         """Mirrors Trial._run_agent_phase for one seat, without a timeout of
