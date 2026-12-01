@@ -7,7 +7,7 @@ import shlex
 import stat
 import tomllib
 import warnings
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import UnionType
 from typing import Annotated, Any, Union, get_args, get_origin
@@ -20,6 +20,7 @@ from harbor.lint.compose import lint_compose, lint_image
 from harbor.lint.models import COMPOSE_RULES, LintFinding, LintRule, sort_findings
 from harbor.models.task.artifacts import (
     convention_source_for_os,
+    effective_artifact_service,
     validate_artifact_entries,
 )
 from harbor.models.task.config import (
@@ -202,7 +203,17 @@ def _source_files(
     return files, invalid_ignore_files, findings
 
 
-def _artifact_overlaps_logs(entry: str | ArtifactConfig, os: TaskOS) -> bool:
+def _artifact_overlaps_logs(
+    entry: str | ArtifactConfig,
+    os: TaskOS,
+    *,
+    seat_services: Collection[str] = (),
+) -> bool:
+    if (
+        isinstance(entry, ArtifactConfig)
+        and effective_artifact_service(entry) in seat_services
+    ):
+        return False
     path_type = PureWindowsPath if os == TaskOS.WINDOWS else PurePosixPath
     source = path_type(entry.source if isinstance(entry, ArtifactConfig) else entry)
     # POSIX container paths treat repeated leading slashes as a single root.
@@ -211,7 +222,7 @@ def _artifact_overlaps_logs(entry: str | ArtifactConfig, os: TaskOS) -> bool:
     paths = EnvironmentPaths.for_os(os)
     return any(
         source.is_relative_to(path_type(p)) or path_type(p).is_relative_to(source)
-        for p in (paths.verifier_dir, paths.agent_dir)
+        for p in (paths.verifier_dir, paths.agent_dir, paths.logs_dir / "seats")
     )
 
 
@@ -263,10 +274,19 @@ def _lint_layout(
                 "Step inputs must stay within the task without symlink cycles.",
             )
             continue
-        if instruction not in files:
-            invalid(instruction, "Missing instruction file; add instruction.md.")
-        elif not strip_canary(instruction.read_text()).strip():
-            invalid(instruction, "Instruction is empty; describe the agent's task.")
+        instructions = (
+            [
+                (paths.seat_instruction_path(seat), f"instructions/{seat}.md")
+                for seat in config.agents
+            ]
+            if config.agents
+            else [(instruction, instruction.name)]
+        )
+        for instruction, filename in instructions:
+            if instruction not in files:
+                invalid(instruction, f"Missing instruction file; add {filename}.")
+            elif not strip_canary(instruction.read_text()).strip():
+                invalid(instruction, "Instruction is empty; describe the agent's task.")
         try:
             definition = resolve_verifier_environment_definition(
                 config,
@@ -295,7 +315,9 @@ def _lint_layout(
             overlapping.update(
                 field
                 for field, entry in entries
-                if _artifact_overlaps_logs(entry, definition.config.os)
+                if _artifact_overlaps_logs(
+                    entry, definition.config.os, seat_services=config.agents
+                )
             )
             if definition.bundled_tests:
                 continue
@@ -337,13 +359,17 @@ def _lint_config(config: TaskConfig, path: Path) -> list[LintFinding]:
 
     convention_source = convention_source_for_os(config.environment.os)
     base_collisions = validate_artifact_entries(
-        config.artifacts, convention_source=convention_source
+        config.artifacts,
+        convention_source=convention_source,
+        seat_services=config.agents,
     )
     for collision in base_collisions:
         emit(LintRule.OVERLAPPING_ARTIFACTS, collision.describe())
     for index, step in enumerate(config.steps or []):
         for collision in validate_artifact_entries(
-            [*config.artifacts, *step.artifacts], convention_source=convention_source
+            [*config.artifacts, *step.artifacts],
+            convention_source=convention_source,
+            seat_services=config.agents,
         ):
             if collision not in base_collisions:
                 emit(
@@ -356,7 +382,7 @@ def _lint_config(config: TaskConfig, path: Path) -> list[LintFinding]:
             LintRule.SHARED_VERIFIER,
             'Verifier shares the agent sandbox; set verifier.environment_mode = "separate", including shared step overrides.',
         )
-    for index, step in enumerate(config.steps or [None]):
+    for index, step in enumerate([] if config.agents else (config.steps or [None])):
         user = (
             step.agent.user
             if step and step.agent.user is not None
@@ -757,13 +783,32 @@ def lint_task(
         )
         findings.extend(_lint_config(config, paths.config_path))
         findings.extend(_lint_sources(config, paths, files))
-    if selected_rules is None or selected_rules & COMPOSE_RULES:
+    compose_requested = (
+        selected_rules is None
+        or bool(selected_rules & COMPOSE_RULES)
+        or bool(
+            config is not None
+            and config.agents
+            and LintRule.ROOT_AGENT in selected_rules
+        )
+    )
+    if compose_requested:
         contexts = _compose_contexts(config, paths) if config is not None else {}
         for path in sorted(files):
             if path.name == "docker-compose.yaml" and _is_task_build_file(path, root):
+                seats = (
+                    tuple(config.agents)
+                    if config is not None
+                    and config.agents
+                    and path == paths.environment_dir / "docker-compose.yaml"
+                    else ()
+                )
+                seat_kwargs = {"seats": seats} if seats else {}
                 # One Compose file may be reused by verifiers with different envs.
                 for env in contexts.get(path, [{}]):
-                    for finding in lint_compose(path, task_root=root, task_env=env):
+                    for finding in lint_compose(
+                        path, task_root=root, task_env=env, **seat_kwargs
+                    ):
                         if finding not in findings:
                             findings.append(finding)
     return sort_findings(

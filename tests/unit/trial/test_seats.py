@@ -315,12 +315,6 @@ async def test_regrade_refuses_seat_tasks(tmp_path: Path):
             "network_mode = 'no-network'",
             "only public network_mode",
         ),
-        (
-            ["maya", "raj", "lee"],
-            {},
-            "[verifier]\nenvironment_mode = 'separate'",
-            r"must run in main \(shared mode\)",
-        ),
     ],
 )
 async def test_launch_refusals_come_before_any_environment(

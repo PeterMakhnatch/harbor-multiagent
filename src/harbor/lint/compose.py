@@ -1,6 +1,7 @@
 import errno
 import json
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -159,6 +160,7 @@ def lint_compose(
     *,
     task_root: Path | None = None,
     task_env: dict[str, str] | None = None,
+    seats: tuple[str, ...] = (),
 ) -> list[LintFinding]:
     """Check Compose's normalized model without starting containers."""
     path = path.absolute()
@@ -259,8 +261,39 @@ def lint_compose(
         for service in data.get("services", {}).values()
         if service.get("build") and service.get("image")
     }
-    for name, service in data.get("services", {}).items():
+    services = data.get("services", {})
+    seat_names = set(seats)
+    seat_containers = {
+        services[seat].get("container_name") for seat in seats if seat in services
+    }
+    seat_namespace_targets = {f"service:{seat}" for seat in seats} | {
+        f"container:{container}" for container in seat_containers if container
+    }
+    volume_mounts: list[tuple[str, str, str, PurePosixPath, bool]] = []
+    for name, service in services.items():
         field = f"services.{name}"
+        if name in seat_names:
+            user = str(service.get("user") or "").partition(":")[0].strip()
+            if user == "root" or not user.strip("0"):
+                emit(
+                    LintRule.ROOT_AGENT,
+                    f"{field}.user",
+                    "Seat user is omitted or root; configure a non-root user.",
+                )
+        for namespace in ("network_mode", "pid", "ipc"):
+            value = service.get(namespace)
+            if not value or not seats:
+                continue
+            if name in seat_names:
+                shared = value == "host" or value.startswith(("service:", "container:"))
+            else:
+                shared = value in seat_namespace_targets
+            if shared:
+                emit(
+                    LintRule.SEAT_SHARED_NAMESPACE,
+                    f"{field}.{namespace}",
+                    "Seat services must use isolated PID, IPC, and network namespaces.",
+                )
         image = service.get("image")
         if (
             image
@@ -300,7 +333,41 @@ def lint_compose(
                         location,
                         "Bind mount requires a source path.",
                     )
-            elif mount["type"] == "volume" and source in local_binds:
-                device, driver_read_only = local_binds[source]
-                bind(device, location, read_only=read_only or driver_read_only)
+            elif mount["type"] == "volume" and source:
+                if source in local_binds:
+                    device, driver_read_only = local_binds[source]
+                    bind(device, location, read_only=read_only or driver_read_only)
+                if not seats:
+                    continue
+                volume = data.get("volumes", {}).get(source, {})
+                subpath = str(mount.get("volume", {}).get("subpath", ""))
+                relative = PurePosixPath(posixpath.normpath("/" + subpath.lstrip("/")))
+                volume_mounts.append(
+                    (
+                        name,
+                        location,
+                        str(volume.get("name", source)),
+                        relative,
+                        read_only,
+                    )
+                )
+    for name, location, volume, subpath, read_only in volume_mounts:
+        if name not in seat_names or read_only:
+            continue
+        for other, _, other_volume, other_subpath, other_read_only in volume_mounts:
+            overlaps = subpath.is_relative_to(
+                other_subpath
+            ) or other_subpath.is_relative_to(subpath)
+            if (
+                other != name
+                and volume == other_volume
+                and overlaps
+                and (other in seat_names or not other_read_only)
+            ):
+                emit(
+                    LintRule.SEAT_SHARED_VOLUME,
+                    location,
+                    "A writable seat volume is shared; use a dedicated volume and subpath.",
+                )
+                break
     return sort_findings(findings)
