@@ -269,7 +269,12 @@ def test_streamed_trajectory_carries_referenced_media(tmp_path):
     assert len(list((agent.logs_dir / "images").iterdir())) == 1
 
 
-def _media_trajectory(reference: str) -> Trajectory:
+def _media_trajectory(reference: str | ImageSource) -> Trajectory:
+    source = (
+        ImageSource(media_type="image/png", path=reference)
+        if isinstance(reference, str)
+        else reference
+    )
     return Trajectory(
         session_id="session",
         agent=Agent(name="codex", version="1"),
@@ -281,7 +286,7 @@ def _media_trajectory(reference: str) -> Trajectory:
                     ContentPart(type="text", text="shot"),
                     ContentPart(
                         type="image",
-                        source=ImageSource(media_type="image/png", path=reference),
+                        source=source,
                     ),
                 ],
             )
@@ -328,7 +333,9 @@ def test_streamed_media_copy_stays_inside_the_agent_dir(tmp_path, reference):
     (agent_dir / "images" / "linkdir").symlink_to(tmp_path)
     step_dir = tmp_path / "steps" / "run" / "agent"
 
-    _copy_referenced_media(agent_dir, _media_trajectory(reference), step_dir)
+    # Exercise the copy boundary even for malformed references in legacy objects.
+    source = ImageSource.model_construct(media_type="image/png", path=reference)
+    _copy_referenced_media(agent_dir, _media_trajectory(source), step_dir)
 
     assert not step_dir.exists() or not any(step_dir.rglob("*"))
     assert secret.read_bytes() == b"outside"

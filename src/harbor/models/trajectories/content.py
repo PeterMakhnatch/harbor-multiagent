@@ -4,9 +4,25 @@ Added in ATIF-v1.6 to support multimodal content (images) in trajectories.
 Extended in ATIF-v1.8 with audio.
 """
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
+
+from harbor.models.trajectories.subagent_trajectory_ref import _validate_reference_path
+
+_MAX_CONTENT_LENGTH = 16 * 1024 * 1024
+_MAX_MEDIA_REFERENCE_LENGTH = 32_768
+_BoundedText = Annotated[str, Field(max_length=_MAX_CONTENT_LENGTH)]
+
+
+def _validate_media_path(value: str) -> str:
+    return _validate_reference_path(
+        value, max_reference_length=_MAX_MEDIA_REFERENCE_LENGTH
+    )
+
+
+_MediaPath = Annotated[_BoundedText, AfterValidator(_validate_media_path)]
+
 
 # Canonical audio MIME types, chosen to cover what multimodal and transcription
 # APIs actually accept: Gemini audio understanding (wav, mp3, aiff, aac, ogg,
@@ -51,7 +67,7 @@ class ImageSource(BaseModel):
         default=...,
         description="MIME type of the image",
     )
-    path: str = Field(
+    path: _MediaPath = Field(
         default=...,
         description=(
             "Location of the image. Can be a relative or absolute file path, or a URL."
@@ -75,7 +91,7 @@ class AudioSource(BaseModel):
         default=...,
         description="MIME type of the audio",
     )
-    path: str = Field(
+    path: _MediaPath = Field(
         default=...,
         description=(
             "Location of the audio. Can be a relative or absolute file path, or a URL."
@@ -84,6 +100,7 @@ class AudioSource(BaseModel):
     duration_sec: float | None = Field(
         default=None,
         ge=0,
+        allow_inf_nan=False,
         description=(
             "Optional duration of the audio in seconds. Useful for cost "
             "accounting and dataset statistics; omit when unknown."
@@ -114,7 +131,7 @@ class ContentPart(BaseModel):
         default=...,
         description="The type of content",
     )
-    text: str | None = Field(
+    text: _BoundedText | None = Field(
         default=None,
         description="Text content. Required when type='text'.",
     )
