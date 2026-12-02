@@ -1,6 +1,8 @@
 """Unit tests for the generic ACP agent."""
 
 import json
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -43,6 +45,17 @@ LOCAL_REGISTRY_ENTRY = {
         "local": {
             "cmd": "node",
             "args": ["/opt/local-acp/server.js"],
+        }
+    },
+}
+
+
+MESSAGE_EVENT = {
+    "event_type": "session_update",
+    "payload": {
+        "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Finished"},
         }
     },
 }
@@ -687,6 +700,8 @@ class TestAcpAgentPostRun:
         assert trajectory["final_metrics"]["total_prompt_tokens"] == 101
         assert trajectory["final_metrics"]["total_completion_tokens"] == 12
         assert trajectory["final_metrics"]["total_cost_usd"] == 0.12
+        assert trajectory["final_metrics"]["total_cached_tokens"] == 7
+        assert trajectory["steps"][-1]["metrics"]["cached_tokens"] == 7
 
         assert context.cost_usd == 0.12
         assert context.n_input_tokens == 101
@@ -880,6 +895,192 @@ class TestAcpAgentPostRun:
         assert trajectory["steps"][4]["metrics"]["prompt_tokens"] == 201
         assert trajectory["steps"][4]["metrics"]["completion_tokens"] == 21
         assert trajectory["final_metrics"]["total_steps"] == 5
+        assert "cached_tokens" not in trajectory["steps"][-1]["metrics"]
+        assert "total_cached_tokens" not in trajectory["final_metrics"]
+
+    def test_rejects_summary_outside_logs_but_keeps_local_events(self, tmp_path):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        outside = tmp_path / "summary"
+        outside.write_text(json.dumps({"instruction": "Not from this run"}))
+        (logs / "acp-summary.json").symlink_to(outside)
+        (logs / "acp-events.jsonl").write_text(json.dumps(MESSAGE_EVENT))
+        context = AgentContext()
+        AcpAgent(
+            logs_dir=logs, registry_entry=REGISTRY_ENTRY
+        ).populate_context_post_run(context)
+
+        assert context.is_empty()
+        trajectory = json.loads((logs / "trajectory.json").read_text())
+        assert [step["message"] for step in trajectory["steps"]] == ["Finished"]
+
+    @pytest.mark.parametrize(
+        "kind", ["missing", "empty", "corrupt", "directory", "loop", "outside"]
+    )
+    def test_unusable_events_remove_stale_trajectory(self, tmp_path, kind):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        events = logs / "acp-events.jsonl"
+        if kind == "outside":
+            outside = tmp_path / "events"
+            outside.write_text(json.dumps(MESSAGE_EVENT))
+            events.symlink_to(outside)
+        elif kind == "directory":
+            events.mkdir()
+        elif kind == "loop":
+            events.symlink_to(events)
+        elif kind in ("empty", "corrupt"):
+            events.write_text("" if kind == "empty" else '42\n["bad"]\n{')
+        trajectory = logs / "trajectory.json"
+        trajectory.write_text("stale")
+        (logs / "acp-summary.json").write_text('{"instruction":"current"}')
+        context = AgentContext()
+        AcpAgent(
+            logs_dir=logs, registry_entry=REGISTRY_ENTRY
+        ).populate_context_post_run(context)
+
+        assert not trajectory.exists()
+        assert context.metadata["acp"]["registry_entry_id"] == "codex-acp"
+
+    def test_reads_contained_links_with_replacement_decoding(self, temp_dir):
+        summary = temp_dir / "summary"
+        summary.write_bytes(b'{"instruction":"run \xff"}')
+        (temp_dir / "acp-summary.json").symlink_to(summary)
+        events = temp_dir / "events"
+        events.write_bytes(
+            json.dumps(MESSAGE_EVENT).encode().replace(b"Finished", b"done \xff")
+        )
+        (temp_dir / "acp-events.jsonl").symlink_to(events)
+        agent = AcpAgent(logs_dir=temp_dir, registry_entry=REGISTRY_ENTRY)
+        agent.populate_context_post_run(AgentContext())
+
+        trajectory = json.loads((temp_dir / "trajectory.json").read_text())
+        assert [s["message"] for s in trajectory["steps"]] == [
+            "run \ufffd",
+            "done \ufffd",
+        ]
+
+    @pytest.mark.parametrize(
+        "summary",
+        [
+            {"latest_usage_update": [1], "prompt_response": "error", "session": 1},
+            {
+                "latest_usage_update": {"cost": "unknown"},
+                "prompt_response": {"usage": [1]},
+            },
+            {"latest_usage_update": {"cost": {"amount": 1, "currency": 123}}},
+            {"latest_usage_update": {"cost": {"amount": 1, "currency": "EUR"}}},
+        ],
+    )
+    def test_malformed_fields_leave_metrics_unset(self, temp_dir, summary):
+        (temp_dir / "acp-summary.json").write_text(json.dumps(summary))
+        (temp_dir / "acp-events.jsonl").write_text(json.dumps(MESSAGE_EVENT))
+        context = AgentContext()
+        AcpAgent(
+            logs_dir=temp_dir, registry_entry=REGISTRY_ENTRY
+        ).populate_context_post_run(context)
+
+        assert context.metadata["acp"]["initial_session_models"] is None
+        assert context.cost_usd is context.n_input_tokens is None
+        trajectory = json.loads((temp_dir / "trajectory.json").read_text())
+        assert trajectory["session_id"] == "codex-acp-unknown-session"
+        assert trajectory["final_metrics"] == {"total_steps": 1}
+
+    @pytest.mark.parametrize(
+        ("value", "tokens", "cost"),
+        [
+            (True, None, None),
+            (-1, None, None),
+            (float("nan"), None, None),
+            (float("inf"), None, None),
+            ("3", None, None),
+            (1.5, None, 1.5),
+            (0, 0, 0.0),
+            (3.0, 3, 3.0),
+            (10**310, 10**310, None),
+            (sys.float_info.max, int(sys.float_info.max), sys.float_info.max),
+        ],
+    )
+    def test_usage_validation_matches_context_step_and_totals(
+        self, temp_dir, value, tokens, cost
+    ):
+        usage = dict.fromkeys(
+            ("inputTokens", "outputTokens", "cachedReadTokens"), value
+        )
+        (temp_dir / "acp-summary.json").write_text(
+            json.dumps(
+                {
+                    "prompt_response": {"usage": usage},
+                    "latest_usage_update": {
+                        "cost": {"currency": "usd", "amount": value}
+                    },
+                }
+            )
+        )
+        (temp_dir / "acp-events.jsonl").write_text(json.dumps(MESSAGE_EVENT))
+        context = AgentContext()
+        AcpAgent(
+            logs_dir=temp_dir, registry_entry=REGISTRY_ENTRY
+        ).populate_context_post_run(context)
+
+        assert (
+            context.n_input_tokens,
+            context.n_output_tokens,
+            context.n_cache_tokens,
+        ) == (tokens,) * 3
+        assert context.cost_usd == cost
+        trajectory = json.loads((temp_dir / "trajectory.json").read_text())
+        step = trajectory["steps"][-1].get("metrics", {})
+        totals = trajectory["final_metrics"]
+        for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+            assert step.get(key) == totals.get("total_" + key) == tokens
+        if tokens is not None:
+            assert step.get("cost_usd") == cost
+        assert totals.get("total_cost_usd") == cost
+
+    @pytest.mark.parametrize(
+        ("requested", "expected"), [("requested", "requested"), (42, "configured")]
+    )
+    def test_conversion_skips_non_events_and_invalid_model_ids(
+        self, temp_dir, requested, expected
+    ):
+        agent = AcpAgent(
+            logs_dir=temp_dir, registry_entry=REGISTRY_ENTRY, model_name="configured"
+        )
+        trajectory = agent._convert_events_to_trajectory(
+            summary={"resolved_session_model_id": [1], "requested_model": requested},
+            events=[None, "invalid", MESSAGE_EVENT],
+        )
+        assert trajectory.agent.model_name == expected
+        assert [(s.model_name, s.message) for s in trajectory.steps] == [
+            (expected, "Finished")
+        ]
+
+    def test_output_collision_preserves_file_and_context(self, temp_dir, monkeypatch):
+        trajectory = temp_dir / "trajectory.json"
+        target = temp_dir / "other-file"
+        target.write_text("keep")
+        (temp_dir / "acp-events.jsonl").write_text(json.dumps(MESSAGE_EVENT))
+        (temp_dir / "acp-summary.json").write_text(
+            '{"prompt_response":{"usage":{"inputTokens":12}}}'
+        )
+        original_open = Path.open
+
+        def open_with_collision(path, *args, **kwargs):
+            if path == trajectory:
+                path.symlink_to(target)
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", open_with_collision)
+        context = AgentContext()
+        AcpAgent(
+            logs_dir=temp_dir, registry_entry=REGISTRY_ENTRY
+        ).populate_context_post_run(context)
+
+        assert trajectory.is_symlink()
+        assert target.read_text() == "keep"
+        assert context.n_input_tokens == 12
+        assert context.metadata["acp"]["registry_entry_id"] == "codex-acp"
 
 
 class TestAcpAgentRun:
