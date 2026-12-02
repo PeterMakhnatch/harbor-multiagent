@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-from dataclasses import dataclass, field
+import ipaddress
+import os
+import re
+import sys
+from dataclasses import dataclass, field, replace
 from typing import ClassVar
+from urllib.parse import urlsplit
 
-from runta import AsyncRunta
+from runta import AsyncRunta, ConfigError
 
 from harbor.utils.async_cleanup import register_async_cleanup
 from harbor.utils.logger import logger
@@ -15,10 +20,68 @@ from harbor.utils.logger import logger
 
 @dataclass(frozen=True)
 class RuntaClientConfig:
-    endpoint: str | None
+    endpoint: str | None = field(repr=False)
     token: str | None = field(repr=False)
     timeout: float
     connection_pool_maxsize: int | None = 250
+
+    def validated(self) -> RuntaClientConfig:
+        endpoint = self.endpoint
+        token = self.token
+        if endpoint is None:
+            endpoint = os.getenv("RUNTA_ENDPOINT", "").strip() or None
+        if token is None:
+            token = os.getenv("RUNTA_TOKEN", "").strip() or None
+        _validate_credentials(endpoint, token)
+        if (
+            isinstance(self.timeout, bool)
+            or not isinstance(self.timeout, (int, float))
+            or not 0 < self.timeout <= sys.float_info.max
+        ):
+            raise ValueError("Runta request timeout must be finite and positive")
+        if endpoint != self.endpoint or token != self.token:
+            return replace(self, endpoint=endpoint, token=token)
+        return self
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_credentials(endpoint: str | None, token: str | None) -> None:
+    if endpoint is not None:
+        if not isinstance(endpoint, str) or any(
+            char.isspace() or ord(char) < 32 or ord(char) == 127 for char in endpoint
+        ):
+            raise ValueError("Invalid Runta endpoint")
+        try:
+            url = urlsplit(endpoint)
+            valid = (
+                bool(url.hostname)
+                and (
+                    url.scheme == "https"
+                    or (url.scheme == "http" and _is_loopback(url.hostname or ""))
+                )
+                and "@" not in url.netloc
+                and re.fullmatch(r"(?:\[[^]]+\]|[^:\[\]]+)(?::[0-9]+)?", url.netloc)
+                and (url.port is None or url.port > 0)
+                and not any(char in endpoint for char in "?#\\")
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError(
+                "Runta endpoint must be HTTPS (or loopback HTTP) without credentials, query or fragment"
+            )
+    if token is not None and (
+        not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token)
+    ):
+        raise ValueError("Runta token must contain only visible ASCII characters")
 
 
 class RuntaClientLease:
@@ -103,13 +166,21 @@ class RuntaClientManager:
         async with self._lock:
             if self._close_task is not None:
                 raise RuntimeError("Runta shared client is closing")
+            config = config.validated()
             if self._client is None:
-                client = AsyncRunta(
-                    endpoint=config.endpoint,
-                    token=config.token,
-                    timeout=config.timeout,
-                    connection_pool_maxsize=config.connection_pool_maxsize,
-                )
+                try:
+                    client = AsyncRunta(
+                        endpoint=config.endpoint,
+                        token=config.token,
+                        timeout=config.timeout,
+                        connection_pool_maxsize=config.connection_pool_maxsize,
+                    )
+                except (ConfigError, OSError, UnicodeError):
+                    client = None
+                if client is None:
+                    raise ConfigError(
+                        "Could not initialize Runta client; check endpoint and token settings"
+                    )
                 self._client = client
                 self._config = config
                 self._loop = asyncio.get_running_loop()
@@ -167,9 +238,10 @@ class RuntaClientManager:
 
     def _log_idle_close_error(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled() and (error := task.exception()) is not None:
+            sanitized = RuntimeError("Runta client close failed")
             self._logger.debug(
                 "Failed to close idle Runta client",
-                exc_info=(type(error), error, error.__traceback__),
+                exc_info=sanitized.with_traceback(error.__traceback__),
             )
 
     def _cleanup_sync(self) -> None:
@@ -190,6 +262,4 @@ class RuntaClientManager:
             else:
                 self._logger.debug("Runta client exit cleanup requires its owning loop")
         except (Exception, asyncio.CancelledError):
-            self._logger.debug(
-                "Could not close Runta client at process exit", exc_info=True
-            )
+            self._logger.debug("Could not close Runta client at process exit")

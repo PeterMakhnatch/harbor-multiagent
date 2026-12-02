@@ -13,19 +13,23 @@ def test_fetch_json_uses_bounded_timeout(monkeypatch):
         def __exit__(self, exc_type, exc, tb):
             return False
 
-        def read(self):
+        def read(self, size):
+            captured["size"] = size
             return b'{"ok": true}'
 
-    def _fake_urlopen(request, timeout):
-        captured["request"] = request
-        captured["timeout"] = timeout
-        return _Response()
+    class _Opener:
+        def open(self, request, timeout):
+            captured["request"] = request
+            captured["timeout"] = timeout
+            return _Response()
 
-    monkeypatch.setattr("harbor.agents.installed.acp_registry.urlopen", _fake_urlopen)
+    monkeypatch.setattr(acp_registry, "build_opener", lambda *args: _Opener())
 
-    assert acp_registry._fetch_json("https://example.com/agent.json") == {"ok": True}
-    assert captured["request"].full_url == "https://example.com/agent.json"
+    url = "https://raw.githubusercontent.com/agentclientprotocol/registry/main/opencode/agent.json"
+    assert acp_registry._fetch_json(url) == {"ok": True}
+    assert captured["request"].full_url == url
     assert captured["timeout"] == 30.0
+    assert captured["size"] == acp_registry._MAX_FETCH_BYTES + 1
 
 
 def test_parse_registry_spec_supports_optional_version():
@@ -41,20 +45,23 @@ def test_parse_registry_spec_supports_optional_version():
 
 
 def test_resolve_registry_entry_can_find_historical_version(tmp_path, monkeypatch):
+    old_sha = "a" * 40
+    new_sha = "b" * 40
+
     def _fake_fetch_json(url: str):
         if url.endswith("/main/opencode/agent.json"):
             return {"id": "opencode", "version": "1.3.9"}
         if "commits?path=opencode%2Fagent.json" in url and url.endswith(
             "&per_page=100&page=1"
         ):
-            return [{"sha": "sha-old"}, {"sha": "sha-new"}]
+            return [{"sha": old_sha}, {"sha": new_sha}]
         if "commits?path=opencode%2Fagent.json" in url and url.endswith(
             "&per_page=100&page=2"
         ):
             return []
-        if url.endswith("/sha-old/opencode/agent.json"):
+        if url.endswith(f"/{old_sha}/opencode/agent.json"):
             return {"id": "opencode", "version": "1.2.0"}
-        if url.endswith("/sha-new/opencode/agent.json"):
+        if url.endswith(f"/{new_sha}/opencode/agent.json"):
             return {"id": "opencode", "version": "1.3.8"}
         raise AssertionError(f"Unexpected URL: {url}")
 
