@@ -1,7 +1,8 @@
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from typer import Argument, Option, Typer
 
@@ -11,7 +12,7 @@ from harbor.agents.agent_auth_resolution import (
 )
 from harbor.agents.base import BaseAgent
 from harbor.agents.factory import AgentFactory
-from harbor.cli.options import print_options_table
+from harbor.cli.options import print_options_table, validate_cli_name
 from harbor.cli.utils import run_async
 from harbor.hub.agent_catalog import (
     HarborHubAgentCatalogError,
@@ -25,6 +26,11 @@ agents_app = Typer(
 console = Console()
 
 
+def _abort(message: object) -> NoReturn:
+    console.print(f"[red]Error:[/red] {escape(str(message))}")
+    raise SystemExit(1) from None
+
+
 def _load_hub_catalog(
     agent_names: list[str] | None = None, *, include_options: bool = True
 ) -> dict[str, dict[str, Any] | None]:
@@ -33,16 +39,15 @@ def _load_hub_catalog(
             fetch_harbor_hub_agent_catalog(agent_names, include_options=include_options)
         )
     except HarborHubAgentCatalogError as exc:
-        console.print(f"[red]Error:[/red] {exc}")
-        raise SystemExit(1) from None
+        _abort(exc)
 
 
 def _resolve_agent_class(name: str) -> type[BaseAgent]:
+    validate_cli_name(name, "Agent")
     try:
         return AgentFactory.get_agent_class_from_config(AgentConfig(name=name))
     except (TypeError, ValueError) as exc:
-        console.print(f"[red]Error:[/red] {exc}")
-        raise SystemExit(1) from None
+        _abort(exc)
 
 
 @agents_app.command("schema")
@@ -61,35 +66,24 @@ def schema_cmd(
     ] = False,
 ) -> None:
     """Print the user-facing kwargs an agent accepts."""
-    if hub:
-        catalog = _load_hub_catalog([name])
-        if name not in catalog:
-            console.print(f"[red]Error:[/red] Unknown Harbor Hub agent: {name}")
-            raise SystemExit(1)
-        schema = catalog[name]
-        if schema is None:
-            console.print(
-                f"[red]Error:[/red] Agent {name!r} does not declare an options_model"
-            )
-            raise SystemExit(1)
+    try:
+        if hub:
+            validate_cli_name(name, "Agent")
+            catalog = _load_hub_catalog([name])
+            if name not in catalog:
+                _abort(f"Unknown Harbor Hub agent: {name}")
+            title, schema = name, catalog[name]
+            if schema is None:
+                _abort(f"Agent {name!r} does not declare an options_model")
+        else:
+            agent_class = _resolve_agent_class(name)
+            title, schema = agent_class.name(), agent_class.options_schema()
         if as_json:
             print(json.dumps(schema, indent=2, ensure_ascii=False))
-            return
-        print_options_table(name, schema)
-        return
-
-    agent_class = _resolve_agent_class(name)
-    try:
-        schema = agent_class.options_schema()
+        else:
+            print_options_table(title, schema)
     except ValueError as exc:
-        console.print(f"[red]Error:[/red] {exc}")
-        raise SystemExit(1) from None
-
-    if as_json:
-        print(json.dumps(schema, indent=2, ensure_ascii=False))
-        return
-
-    print_options_table(agent_class.name(), schema)
+        _abort(exc)
 
 
 @agents_app.command("list")
@@ -106,26 +100,16 @@ def list_cmd(
     """List local or deployed Harbor Hub agent names."""
     if hub:
         names = sorted(_load_hub_catalog(include_options=False))
-        if as_json:
-            print(json.dumps(names, indent=2, ensure_ascii=False))
-            return
-
-        table = Table(title="Harbor Hub agents", show_lines=False)
-        table.add_column("Name", style="cyan")
-        for name in names:
-            table.add_row(name)
-        console.print(table)
-        return
-
-    names = AgentFactory.registered_names()
+    else:
+        names = AgentFactory.registered_names()
     if as_json:
         print(json.dumps(names, indent=2, ensure_ascii=False))
         return
 
-    table = Table(title="Agents", show_lines=False)
+    table = Table(title="Harbor Hub agents" if hub else "Agents", show_lines=False)
     table.add_column("Name", style="cyan")
     for name in names:
-        table.add_row(name)
+        table.add_row(escape(name))
     console.print(table)
 
 
@@ -194,17 +178,17 @@ def auth_cmd(
     provider_table.add_column("Setting")
     provider_table.add_column("Value")
     provider_table.add_row(
-        "Default provider", str(schema["default_provider"] or "none")
+        "Default provider", escape(schema["default_provider"] or "none")
     )
     provider_table.add_row(
-        "Default base URL", str(schema["default_base_url"] or "none")
+        "Default base URL", escape(schema["default_base_url"] or "none")
     )
     for label, key in (
         ("Provider API key names", "provider_api_key_candidate_names"),
         ("Provider base URL names", "provider_base_url_candidate_names"),
         ("Provider extra environment variables", "provider_extra_env_names"),
     ):
-        provider_table.add_row(label, ", ".join(schema[key]) or "none")
+        provider_table.add_row(label, escape(", ".join(schema[key]) or "none"))
     console.print(provider_table)
     table = Table(title="Agent connection settings", show_lines=False)
     table.add_column("Setting")
@@ -233,16 +217,18 @@ def auth_cmd(
                     if key == "api_key_destination_names"
                     else "unknown"
                 )
-        table.add_row(label, display)
+        table.add_row(label, escape(display))
     table.add_row(
         "Default API formats",
-        "; ".join(
-            f"{provider}: {model_api_format}"
-            for provider, model_api_format in schema[
-                "default_api_format_by_provider"
-            ].items()
-        )
-        or "none",
+        escape(
+            "; ".join(
+                f"{provider}: {model_api_format}"
+                for provider, model_api_format in schema[
+                    "default_api_format_by_provider"
+                ].items()
+            )
+            or "none"
+        ),
     )
     table.add_row(
         "Accepts custom base URL",
