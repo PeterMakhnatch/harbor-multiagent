@@ -888,6 +888,86 @@ class TestPiPopulateContext:
         assert context.n_input_tokens == 10
         assert context.n_output_tokens == 5
 
+    @pytest.mark.parametrize(
+        "bad", [None, True, -3, "1", float("nan"), float("inf"), float("-inf"), 0, 0.0]
+    )
+    def test_unpriced_stream_keeps_valid_sibling_tokens(self, temp_dir, bad):
+        usages = [
+            {"input": 4, "output": 2, "cost": {"total": 0.25}},
+            {"input": bad, "output": 5, "cacheRead": 3, "cost": {"total": bad}},
+        ]
+        self._write_jsonl(
+            temp_dir / "pi.txt",
+            [
+                {"type": "message_end", "message": {"role": "assistant", "usage": u}}
+                for u in usages
+            ],
+        )
+        context = AgentContext()
+        Pi(logs_dir=temp_dir).populate_context_post_run(context)
+        assert context.n_input_tokens == 7
+        assert context.n_output_tokens == 7
+        assert context.n_cache_tokens == 3
+        assert context.cost_usd is None
+
+    def test_malformed_stream_fields_do_not_hide_valid_usage(self, temp_dir):
+        self._write_jsonl(
+            temp_dir / "pi.txt",
+            [
+                None,
+                ["not an event"],
+                {"type": "message_end", "message": ["not a message"]},
+                {"type": "message_end", "message": {"role": "assistant", "usage": "?"}},
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "toolResult",
+                        "usage": {
+                            "input": None,
+                            "output": 9,
+                            "cacheRead": 2.5,
+                            "cacheWrite": 3,
+                            "cost": [1],
+                        },
+                    },
+                },
+            ],
+        )
+        context = AgentContext()
+        Pi(logs_dir=temp_dir).populate_context_post_run(context)
+        assert context.n_input_tokens == 3
+        assert context.n_output_tokens == 9
+        assert context.n_cache_tokens == 0
+        assert context.cost_usd is None
+
+    @pytest.mark.parametrize("kind", ["external", "dangling", "invalid_encoding"])
+    def test_unreadable_or_external_stream_leaves_context_untouched(
+        self, temp_dir, kind
+    ):
+        logs = temp_dir / "logs"
+        logs.mkdir()
+        stream = logs / "pi.txt"
+        if kind == "invalid_encoding":
+            stream.write_bytes(b"\xff")
+        elif kind == "dangling":
+            stream.symlink_to(logs / "missing")
+        else:
+            target = temp_dir / "other-stream"
+            self._write_jsonl(
+                target,
+                [
+                    {
+                        "type": "message_end",
+                        "message": {"role": "assistant", "usage": {"input": 9}},
+                    }
+                ],
+            )
+            stream.symlink_to(target)
+        context = AgentContext(n_input_tokens=7)
+        Pi(logs_dir=logs).populate_context_post_run(context)
+        assert context.n_input_tokens == 7
+        assert context.n_output_tokens is None
+
 
 class TestPiTrajectory:
     @staticmethod
@@ -1050,8 +1130,49 @@ class TestPiTrajectory:
         assert context.n_cache_tokens == 29
         assert context.cost_usd == pytest.approx(0.01)
 
+    @pytest.mark.parametrize("price_tool", [False, True])
+    def test_incomplete_cost_is_unknown_for_step_trajectory_and_context(
+        self, temp_dir, price_tool
+    ):
+        priced = {"input": 3, "output": 2, "cost": {"total": 0.25}}
+        unpriced = {"input": -4, "output": 5, "cacheRead": True}
+        self._write_session(
+            temp_dir,
+            [
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "toolCall", "id": "a", "name": "read"}],
+                        "usage": unpriced if price_tool else priced,
+                    },
+                },
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "a",
+                        "content": "result",
+                        "usage": priced if price_tool else unpriced,
+                    },
+                },
+            ],
+        )
+        context = AgentContext()
+        Pi(logs_dir=temp_dir).populate_context_post_run(context)
+        trajectory = json.loads((temp_dir / "trajectory.json").read_text())
+        merged = trajectory["steps"][0]["metrics"]
+        assert merged["prompt_tokens"] == context.n_input_tokens == 3
+        assert merged["completion_tokens"] == context.n_output_tokens == 7
+        assert merged.get("cost_usd") is None
+        assert trajectory["final_metrics"].get("total_cost_usd") is None
+        assert context.cost_usd is None
+
     @pytest.mark.asyncio
-    async def test_resume_counts_only_new_usage_and_marks_copied_steps(self, temp_dir):
+    @pytest.mark.parametrize("copied_cost", [0.005, None])
+    async def test_resume_counts_only_new_usage_and_marks_copied_steps(
+        self, temp_dir, copied_cost
+    ):
         agent = Pi(
             logs_dir=temp_dir,
             model_name="custom/test-model",
@@ -1089,7 +1210,7 @@ class TestPiTrajectory:
                             "input": 100,
                             "output": 50,
                             "cacheRead": 20,
-                            "cost": {"total": 0.005},
+                            "cost": {"total": copied_cost},
                         },
                     },
                 },
@@ -1122,6 +1243,7 @@ class TestPiTrajectory:
         assert trajectory["final_metrics"]["total_prompt_tokens"] == 50
         assert trajectory["final_metrics"]["total_completion_tokens"] == 20
         assert trajectory["final_metrics"]["total_cached_tokens"] == 10
+        assert trajectory["final_metrics"]["total_cost_usd"] == pytest.approx(0.002)
         assert trajectory["final_metrics"]["total_steps"] == 2
         assert trajectory["notes"] == (
             "final_metrics excludes steps marked is_copied_context; copied steps "
@@ -1230,7 +1352,12 @@ class TestPiTrajectory:
         assert context.n_cache_tokens == 4
         assert context.cost_usd == pytest.approx(0.04)
 
-    def test_uses_only_active_branch_and_preserves_branch_summary(self, temp_dir):
+    @pytest.mark.parametrize(
+        ("abandoned_cost", "run_cost"), [(0.10, pytest.approx(0.13)), (None, None)]
+    )
+    def test_uses_only_active_branch_and_preserves_branch_summary(
+        self, temp_dir, abandoned_cost, run_cost
+    ):
         agent = Pi(logs_dir=temp_dir, version="0.85.1")
         self._write_session(
             temp_dir,
@@ -1259,7 +1386,7 @@ class TestPiTrajectory:
                         "usage": {
                             "input": 100,
                             "output": 50,
-                            "cost": {"total": 0.10},
+                            "cost": {"total": abandoned_cost},
                         },
                     },
                 },
@@ -1325,7 +1452,7 @@ class TestPiTrajectory:
         assert trajectory["final_metrics"]["total_cost_usd"] == pytest.approx(0.03)
         assert context.n_input_tokens == 130
         assert context.n_output_tokens == 62
-        assert context.cost_usd == pytest.approx(0.13)
+        assert context.cost_usd == run_cost
 
     def test_preserves_model_visible_custom_messages_in_order(self, temp_dir):
         agent = Pi(logs_dir=temp_dir, version="0.85.1")
@@ -1504,3 +1631,66 @@ class TestPiTrajectory:
         assert not (temp_dir / "trajectory.json").exists()
         assert context.n_input_tokens == 8
         assert context.n_output_tokens == 3
+
+    @pytest.mark.parametrize("kind", ["external", "dangling"])
+    def test_skips_invalid_session_link_without_losing_valid_session(
+        self, temp_dir, kind
+    ):
+        logs = temp_dir / "logs"
+        event = {"type": "message", "message": {"role": "user", "content": "local"}}
+        self._write_session(logs, [event])
+        sessions = logs / "pi" / "sessions"
+        if kind == "external":
+            target = temp_dir / "other-session"
+            target.write_text(
+                json.dumps({"type": "custom_message", "content": "other"})
+            )
+            os.utime(sessions / "session.jsonl", (1, 1))
+        else:
+            target = sessions / "missing"
+        (sessions / "link.jsonl").symlink_to(target)
+        Pi(logs_dir=logs).populate_context_post_run(AgentContext())
+        trajectory = json.loads((logs / "trajectory.json").read_text())
+        assert [step["message"] for step in trajectory["steps"]] == ["local"]
+
+    @pytest.mark.parametrize("link_directory", [False, True])
+    @pytest.mark.parametrize("dangling", [False, True])
+    def test_image_link_cannot_write_outside_logs(
+        self, temp_dir, link_directory, dangling
+    ):
+        logs = temp_dir / "logs"
+        logs.mkdir()
+        images = logs / "images"
+        outside = temp_dir / "outside"
+        target = outside / "pi_image_1.png"
+        if not link_directory or not dangling:
+            outside.mkdir()
+        if not dangling:
+            target.write_bytes(b"unchanged")
+        if link_directory:
+            images.symlink_to(outside, target_is_directory=True)
+        else:
+            images.mkdir()
+            (images / target.name).symlink_to(target)
+        assert Pi(logs_dir=logs)._save_image("cG5n", "image/png", 1) == (None, None)
+        if dangling:
+            assert not target.exists()
+        else:
+            assert target.read_bytes() == b"unchanged"
+
+    def test_empty_tool_call_id_does_not_claim_an_observation(self, temp_dir):
+        calls = [{"type": "toolCall", "id": key, "name": "read"} for key in ("", "a")]
+        messages = [
+            {"role": "assistant", "content": calls},
+            {"role": "toolResult", "toolCallId": "", "content": "unattributed"},
+            {"role": "toolResult", "toolCallId": "a", "content": "matched"},
+        ]
+        self._write_session(
+            temp_dir, [{"type": "message", "message": m} for m in messages]
+        )
+        Pi(logs_dir=temp_dir).populate_context_post_run(AgentContext())
+        trajectory = json.loads((temp_dir / "trajectory.json").read_text())
+        results = trajectory["steps"][0]["observation"]["results"]
+        assert [(r["source_call_id"], r["content"]) for r in results] == [
+            ("a", "matched")
+        ]
