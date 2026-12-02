@@ -8,12 +8,12 @@ import logging
 import math
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from time import monotonic
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -28,13 +28,35 @@ from tenacity import (
 
 from harbor import __version__
 
-from ..options import CloudOptions
+from ..errors import validate_timeout
+from ..options import CloudOptions, validate_url
 
 USER_AGENT = f"harbor/{__version__}"
+_SEGMENT = re.compile(r"(?!\.{1,2}$)[A-Za-z0-9._~-]+")
+_ORIGIN_HEADERS = {"host", "authorization", "proxy-authorization", "cookie"}
+SERVICE_CODES = frozenset(
+    """unknown canceled cancelled invalidArgument deadlineExceeded notFound
+    alreadyExists permissionDenied resourceExhausted failedPrecondition aborted
+    outOfRange unimplemented internal unavailable dataLoss unauthenticated""".split()
+)
+
+
+def validate_base_url(address: str) -> str:
+    try:
+        base = validate_url(address)
+        segments = urlsplit(base).path.split("/")[1:]
+        if re.search(r"[\x00-\x20\x7f@?#\\%]", address) or not all(
+            map(_SEGMENT.fullmatch, segments)
+        ):
+            raise ValueError
+        httpx.URL(base)
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError("Invalid Sandboxes API base URL (HTTPS required)") from None
+    return base
 
 
 class SandboxEndpoint(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, hide_input_in_errors=True)
     uri: str
     sandbox: str
     sandbox_uid: str = Field(alias="sandboxUid")
@@ -44,12 +66,16 @@ class SandboxEndpoint(BaseModel):
 
 
 class SandboxCore(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     status: str
     etag: str
     endpoint: SandboxEndpoint | None = None
 
 
 class Sandbox(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     name: str
     uid: str
     core: SandboxCore
@@ -72,7 +98,10 @@ class Sandbox(BaseModel):
         expiry = self.effective_features.get("timeouts", {}).get("expiresAt")
         if not expiry:
             return None
-        expires = datetime.fromisoformat(expiry)
+        try:
+            expires = datetime.fromisoformat(expiry)
+        except (ValueError, TypeError):
+            raise ValueError("Cloud returned an invalid expiry") from None
         if expires.tzinfo is None or expires.utcoffset() is None:
             raise ValueError("Cloud returned an expiry without a timezone")
         return expires
@@ -81,28 +110,29 @@ class Sandbox(BaseModel):
 def resource_path(name: str, collection: str) -> str:
     """Only immutable resource names may contribute a URL path segment."""
     prefix = f"{collection}/"
-    if not name.startswith(prefix):
-        raise ValueError(f"Invalid {collection} resource name")
+    if collection not in {"sandboxes", "processes"} or not name.startswith(prefix):
+        raise ValueError("Invalid Sandboxes API resource name")
     identifier = name[len(prefix) :]
-    if not identifier or "/" in identifier or identifier in {".", ".."}:
+    if not _SEGMENT.fullmatch(identifier):
         raise ValueError(f"Invalid {collection} resource name")
-    return f"/v1/{collection}/{quote(identifier, safe='')}"
+    return f"/v1/{collection}/{identifier}"
 
 
 class ApiError(RuntimeError):
     """Structured service error; never include response bodies in diagnostics."""
 
-    def __init__(self, response: httpx.Response) -> None:
+    def __init__(self, response: httpx.Response, body: bytearray | None = None) -> None:
         self.response = response
         self.status = response.status_code
-        self.request_id = response.headers.get("x-request-id")
+        self.request_id = safe_id(response.headers.get("x-request-id"), response)
         try:
-            payload = response.json()
-        except ValueError:
+            raw = response.content if body is None else body
+            payload = json.loads(raw, parse_constant=_invalid_json_constant)
+        except (ValueError, RecursionError, httpx.ResponseNotRead):
             payload = {}
         if not isinstance(payload, dict):
             payload = {}
-        code = payload.get("code", "unknown")
+        code = payload.get("code") if 400 <= self.status < 600 else None
         self.code = code if isinstance(code, str) else "unknown"
         details = payload.get("details", [])
         self.details: list[dict[str, Any]] = (
@@ -111,13 +141,7 @@ class ApiError(RuntimeError):
             else []
         )
         # Server messages can reflect command arguments or supplied credentials.
-        safe_code = self.code if re.fullmatch(r"[A-Za-z_]+", self.code) else "unknown"
-        request_id = (
-            f"; request {self.request_id}"
-            if self.request_id
-            and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", self.request_id)
-            else ""
-        )
+        safe_code = self.code if self.code in SERVICE_CODES else "unknown"
         self.quota_kind: str | None = None
         self.quota_limit: int | None = None
         quota_hint = ""
@@ -135,9 +159,7 @@ class ApiError(RuntimeError):
                 self.quota_kind, limit = quota.groups()
                 self.quota_limit = int(limit)
                 quota_hint = f"; {self.quota_kind} sandbox quota limit={self.quota_limit}. Free an owned sandbox slot or request a quota increase"
-        super().__init__(
-            f"Sandboxes API {safe_code} (HTTP {self.status}{request_id}){quota_hint}"
-        )
+        super().__init__(f"Sandboxes API {safe_code} (HTTP {self.status}){quota_hint}")
 
 
 class RequestThrottled(ApiError):
@@ -160,7 +182,9 @@ class EndpointClient:
         prepare_request: Callable[[httpx.Request], Awaitable[None]] | None = None,
     ) -> None:
         self.http = http
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_base_url(base_url)
+        if expires_at is not None and expires_at.utcoffset() is None:
+            raise ValueError("Endpoint credential expiry must include a timezone")
         self.expires_at = expires_at
         self.prepare_request = prepare_request
         self.http.event_hooks["request"].append(self._mark_dispatch)
@@ -172,11 +196,9 @@ class EndpointClient:
             callback()
 
     def _url(self, path: str) -> str:
-        if not path.startswith("/v1/") or any(
-            part in {".", ".."} for part in path.split("/")
+        if not path.startswith("/v1/") or not all(
+            map(_SEGMENT.fullmatch, path.split("/")[1:])
         ):
-            raise ValueError("Invalid Sandboxes API path")
-        if "?" in path or "#" in path or "%" in path or "\\" in path:
             raise ValueError("Invalid Sandboxes API path")
         if self.expires_at is not None and datetime.now(UTC) >= self.expires_at:
             raise EndpointCredentialExpired(
@@ -184,8 +206,27 @@ class EndpointClient:
             )
         return self.base_url + path
 
+    async def _prepare(self, method: str, path: str, **kwargs: Any) -> httpx.Request:
+        url = self._url(path)
+        try:
+            headers = httpx.Headers(kwargs.get("headers"))
+            if not _ORIGIN_HEADERS.isdisjoint(headers):
+                raise ValueError
+            headers["Accept-Encoding"] = "identity"
+            kwargs["headers"] = headers
+            request = self.http.build_request(method, url, **kwargs)
+        except (TypeError, ValueError, httpx.InvalidURL):
+            raise ValueError("Invalid Sandboxes API request") from None
+        for timeout in request.extensions["timeout"].values():
+            validate_timeout(timeout)
+        if request.headers["host"] != request.url.netloc.decode("ascii"):
+            raise ValueError("Invalid Sandboxes API request host")
+        if self.prepare_request is not None:
+            await self.prepare_request(request)
+        return request
+
     @staticmethod
-    def _check(response: httpx.Response) -> None:
+    def _check(response: httpx.Response, body: bytearray | None = None) -> None:
         request = response.request
         path = request.url.path
         parent, _, name = path.rpartition("/")
@@ -222,7 +263,7 @@ class EndpointClient:
             )
             else ApiError
         )
-        raise error(response)
+        raise error(response, body)
 
     async def request(
         self,
@@ -241,24 +282,26 @@ class EndpointClient:
         if timeout is not None:
             kwargs["timeout"] = timeout
         deadline = timeout if timeout is not None else self.http.timeout.read
-        if deadline is not None and not isinstance(deadline, (int, float)):
-            raise TypeError("Invalid Sandboxes request timeout")
-        request = self.http.build_request(method, self._url(path), **kwargs)
         # Admission and authentication use the enclosing operation budget, so
         # waiting locally cannot consume the timeout for the network request.
-        if self.prepare_request is not None:
-            await self.prepare_request(request)
+        request = await self._prepare(method, path, **kwargs)
         try:
-            async with asyncio.timeout(deadline):
-                response = await self.http.send(request, follow_redirects=False)
+            async with asyncio.timeout(deadline), self._send(request) as response:
+                await response.aread()
         except TimeoutError as error:
-            raise httpx.ReadTimeout("Sandboxes API request deadline expired") from error
-        self._check(response)
+            error.args = ("Sandboxes API request deadline expired",)
+            error.__cause__ = None
+            raise httpx.ReadTimeout(str(error)) from error.with_traceback(None)
         if not response.content:
             if response.status_code == 204:
                 return {}
             raise ValueError("Sandboxes API returned an empty response")
-        payload = response.json()
+        if response.status_code == 204:
+            raise ValueError("Sandboxes API returned a body with HTTP 204")
+        try:
+            payload = response.json(parse_constant=_invalid_json_constant)
+        except (ValueError, RecursionError):
+            raise ValueError("Sandboxes API returned malformed JSON") from None
         if not isinstance(payload, dict):
             raise ValueError("Sandboxes API returned a non-object response")
         if response.status_code == 202 and not payload:
@@ -269,16 +312,39 @@ class EndpointClient:
     async def stream(
         self, method: str, path: str, **kwargs: Any
     ) -> AsyncIterator[httpx.Response]:
-        async with self.http.stream(
-            method, self._url(path), follow_redirects=False, **kwargs
-        ) as response:
-            if not response.is_success:
-                await response.aread()
-            self._check(response)
+        async with self._send(await self._prepare(method, path, **kwargs)) as response:
             yield response
+
+    @asynccontextmanager
+    async def _send(self, request: httpx.Request) -> AsyncIterator[httpx.Response]:
+        try:
+            response = await self.http.send(
+                request, stream=True, follow_redirects=False
+            )
+            async with aclosing(response):
+                body = None
+                encoding = response.headers.get("content-encoding", "identity").lower()
+                if response.status_code >= 400 and encoding == "identity":
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes(32 * 1024):
+                        if len(body) + len(chunk) > 65536:
+                            body.clear()
+                            break
+                        body.extend(chunk)
+                self._check(response, body)
+                yield response
+        except httpx.RequestError as error:
+            error.args = ("Sandboxes API transport failed",)
+            raise error.with_traceback(None) from None
+        except httpx.InvalidURL:
+            raise ValueError("Invalid Sandboxes API URL") from None
 
     async def aclose(self) -> None:
         await self.http.aclose()
+
+
+def _invalid_json_constant(_: str) -> None:
+    raise ValueError("Invalid JSON constant")
 
 
 def retry_delay(
@@ -297,8 +363,10 @@ def retry_delay(
                 parsedate_to_datetime(value).timestamp()
                 - datetime.now(UTC).timestamp(),
             )
-        except (TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError, OSError):
             return fallback(state)
+    if math.isfinite(delay) and delay > 3600:
+        raise error from None
     return delay if math.isfinite(delay) and delay >= 0 else fallback(state)
 
 
@@ -321,6 +389,9 @@ def management_retry_stop(
     timeout: float, attempts: int = 3
 ) -> Callable[[RetryCallState], bool]:
     """Use the remaining budget for confirmed admission throttles only."""
+    validate_timeout(timeout)
+    if type(attempts) is not int or not 1 <= attempts <= 11:
+        raise ValueError("SBX management requests allow 1 to 11 attempts")
     uncertain = False
 
     def stop(state: RetryCallState) -> bool:
@@ -378,8 +449,17 @@ async def retry[T](
     )(attempt)
 
 
-def safe_id(value: str | None) -> str | None:
-    return value if value and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value) else None
+def safe_id(value: str | None, response: httpx.Response | None = None) -> str | None:
+    if not value or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value):
+        return None
+    if response is not None:
+        try:
+            token = response.request.headers.get("authorization", "").partition(" ")[2]
+        except RuntimeError:
+            token = ""
+        if token and token in value:
+            return None
+    return value
 
 
 def failure_fields(error: BaseException) -> dict[str, object]:
@@ -387,8 +467,8 @@ def failure_fields(error: BaseException) -> dict[str, object]:
     if isinstance(error, ApiError):
         fields.update(
             status=error.status,
-            code=safe_id(error.code),
-            request_id=safe_id(error.request_id),
+            code=error.code if error.code in SERVICE_CODES else "unknown",
+            request_id=error.request_id,
             quota_kind=error.quota_kind,
             quota_limit=error.quota_limit,
         )
@@ -435,9 +515,9 @@ class Diagnostics:
             status=response.status_code,
             elapsed_sec=monotonic()
             - request.extensions.get("sbx_started", monotonic()),
-            request_id=safe_id(response.headers.get("x-request-id")),
-            trace_id=safe_id(response.headers.get("x-trace-id")),
-            traceparent=safe_id(response.headers.get("traceparent")),
+            request_id=safe_id(response.headers.get("x-request-id"), response),
+            trace_id=safe_id(response.headers.get("x-trace-id"), response),
+            traceparent=safe_id(response.headers.get("traceparent"), response),
         )
 
     @asynccontextmanager
