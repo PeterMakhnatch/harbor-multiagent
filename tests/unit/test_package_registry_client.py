@@ -1,6 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock, call
 
 import pytest
 import typer
@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 from harbor.cli.download import _download_dataset
 from harbor.cli.main import app
 from harbor.models.job.config import DatasetConfig, JobConfig
-from harbor.models.registry import DatasetMetadata, DatasetSummary
+from harbor.models.registry import DatasetFileInfo, DatasetMetadata, DatasetSummary
 from harbor.models.task.id import PackageTaskId
 from harbor.registry.client.base import (
     BaseRegistryClient,
@@ -335,6 +335,228 @@ async def test_download_fetches_files_when_dataset_has_no_tasks(tmp_path: Path) 
     assert (
         client._task_client.download_tasks.await_args.kwargs["dataset_versions"] == {}
     )
+
+
+@pytest.fixture
+def dataset_file_downloader(monkeypatch) -> AsyncMock:
+    downloader = AsyncMock()
+    monkeypatch.setattr(
+        "harbor.storage.package_downloads.download_package_artifact", downloader
+    )
+    monkeypatch.setattr(
+        "harbor.storage.package_downloads.package_download_session", MagicMock()
+    )
+    return downloader
+
+
+def _dataset_file_metadata(
+    *paths: str, name: str = "acme/benchmark", version: str | None = "version"
+) -> DatasetMetadata:
+    return DatasetMetadata(
+        name=name,
+        task_ids=[],
+        dataset_version_id="dataset-version-id",
+        dataset_version_content_hash=version,
+        files=[
+            DatasetFileInfo(path=path, storage_path="file", content_hash="hash")
+            for path in paths
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "version"),
+    [
+        ("acme", "version"),
+        ("acme/", "version"),
+        ("/benchmark", "version"),
+        ("../benchmark", "version"),
+        ("acme/.", "version"),
+        ("acme/sub/benchmark", "version"),
+        ("acme\\org/benchmark", "version"),
+        ("acme/bench\0mark", "version"),
+        ("C:acme/benchmark", "version"),
+        ("acme/benchmark", ""),
+        ("acme/benchmark", "."),
+        ("acme/benchmark", ".."),
+        ("acme/benchmark", "nested/version"),
+        ("acme/benchmark", "nested\\version"),
+        ("acme/benchmark", "ver\0sion"),
+        ("acme/benchmark", "C:version"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_dataset_files_reject_invalid_default_cache_segments(
+    monkeypatch, tmp_path: Path, dataset_file_downloader: AsyncMock, name, version
+) -> None:
+    monkeypatch.setattr("harbor.constants.DATASET_CACHE_DIR", tmp_path / "cache")
+    metadata = _dataset_file_metadata("valid.txt", name=name, version=version)
+
+    with pytest.raises(ValueError, match="Invalid dataset (name|version)"):
+        await PackageDatasetClient().download_dataset_files(metadata)
+
+    dataset_file_downloader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("paths", "version", "explicit_output"),
+    [((), "", False), (("file.txt",), None, False), (("file.txt",), "", True)],
+)
+@pytest.mark.asyncio
+async def test_dataset_files_preserve_early_return(
+    tmp_path: Path, dataset_file_downloader: AsyncMock, paths, version, explicit_output
+) -> None:
+    metadata = _dataset_file_metadata(*paths, name="invalid", version=version)
+
+    result = await PackageDatasetClient().download_dataset_files(
+        metadata, output_dir=tmp_path if explicit_output else None
+    )
+
+    assert result == {}
+    dataset_file_downloader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "../escape",
+        "/abs",
+        "a\\b",
+        "a/./b",
+        "a/../b",
+        "./a",
+        "a/\0b",
+        "C:relative",
+        "nested/C:relative",
+    ],
+)
+@pytest.mark.asyncio
+async def test_dataset_files_reject_invalid_path_before_transfer(
+    tmp_path: Path, dataset_file_downloader: AsyncMock, path: str
+) -> None:
+    metadata = _dataset_file_metadata("valid.txt", path)
+
+    with pytest.raises(ValueError, match="Invalid dataset file path"):
+        await PackageDatasetClient().download_dataset_files(
+            metadata, output_dir=tmp_path
+        )
+
+    dataset_file_downloader.assert_not_called()
+
+
+@pytest.mark.parametrize("duplicate", ["nested/file.txt", "nested//file.txt"])
+@pytest.mark.asyncio
+async def test_dataset_files_reject_duplicate_destination_before_transfer(
+    tmp_path: Path, dataset_file_downloader: AsyncMock, duplicate: str
+) -> None:
+    metadata = _dataset_file_metadata("nested/file.txt", duplicate)
+
+    with pytest.raises(ValueError, match="Duplicate dataset file path"):
+        await PackageDatasetClient().download_dataset_files(
+            metadata, output_dir=tmp_path
+        )
+
+    dataset_file_downloader.assert_not_called()
+
+
+@pytest.mark.parametrize("symlink_kind", ["file", "directory", "cache"])
+@pytest.mark.asyncio
+async def test_dataset_files_reject_cached_symlink_before_transfer(
+    tmp_path: Path, dataset_file_downloader: AsyncMock, symlink_kind: str
+) -> None:
+    cache_dir = tmp_path / "cache"
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "cached.txt").touch()
+
+    if symlink_kind == "cache":
+        cache_dir.symlink_to(target, target_is_directory=True)
+        path = "cached.txt"
+    else:
+        cache_dir.mkdir()
+        if symlink_kind == "file":
+            (cache_dir / "cached.txt").symlink_to(target / "cached.txt")
+            path = "cached.txt"
+        else:
+            (cache_dir / "nested").symlink_to(target, target_is_directory=True)
+            path = "nested/cached.txt"
+
+    metadata = _dataset_file_metadata("valid.txt", path)
+
+    with pytest.raises(ValueError, match="Symlink in dataset cache"):
+        await PackageDatasetClient().download_dataset_files(
+            metadata, output_dir=cache_dir
+        )
+
+    dataset_file_downloader.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_dataset_files_reject_default_cache_intermediate_symlink(
+    monkeypatch, tmp_path: Path, dataset_file_downloader: AsyncMock
+) -> None:
+    root = tmp_path / "cache"
+    target = root / "target"
+    cache_dir = target / "benchmark" / "version"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "cached.txt").touch()
+    (root / "acme").symlink_to(target, target_is_directory=True)
+    monkeypatch.setattr("harbor.constants.DATASET_CACHE_DIR", root)
+    metadata = _dataset_file_metadata("valid.txt", "cached.txt")
+
+    with pytest.raises(ValueError, match="Symlink in dataset cache"):
+        await PackageDatasetClient().download_dataset_files(metadata)
+
+    dataset_file_downloader.assert_not_called()
+
+
+@pytest.mark.parametrize("explicit_output", [False, True])
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.asyncio
+async def test_dataset_files_download_nested_paths(
+    monkeypatch,
+    tmp_path: Path,
+    dataset_file_downloader: AsyncMock,
+    explicit_output: bool,
+    overwrite: bool,
+) -> None:
+    root = tmp_path / "cache"
+    monkeypatch.setattr("harbor.constants.DATASET_CACHE_DIR", root)
+    output_dir = tmp_path / "output" if explicit_output else None
+    cache_dir = output_dir or root / "acme" / "benchmark" / "version"
+    first = cache_dir / "outer" / "new.txt"
+    cached = cache_dir / "nested" / "cached.txt"
+    cached.parent.mkdir(parents=True)
+    cached.touch()
+    metadata = _dataset_file_metadata("outer//new.txt", "nested/cached.txt")
+    result = await PackageDatasetClient().download_dataset_files(
+        metadata, output_dir=output_dir, overwrite=overwrite, transfer_id="transfer-id"
+    )
+
+    assert result == {"outer//new.txt": first, "nested/cached.txt": cached}
+    expected = [
+        call(
+            ANY,
+            "dataset",
+            "dataset-version-id",
+            first,
+            transfer_id="transfer-id",
+            path="outer//new.txt",
+        ),
+    ]
+    if overwrite:
+        expected.append(
+            call(
+                ANY,
+                "dataset",
+                "dataset-version-id",
+                cached,
+                transfer_id="transfer-id",
+                path="nested/cached.txt",
+            )
+        )
+    assert dataset_file_downloader.await_args_list == expected
 
 
 @pytest.mark.asyncio
