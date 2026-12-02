@@ -354,6 +354,10 @@ class SeatsTrial(SingleStepTrial):
                             environment=seat.environment,
                             context=context,
                         )
+        except asyncio.CancelledError as exc:
+            if not seat.stopped:
+                seat.result.exception_info = self._exception_info(exc)
+            raise
         except Exception as exc:
             if seat.stopped:
                 seat.logger.warning(f"Seat {seat.name!r} failed while stopping: {exc}")
