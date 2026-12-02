@@ -296,33 +296,55 @@ class TestSelectLsRemoteSha:
     def test_prefers_refs_heads_over_refs_for(self) -> None:
         from harbor.skills import select_ls_remote_sha
 
-        output = "aaaa\trefs/for/main\nbbbb\trefs/heads/main\n"
-        assert select_ls_remote_sha(output, "main") == "bbbb"
+        output = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/for/main\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/heads/main\n"
+        assert (
+            select_ls_remote_sha(output, "main")
+            == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        )
 
     def test_prefers_tag_over_review_ref(self) -> None:
         from harbor.skills import select_ls_remote_sha
 
-        output = "aaaa\trefs/for/v1.0\nbbbb\trefs/tags/v1.0\n"
-        assert select_ls_remote_sha(output, "v1.0") == "bbbb"
+        output = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/for/v1.0\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/v1.0\n"
+        assert (
+            select_ls_remote_sha(output, "v1.0")
+            == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        )
 
     def test_exact_head(self) -> None:
         from harbor.skills import select_ls_remote_sha
 
-        assert select_ls_remote_sha("cccc\tHEAD\n", "HEAD") == "cccc"
+        assert (
+            select_ls_remote_sha(
+                "cccccccccccccccccccccccccccccccccccccccc\tHEAD\n", "HEAD"
+            )
+            == "cccccccccccccccccccccccccccccccccccccccc"
+        )
 
     def test_fully_qualified_ref(self) -> None:
         from harbor.skills import select_ls_remote_sha
 
-        output = "dddd\trefs/heads/main\n"
-        assert select_ls_remote_sha(output, "refs/heads/main") == "dddd"
+        output = "dddddddddddddddddddddddddddddddddddddddd\trefs/heads/main\n"
+        assert (
+            select_ls_remote_sha(output, "refs/heads/main")
+            == "dddddddddddddddddddddddddddddddddddddddd"
+        )
 
     def test_suffix_match_skips_refs_for(self) -> None:
         from harbor.skills import select_ls_remote_sha
 
-        output = "aaaa\trefs/for/main\nbbbb\trefs/remotes/origin/main\n"
-        assert select_ls_remote_sha(output, "main") == "bbbb"
+        output = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/for/main\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/remotes/origin/main\n"
+        assert (
+            select_ls_remote_sha(output, "main")
+            == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        )
 
     def test_falls_back_to_first_line(self) -> None:
         from harbor.skills import select_ls_remote_sha
 
-        assert select_ls_remote_sha("aaaa\trefs/for/main\n", "main") == "aaaa"
+        assert (
+            select_ls_remote_sha(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/for/main\n", "main"
+            )
+            == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        )
