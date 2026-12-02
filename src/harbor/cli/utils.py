@@ -3,6 +3,7 @@ import json
 import sys
 import tomllib
 from datetime import datetime
+from math import isfinite
 from pathlib import Path
 from typing import Any, NoReturn
 from collections.abc import Awaitable
@@ -27,7 +28,11 @@ def format_duration(started_at: datetime | None, finished_at: datetime | None) -
     if started_at is None or finished_at is None:
         return "unknown"
 
-    total_seconds = max(0, int((finished_at - started_at).total_seconds()))
+    elapsed_seconds = (finished_at - started_at).total_seconds()
+    if not isfinite(elapsed_seconds):
+        return "unknown"
+
+    total_seconds = max(0, int(elapsed_seconds))
     minutes, seconds = divmod(total_seconds, 60)
     hours, minutes = divmod(minutes, 60)
 
@@ -133,6 +138,20 @@ def run_async[T](coro: Awaitable[T]) -> T:
     return asyncio.run(_with_command_cleanup(coro))
 
 
+def _parse_assignment_key(raw_item: str, raw_key: str, kind: str) -> str:
+    key = raw_key.strip(" ")
+    if not key:
+        raise ValueError(f"Invalid {kind} format: {raw_item!r}. Key must not be empty")
+    if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in raw_key) or any(
+        char.isspace() for char in key
+    ):
+        raise ValueError(
+            f"Invalid {kind} key: {raw_key!r}. "
+            "Keys must not contain whitespace or control characters"
+        )
+    return key
+
+
 def parse_kwargs(kwargs_list: list[str] | None) -> dict[str, Any]:
     """Parse key=value strings into a dictionary.
 
@@ -150,12 +169,12 @@ def parse_kwargs(kwargs_list: list[str] | None) -> dict[str, Any]:
     if not kwargs_list:
         return {}
 
-    result = {}
+    result: dict[str, Any] = {}
     for kwarg in kwargs_list:
         if "=" not in kwarg:
-            raise ValueError(f"Invalid kwarg format: {kwarg}. Expected key=value")
-        key, value = kwarg.split("=", 1)
-        key = key.strip()
+            raise ValueError(f"Invalid kwarg format: {kwarg!r}. Expected key=value")
+        raw_key, value = kwarg.split("=", 1)
+        key = _parse_assignment_key(kwarg, raw_key, "kwarg")
         value = value.strip()
 
         # Try to parse as JSON first
@@ -191,12 +210,13 @@ def parse_env_vars(env_list: list[str] | None) -> dict[str, str]:
     if not env_list:
         return {}
 
-    result = {}
+    result: dict[str, str] = {}
     for item in env_list:
         if "=" not in item:
-            raise ValueError(f"Invalid env var format: {item}. Expected KEY=VALUE")
-        key, value = item.split("=", 1)
-        result[key.strip()] = value.strip()
+            raise ValueError(f"Invalid env var format: {item!r}. Expected KEY=VALUE")
+        raw_key, value = item.split("=", 1)
+        key = _parse_assignment_key(item, raw_key, "env var")
+        result[key] = value.strip()
 
     return result
 
