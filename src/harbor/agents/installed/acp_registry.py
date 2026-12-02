@@ -1,10 +1,13 @@
 import asyncio
 import json
 import os
+import re
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+from typing import Any, override
+from urllib.parse import quote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 _ACP_REGISTRY_OWNER = "agentclientprotocol"
 _ACP_REGISTRY_REPO = "registry"
@@ -12,6 +15,10 @@ DEFAULT_REGISTRY_REF = "main"
 DEFAULT_REGISTRY_CACHE_DIR = Path(".cache/acp-registry")
 DEFAULT_FETCH_TIMEOUT_SEC = 30.0
 ACP_SHORTHAND_PREFIX = "acp:"
+_MAX_FETCH_BYTES = 8 * 1024 * 1024
+_MAX_HISTORY_PAGES = 100
+_REGISTRY_HOSTS = {"api.github.com", "raw.githubusercontent.com"}
+_PATH_COMPONENT = re.compile(r"(?!.*\.$)[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,254}")
 
 
 def is_acp_registry_shorthand(agent_name: str | None) -> bool:
@@ -26,21 +33,67 @@ def registry_spec_from_agent_name(agent_name: str) -> str:
     return agent_name.removeprefix(ACP_SHORTHAND_PREFIX)
 
 
-def _github_request_headers() -> dict[str, str]:
+def _registry_host(url: str) -> str:
+    parts = urlsplit(url)
+    if (
+        parts.scheme != "https"
+        or parts.netloc not in _REGISTRY_HOSTS
+        or parts.fragment
+        or any(ord(char) <= 32 or ord(char) == 127 for char in url)
+    ):
+        raise ValueError("Invalid ACP registry URL")
+    return parts.netloc
+
+
+class _RegistryRedirectHandler(HTTPRedirectHandler):
+    @override
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("ACP registry redirects are not allowed")
+
+
+def _github_request_headers(host: str) -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "harbor-acp-registry",
     }
     github_token = os.environ.get("GITHUB_TOKEN")
-    if github_token:
+    if github_token and host == "api.github.com":
+        if not re.fullmatch(r"[!-~]+", github_token):
+            raise ValueError("Invalid GitHub API token")
         headers["Authorization"] = f"Bearer {github_token}"
     return headers
 
 
 def _fetch_json(url: str) -> Any:
-    request = Request(url, headers=_github_request_headers())
-    with urlopen(request, timeout=DEFAULT_FETCH_TIMEOUT_SEC) as response:
-        return json.loads(response.read().decode("utf-8"))
+    host = _registry_host(url)
+    request = Request(url, headers=_github_request_headers(host))
+    opener = build_opener(_RegistryRedirectHandler())
+    with opener.open(request, timeout=DEFAULT_FETCH_TIMEOUT_SEC) as response:
+        body = response.read(_MAX_FETCH_BYTES + 1)
+    if len(body) > _MAX_FETCH_BYTES:
+        raise ValueError("ACP registry response exceeds size limit")
+    return json.loads(body.decode("utf-8"))
+
+
+def _validate_component(value: object, field: str) -> str:
+    if not isinstance(value, str) or not _PATH_COMPONENT.fullmatch(value):
+        raise ValueError(f"Invalid ACP registry {field}")
+    return value
+
+
+def _validate_ref(revision: str) -> None:
+    if (
+        revision == "@"
+        or ".." in revision
+        or "@{" in revision
+        or revision.endswith(".")
+        or any(c in r"~^:?*[\ " or ord(c) < 32 or ord(c) == 127 for c in revision)
+        or any(
+            not part or part.startswith(".") or part.endswith(".lock")
+            for part in revision.split("/")
+        )
+    ):
+        raise ValueError("Invalid ACP registry git ref")
 
 
 def parse_registry_spec(agent_spec: str) -> tuple[str, str | None]:
@@ -53,59 +106,65 @@ def parse_registry_spec(agent_spec: str) -> tuple[str, str | None]:
         raise ValueError("ACP registry spec must include an agent id")
     if separator and not version:
         raise ValueError("ACP registry version cannot be empty")
+    _validate_component(agent_id, "agent id")
+    if separator:
+        _validate_component(version, "version")
     return agent_id, version or None
 
 
 def _fetch_registry_entry_payload(agent_id: str, revision: str) -> dict[str, Any]:
+    _validate_ref(revision)
+    quoted_revision = quote(revision, safe="/")
     entry_url = (
         "https://raw.githubusercontent.com/"
-        f"{_ACP_REGISTRY_OWNER}/{_ACP_REGISTRY_REPO}/{revision}/{agent_id}/agent.json"
+        f"{_ACP_REGISTRY_OWNER}/{_ACP_REGISTRY_REPO}/{quoted_revision}/{agent_id}/agent.json"
     )
     payload = _fetch_json(entry_url)
     if not isinstance(payload, dict):
         raise ValueError(f"Unexpected ACP registry entry payload for {agent_id}")
+    if payload.get("id") != agent_id:
+        raise ValueError(f"ACP registry manifest id does not match {agent_id}")
     return payload
 
 
 def _extract_registry_entry_version(payload: dict[str, Any]) -> str:
-    version = payload.get("version")
-    if not isinstance(version, str) or not version.strip():
-        raise ValueError("ACP registry entry is missing a valid version")
-    return version
+    return _validate_component(payload.get("version"), "manifest version")
 
 
 def _write_registry_entry(payload: dict[str, Any], target_path: Path) -> None:
+    if target_path.resolve() != target_path:
+        raise ValueError("Invalid ACP registry cache path")
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(json.dumps(payload, indent=2) + "\n")
+    with tempfile.TemporaryDirectory(dir=target_path.parent) as staging:
+        entry = Path(staging) / "agent.json"
+        entry.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        entry.replace(target_path)
 
 
-def _list_registry_entry_commit_shas(agent_id: str) -> list[str]:
+def _iter_registry_entry_commit_shas(agent_id: str, registry_ref: str) -> Iterator[str]:
     path = quote(f"{agent_id}/agent.json", safe="")
-    shas: list[str] = []
-    page = 1
-
-    while True:
+    for page in range(1, _MAX_HISTORY_PAGES + 1):
         commits_url = (
             "https://api.github.com/repos/"
             f"{_ACP_REGISTRY_OWNER}/{_ACP_REGISTRY_REPO}/commits"
             f"?path={path}&per_page=100&page={page}"
         )
+        if registry_ref != DEFAULT_REGISTRY_REF:
+            commits_url += f"&sha={quote(registry_ref, safe='')}"
         payload = _fetch_json(commits_url)
-        if not isinstance(payload, list):
+        if not isinstance(payload, list) or len(payload) > 100:
             raise ValueError(f"Unexpected ACP registry commit payload for {agent_id}")
-        if not payload:
-            break
-
         for item in payload:
             if not isinstance(item, dict):
                 continue
             sha = item.get("sha")
-            if isinstance(sha, str) and sha:
-                shas.append(sha)
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+                raise ValueError("Invalid ACP registry commit SHA")
+            yield sha
+        if len(payload) < 100:
+            return
 
-        page += 1
-
-    return shas
+    raise ValueError("ACP registry history exceeds page limit")
 
 
 def resolve_registry_entry_payload_sync(
@@ -127,7 +186,7 @@ def resolve_registry_entry_payload_sync(
         )
         return latest_payload
 
-    for commit_sha in _list_registry_entry_commit_shas(agent_id):
+    for commit_sha in _iter_registry_entry_commit_shas(agent_id, registry_ref):
         payload = _fetch_registry_entry_payload(agent_id, commit_sha)
         if _extract_registry_entry_version(payload) == requested_version:
             _write_registry_entry(
