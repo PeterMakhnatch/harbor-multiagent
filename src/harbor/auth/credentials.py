@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -29,6 +30,7 @@ API_KEY_PREFIX = "sk-harbor-"
 KeySource = Literal["env", "file"]
 
 CREDENTIALS_VERSION = 1
+MAX_CREDENTIALS_BYTES = 1 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -63,9 +65,16 @@ def get_env_api_key() -> str | None:
     return value or None
 
 
+def _has_whitespace_or_control(value: str) -> bool:
+    return any(
+        character.isspace() or ord(character) <= 0x1F or ord(character) == 0x7F
+        for character in value
+    )
+
+
 def parse_key_id(api_key: str) -> str | None:
     """Return the public ``key_id`` segment of ``sk-harbor-<key_id>_<secret>``."""
-    if not api_key.startswith(API_KEY_PREFIX):
+    if not api_key.startswith(API_KEY_PREFIX) or _has_whitespace_or_control(api_key):
         return None
     rest = api_key[len(API_KEY_PREFIX) :]
     sep = rest.find("_")
@@ -89,12 +98,38 @@ def normalize_key_reference(ref: str) -> str | None:
     return key_id or None
 
 
-def _read_raw(path: Path) -> dict[str, Any] | None:
+def read_json_object(path: Path, max_bytes: int) -> dict[str, Any] | None:
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    nonblocking = getattr(os, "O_NONBLOCK", 0)
+
+    def opener(file: str, flags: int) -> int:
+        return os.open(file, flags | nonblocking | no_follow)
+
+    expected: os.stat_result | None = None
     try:
-        data = json.loads(path.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
+        if no_follow == 0:
+            expected = path.lstat()
+            if not stat.S_ISREG(expected.st_mode):
+                return None
+        with open(path, "rb", opener=opener) as f:
+            actual = os.fstat(f.fileno())
+            if not stat.S_ISREG(actual.st_mode):
+                return None
+            if expected is not None and not os.path.samestat(expected, actual):
+                return None
+            if actual.st_size > max_bytes:
+                return None
+            raw = f.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _read_raw(path: Path) -> dict[str, Any] | None:
+    return read_json_object(path, MAX_CREDENTIALS_BYTES)
 
 
 def read_stored_credentials(path: Path | None = None) -> StoredCredentials | None:
@@ -107,7 +142,11 @@ def read_stored_credentials(path: Path | None = None) -> StoredCredentials | Non
     if data is None:
         return None
     api_key = data.get("api_key")
-    if not isinstance(api_key, str) or not api_key.startswith(API_KEY_PREFIX):
+    if (
+        not isinstance(api_key, str)
+        or not api_key.startswith(API_KEY_PREFIX)
+        or _has_whitespace_or_control(api_key)
+    ):
         return None
 
     def _str_or_none(key: str) -> str | None:
@@ -143,12 +182,12 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             delete=False,
         ) as f:
             tmp_path = Path(f.name)
-            tmp_path.chmod(0o600)
-            json.dump(data, f, indent=2)
+            if hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), 0o600)
+            json.dump(data, f, indent=2, allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
-        path.chmod(0o600)
     except Exception:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
