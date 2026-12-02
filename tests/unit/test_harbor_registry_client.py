@@ -202,7 +202,8 @@ def test_dedupe_tasks_preserves_first_seen_order():
 
 
 def test_registry_url_fetch_has_bounded_timeout(monkeypatch):
-    response = Mock(text="[]")
+    response = Mock()
+    response.raw.read = Mock(side_effect=[b"[]", b""])
     get = Mock(return_value=response)
     monkeypatch.setattr("requests.get", get)
 
@@ -210,5 +211,8 @@ def test_registry_url_fetch_has_bounded_timeout(monkeypatch):
 
     assert registry.datasets == []
     assert registry.url == "https://example.com/registry.json"
-    get.assert_called_once_with("https://example.com/registry.json", timeout=60)
+    get.assert_called_once_with(
+        "https://example.com/registry.json", timeout=60, stream=True
+    )
     response.raise_for_status.assert_called_once_with()
+    response.close.assert_called_once_with()
