@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import tarfile
 from contextvars import ContextVar
@@ -19,6 +20,30 @@ from harbor.models.task.config import MCPServerConfig
 from harbor.models.trial.config import AgentConfig
 from harbor.environments.base import BaseEnvironment
 from harbor.models.model_api_format import ModelApiFormat
+
+
+@pytest.fixture
+def temp_dir(tmp_path):
+    return tmp_path
+
+
+_BAD_JSONL_RECORDS = [
+    pytest.param(b'{"broken":', id="malformed"),
+    pytest.param(b"\xff\xfe", id="invalid-utf8"),
+    pytest.param(
+        ("[" * 2000 + "0" + "]" * 2000).encode(), id="deep-nesting"
+    ),
+    pytest.param(b"[1, 2, 3]", id="list-record"),
+    pytest.param(b"null", id="null-record"),
+]
+_INVALID_TOKEN_VALUES = [
+    pytest.param(True, id="bool"),
+    pytest.param(-1, id="negative"),
+    pytest.param(1.5, id="fractional-float"),
+    pytest.param(3.0, id="integer-float"),
+    pytest.param(float("nan"), id="nan"),
+    pytest.param(float("inf"), id="infinity"),
+]
 
 
 @pytest.fixture(autouse=True)
@@ -345,6 +370,639 @@ class TestAntigravityStepTranscript:
 
         assert context.n_input_tokens == 3
         assert not (temp_dir / "trajectory.json").exists() or context.n_input_tokens
+
+
+class TestAntigravityPostRunHardening:
+    MODEL = "gemini/gemini-3-pro-preview"
+    JSONL = "antigravity-cli.trajectory.jsonl"
+    JSON = "antigravity-cli.trajectory.json"
+    STREAM = "antigravity-stream.jsonl"
+
+    def _agent(self, logs_dir):
+        return AntigravityCli(logs_dir=logs_dir, model_name=self.MODEL)
+
+    @staticmethod
+    def _jsonl_bytes(records):
+        return "\n".join(json.dumps(record) for record in records).encode()
+
+    def _write_jsonl(self, path, records):
+        path.write_bytes(self._jsonl_bytes(records))
+
+    @staticmethod
+    def _legacy_message(message_id="g1", tokens=None):
+        return {
+            "type": "gemini",
+            "id": message_id,
+            "model": "gemini-3-pro-preview",
+            "content": [{"text": "Done"}],
+            "tokens": tokens
+            if tokens is not None
+            else {"input": 11, "output": 5, "cached": 3, "thoughts": 2, "tool": 2},
+        }
+
+    @staticmethod
+    def _transcript_step(step_index=0):
+        return {
+            "type": "USER_INPUT",
+            "step_index": step_index,
+            "content": f"request-{step_index}",
+            "created_at": "2026-08-25T12:00:00Z",
+        }
+
+    @staticmethod
+    def _result(**usage):
+        return {"event": "result", "result": {"usage": usage}}
+
+    @staticmethod
+    def _stream_step(step_index, **usage):
+        return {
+            "event": "step_update",
+            "step_update": {"step_index": step_index, "usage": usage},
+        }
+
+    def _write_stream(self, logs_dir, *events):
+        self._write_jsonl(logs_dir / self.STREAM, events)
+
+    @staticmethod
+    def _populate(agent, context, guarded=False):
+        if not guarded:
+            agent.populate_context_post_run(context)
+            return
+
+        def _timeout(_signum, _frame):
+            raise TimeoutError("post-run parsing blocked on a FIFO")
+
+        previous = signal.signal(signal.SIGALRM, _timeout)
+        signal.setitimer(signal.ITIMER_REAL, 2)
+        try:
+            agent.populate_context_post_run(context)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    @staticmethod
+    def _make_input(path, kind, payload):
+        if kind == "contained":
+            target = path.parent / "contained-source"
+            target.write_bytes(payload)
+            path.symlink_to(target.name)
+        elif kind == "escaping":
+            target = path.parent.parent / "outside-source"
+            target.write_bytes(payload)
+            path.symlink_to(target)
+        elif kind == "dangling":
+            path.symlink_to("../missing-source")
+        elif kind == "directory":
+            path.mkdir()
+            (path / "keep").write_text("unchanged")
+        else:
+            os.mkfifo(path)
+
+    @staticmethod
+    def _assert_context(context, totals):
+        assert (
+            context.n_input_tokens,
+            context.n_output_tokens,
+            context.n_cache_tokens,
+        ) == totals
+
+    @staticmethod
+    def _read_atif(logs_dir, totals):
+        trajectory = json.loads((logs_dir / "trajectory.json").read_text())
+        metrics = trajectory["final_metrics"]
+        assert (
+            metrics["total_prompt_tokens"],
+            metrics["total_completion_tokens"],
+            metrics["total_cached_tokens"],
+        ) == totals
+        return trajectory
+
+    @pytest.mark.parametrize("candidate_name", [JSONL, JSON])
+    @pytest.mark.parametrize(
+        "kind", ["contained", "escaping", "dangling", "directory", "fifo"]
+    )
+    def test_trajectory_input_containment_and_fallback(
+        self, tmp_path, candidate_name, kind
+    ):
+        if kind == "fifo" and os.name != "posix":
+            pytest.skip("FIFOs require POSIX")
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        primary_records = [
+            {"type": "session_metadata", "sessionId": "primary"},
+            self._legacy_message(),
+        ]
+        fallback = {
+            "sessionId": "fallback",
+            "messages": [
+                self._legacy_message(
+                    tokens={"input": 4, "output": 2, "cached": 1}
+                )
+            ],
+        }
+        if candidate_name == self.JSONL:
+            (logs_dir / self.JSON).write_text(json.dumps(fallback))
+        self._write_stream(
+            logs_dir,
+            self._result(input_tokens=70, output_tokens=8, cache_read_tokens=2),
+        )
+        self._make_input(
+            logs_dir / candidate_name, kind, self._jsonl_bytes(primary_records)
+        )
+        context = AgentContext()
+
+        self._populate(self._agent(logs_dir), context, guarded=kind == "fifo")
+
+        if kind == "contained":
+            expected = (11, 9, 3)
+        elif candidate_name == self.JSONL:
+            expected = (4, 2, 1)
+        else:
+            expected = (72, 8, 2)
+        self._assert_context(context, expected)
+        if candidate_name == self.JSON and kind != "contained":
+            assert not (logs_dir / "trajectory.json").exists()
+        else:
+            self._read_atif(logs_dir, expected)
+
+    @pytest.mark.parametrize(
+        "kind", ["contained", "escaping", "dangling", "directory", "fifo"]
+    )
+    def test_stream_input_containment(self, tmp_path, kind):
+        if kind == "fifo" and os.name != "posix":
+            pytest.skip("FIFOs require POSIX")
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        payload = self._jsonl_bytes(
+            [self._result(input_tokens=70, output_tokens=8, cache_read_tokens=2)]
+        )
+        self._make_input(logs_dir / self.STREAM, kind, payload)
+        context = AgentContext()
+
+        self._populate(self._agent(logs_dir), context, guarded=kind == "fifo")
+
+        expected = (72, 8, 2) if kind == "contained" else (None, None, None)
+        self._assert_context(context, expected)
+
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            "contained-symlink",
+            "escaping-symlink",
+            "dangling-symlink",
+            "directory",
+            "fifo",
+        ],
+    )
+    def test_trajectory_output_never_writes_through_special_files(
+        self, tmp_path, kind
+    ):
+        if kind == "fifo" and os.name != "posix":
+            pytest.skip("FIFOs require POSIX")
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        self._write_jsonl(logs_dir / self.JSONL, [self._transcript_step()])
+        self._write_stream(logs_dir, self._result(input_tokens=70, output_tokens=8))
+        output = logs_dir / "trajectory.json"
+        target = None
+        if kind in {"contained-symlink", "escaping-symlink"}:
+            target = (
+                logs_dir / "contained-target.json"
+                if kind == "contained-symlink"
+                else tmp_path / "outside-target.json"
+            )
+            target.write_text("unchanged")
+            output.symlink_to(target)
+        elif kind == "dangling-symlink":
+            target = tmp_path / "missing-target.json"
+            output.symlink_to(target)
+        elif kind == "directory":
+            output.mkdir()
+            (output / "keep").write_text("unchanged")
+        else:
+            os.mkfifo(output)
+        context = AgentContext()
+
+        self._populate(self._agent(logs_dir), context, guarded=kind == "fifo")
+
+        self._assert_context(context, (70, 8, 0))
+        if target is not None:
+            assert output.is_symlink()
+            if kind == "dangling-symlink":
+                assert not target.exists()
+            else:
+                assert target.read_text() == "unchanged"
+        elif kind == "directory":
+            assert output.is_dir()
+            assert (output / "keep").read_text() == "unchanged"
+        else:
+            assert output.is_fifo()
+
+    @pytest.mark.parametrize("trajectory_format", ["step", "legacy"])
+    @pytest.mark.parametrize("bad_record", _BAD_JSONL_RECORDS)
+    def test_bad_jsonl_records_preserve_valid_siblings(
+        self, tmp_path, trajectory_format, bad_record
+    ):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        if trajectory_format == "step":
+            valid = [self._transcript_step(0), self._transcript_step(1)]
+            expected = (12, 4, 2)
+            self._write_stream(
+                logs_dir,
+                self._result(input_tokens=10, output_tokens=4, cache_read_tokens=2),
+            )
+        else:
+            tokens = {"input": 3, "output": 2, "cached": 1}
+            valid = [
+                {"type": "session_metadata", "sessionId": "s1"},
+                self._legacy_message("g1", tokens),
+                self._legacy_message("g2", tokens),
+            ]
+            expected = (6, 4, 2)
+        lines = self._jsonl_bytes(valid).splitlines()
+        payload = lines[0] + b"\n" + bad_record + b"\n" + b"\n".join(lines[1:])
+        (logs_dir / self.JSONL).write_bytes(payload)
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, expected)
+        trajectory = self._read_atif(logs_dir, expected)
+        assert len(trajectory["steps"]) == 2
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param(b'{"messages":', id="malformed"),
+            pytest.param(b"\xff", id="invalid-utf8"),
+            pytest.param(
+                ("[" * 2000 + "0" + "]" * 2000).encode(), id="deep-nesting"
+            ),
+            pytest.param(b"[1, 2, 3]", id="list-document"),
+            pytest.param(b"null", id="null-document"),
+        ],
+    )
+    def test_invalid_json_document_preserves_stream_usage(self, tmp_path, payload):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        (logs_dir / self.JSON).write_bytes(payload)
+        self._write_stream(logs_dir, self._result(input_tokens=70, output_tokens=8))
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, (70, 8, 0))
+        assert not (logs_dir / "trajectory.json").exists()
+
+    @pytest.mark.parametrize(
+        "tool_calls",
+        [7, "bad", {"bad": 1}, [None, 7, {"name": "valid", "args": {}}]],
+    )
+    def test_step_transcript_rejects_wrong_tool_call_containers(
+        self, tmp_path, tool_calls
+    ):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        planner = {
+            "type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "content": "Done",
+            "tool_calls": tool_calls,
+        }
+        self._write_jsonl(
+            logs_dir / self.JSONL, [self._transcript_step(), planner]
+        )
+        self._write_stream(logs_dir, self._result(input_tokens=5, output_tokens=2))
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, (5, 2, 0))
+        trajectory = self._read_atif(logs_dir, (5, 2, 0))
+        assert len(trajectory["steps"]) == 2
+        calls = trajectory["steps"][1].get("tool_calls", [])
+        assert len(calls) == (1 if isinstance(tool_calls, list) else 0)
+
+    @pytest.mark.parametrize("messages", [7, "bad", {"bad": 1}, None])
+    def test_legacy_messages_must_be_a_list(self, tmp_path, messages):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        (logs_dir / self.JSON).write_text(json.dumps({"messages": messages}))
+        self._write_stream(logs_dir, self._result(input_tokens=70, output_tokens=8))
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, (70, 8, 0))
+        assert not (logs_dir / "trajectory.json").exists()
+
+    @pytest.mark.parametrize("bad_type", [[], {"bad": 1}])
+    def test_legacy_wrong_type_discriminator_preserves_valid_siblings(
+        self, tmp_path, bad_type
+    ):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        valid = self._legacy_message(
+            tokens={"input": 3, "output": 2, "cached": 1}
+        )
+        self._write_jsonl(
+            logs_dir / self.JSONL,
+            [{"type": bad_type}, valid],
+        )
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, (3, 2, 1))
+        trajectory = self._read_atif(logs_dir, (3, 2, 1))
+        assert len(trajectory["steps"]) == 1
+
+    @pytest.mark.parametrize("bad_message", [None, 7, "bad", ["bad"]])
+    def test_legacy_non_dict_messages_preserve_valid_siblings(
+        self, tmp_path, bad_message
+    ):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        valid = self._legacy_message(
+            tokens={"input": 3, "output": 2, "cached": 1}
+        )
+        (logs_dir / self.JSON).write_text(
+            json.dumps({"messages": [bad_message, valid]})
+        )
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, (3, 2, 1))
+        trajectory = self._read_atif(logs_dir, (3, 2, 1))
+        assert len(trajectory["steps"]) == 1
+
+    @pytest.mark.parametrize("bad_tokens", [7, "bad", ["bad"]])
+    def test_legacy_wrong_token_containers_preserve_valid_siblings(
+        self, tmp_path, bad_tokens
+    ):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        valid = self._legacy_message(
+            "good", {"input": 3, "output": 2, "cached": 1}
+        )
+        invalid = self._legacy_message("bad", bad_tokens)
+        (logs_dir / self.JSON).write_text(
+            json.dumps({"messages": [invalid, valid]})
+        )
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, (3, 2, 1))
+        trajectory = self._read_atif(logs_dir, (3, 2, 1))
+        assert len(trajectory["steps"]) == 2
+
+    @pytest.mark.parametrize("bad_record", _BAD_JSONL_RECORDS)
+    def test_stream_bad_records_preserve_valid_siblings(self, tmp_path, bad_record):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        valid = self._jsonl_bytes(
+            [
+                self._stream_step(
+                    1, input_tokens=5, output_tokens=2, cache_read_tokens=1
+                ),
+                self._stream_step(
+                    2, input_tokens=7, output_tokens=3, cache_read_tokens=2
+                ),
+            ]
+        ).splitlines()
+        (logs_dir / self.STREAM).write_bytes(
+            valid[0] + b"\n" + bad_record + b"\n" + valid[1]
+        )
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, (15, 5, 3))
+
+    @pytest.mark.parametrize("location", ["result", "step_update", "usage"])
+    @pytest.mark.parametrize("container", [7, "bad", ["bad"]])
+    def test_stream_wrong_nested_containers_preserve_valid_siblings(
+        self, tmp_path, location, container
+    ):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        if location == "result":
+            bad = {"event": "result", "result": container}
+        elif location == "step_update":
+            bad = {"event": "step_update", "step_update": container}
+        else:
+            bad = {"event": "result", "result": {"usage": container}}
+        self._write_stream(
+            logs_dir,
+            bad,
+            self._result(input_tokens=5, output_tokens=2, cache_read_tokens=1),
+        )
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, (6, 2, 1))
+
+    @pytest.mark.parametrize(
+        "field", ["input_tokens", "output_tokens", "cache_read_tokens"]
+    )
+    @pytest.mark.parametrize("invalid", _INVALID_TOKEN_VALUES)
+    def test_stream_rejects_invalid_token_metrics(
+        self, tmp_path, field, invalid
+    ):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        self._write_jsonl(logs_dir / self.JSONL, [self._transcript_step()])
+        good = {
+            "input_tokens": 7,
+            "output_tokens": 2,
+            "cache_read_tokens": 1,
+        }
+        bad = {
+            "input_tokens": 11,
+            "output_tokens": 5,
+            "cache_read_tokens": 3,
+        }
+        bad[field] = invalid
+        self._write_stream(
+            logs_dir, self._stream_step(1, **good), self._stream_step(2, **bad)
+        )
+        bad[field] = 0
+        expected = (
+            8 + bad["input_tokens"] + bad["cache_read_tokens"],
+            2 + bad["output_tokens"],
+            1 + bad["cache_read_tokens"],
+        )
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, expected)
+        self._read_atif(logs_dir, expected)
+
+    @pytest.mark.parametrize(
+        "field", ["input", "output", "cached", "thoughts", "tool"]
+    )
+    @pytest.mark.parametrize("invalid", _INVALID_TOKEN_VALUES)
+    def test_legacy_rejects_invalid_token_metrics(
+        self, tmp_path, field, invalid
+    ):
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        good = {
+            "input": 7,
+            "output": 2,
+            "cached": 1,
+            "thoughts": 1,
+            "tool": 1,
+        }
+        bad = {
+            "input": 11,
+            "output": 5,
+            "cached": 3,
+            "thoughts": 2,
+            "tool": 2,
+        }
+        bad[field] = invalid
+        self._write_jsonl(
+            logs_dir / self.JSONL,
+            [
+                {"type": "session_metadata", "sessionId": "s1"},
+                self._legacy_message("good", good),
+                self._legacy_message("bad", bad),
+            ],
+        )
+        bad[field] = 0
+        expected = (
+            7 + bad["input"],
+            4 + bad["output"] + bad["thoughts"] + bad["tool"],
+            1 + bad["cached"],
+        )
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        self._assert_context(context, expected)
+        trajectory = self._read_atif(logs_dir, expected)
+        assert len(trajectory["steps"]) == 2
+
+    def _setup_pricing_source(self, logs_dir, source):
+        if source == "stream":
+            self._write_jsonl(logs_dir / self.JSONL, [self._transcript_step()])
+            self._write_stream(
+                logs_dir,
+                self._result(input_tokens=8, output_tokens=4, cache_read_tokens=2),
+            )
+        else:
+            self._write_jsonl(
+                logs_dir / self.JSONL,
+                [
+                    {"type": "session_metadata", "sessionId": "s1"},
+                    self._legacy_message(
+                        tokens={"input": 10, "output": 4, "cached": 2}
+                    ),
+                ],
+            )
+
+    @pytest.mark.parametrize("source", ["stream", "legacy"])
+    @pytest.mark.parametrize(
+        ("cache_rate", "expected_cost"),
+        [
+            pytest.param(0.5e-6, 17e-6, id="priced-cache-reads"),
+            pytest.param(0.0, 16e-6, id="free-cache-reads"),
+        ],
+    )
+    def test_valid_pricing_is_preserved(
+        self, tmp_path, monkeypatch, source, cache_rate, expected_cost
+    ):
+        import litellm
+
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        self._setup_pricing_source(logs_dir, source)
+        monkeypatch.setitem(
+            litellm.model_cost,
+            self.MODEL,
+            {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "cache_read_input_token_cost": cache_rate,
+            },
+        )
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        assert context.cost_usd == pytest.approx(expected_cost)
+        trajectory = self._read_atif(logs_dir, (10, 4, 2))
+        if source == "stream":
+            assert trajectory["final_metrics"][
+                "total_cost_usd"
+            ] == pytest.approx(expected_cost)
+
+    @pytest.mark.parametrize("source", ["stream", "legacy"])
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "input_cost_per_token",
+            "output_cost_per_token",
+            "cache_read_input_token_cost",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "invalid",
+        [
+            pytest.param(True, id="true"),
+            pytest.param(False, id="false"),
+            pytest.param(-1e-6, id="negative"),
+            pytest.param(float("nan"), id="nan"),
+            pytest.param(float("inf"), id="infinity"),
+            pytest.param("1e-6", id="string"),
+        ],
+    )
+    def test_invalid_pricing_is_not_published(
+        self, tmp_path, monkeypatch, source, field, invalid
+    ):
+        import litellm
+
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        self._setup_pricing_source(logs_dir, source)
+        pricing = {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "cache_read_input_token_cost": 0.5e-6,
+        }
+        pricing[field] = invalid
+        monkeypatch.setitem(litellm.model_cost, self.MODEL, pricing)
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        assert context.cost_usd is None
+        trajectory = self._read_atif(logs_dir, (10, 4, 2))
+        assert trajectory["final_metrics"].get("total_cost_usd") is None
+
+    @pytest.mark.parametrize("source", ["stream", "legacy"])
+    @pytest.mark.parametrize("pricing", [["bad"], "bad", 1])
+    def test_non_dict_pricing_is_not_published(
+        self, tmp_path, monkeypatch, source, pricing
+    ):
+        import litellm
+
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
+        self._setup_pricing_source(logs_dir, source)
+        monkeypatch.setitem(litellm.model_cost, self.MODEL, pricing)
+        context = AgentContext()
+
+        self._agent(logs_dir).populate_context_post_run(context)
+
+        assert context.cost_usd is None
+        self._read_atif(logs_dir, (10, 4, 2))
 
 
 class TestAntigravityApiKeyAuth:
