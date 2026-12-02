@@ -17,10 +17,16 @@ def nvm_node_install_snippet(node_major: int = DEFAULT_NODE_MAJOR) -> str:
     source nvm.sh on the same version the agent was installed into, even if
     a default alias already exists.
     """
+    if type(node_major) is not int or node_major <= 0:
+        raise ValueError("node_major must be a positive integer")
+
     return (
-        f"curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/{NVM_VERSION}/install.sh | env -u NODE_VERSION bash && "
-        'export NVM_DIR="$HOME/.nvm" && '
-        '\\. "$NVM_DIR/nvm.sh" || true && '
-        "command -v nvm &>/dev/null || { echo 'Error: NVM failed to load' >&2; exit 1; } && "
-        f"nvm install {node_major} && nvm alias default {node_major} && npm -v"
+        "{ (installer=$(curl -o- -fsSL "
+        f"https://raw.githubusercontent.com/nvm-sh/nvm/{NVM_VERSION}/install.sh) && "
+        'env -u NODE_VERSION bash <<< "$installer") || exit $?; '
+        'export NVM_DIR="$HOME/.nvm" || exit $?; '
+        '. "$NVM_DIR/nvm.sh" || true; '
+        "command -v nvm >/dev/null || { echo 'Error: NVM failed to load' >&2; exit 1; }; "
+        f"nvm install {node_major} && nvm alias default {node_major} || exit $?; "
+        "} && npm -v"
     )
