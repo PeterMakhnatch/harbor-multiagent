@@ -1,4 +1,5 @@
 import pytest
+from pydantic import Field, ValidationError
 
 from harbor.agents.base import BaseAgent
 from harbor.agents.capabilities import AgentCapabilities
@@ -10,6 +11,28 @@ from harbor.models.bridge import BridgeKind
 
 def test_every_capability_has_a_description() -> None:
     assert all(field.description for field in AgentCapabilities.model_fields.values())
+
+
+def test_capability_subclass_defaults_are_normalized() -> None:
+    class DefaultCapabilities(AgentCapabilities):
+        windows: bool = Field(default="false")
+        bridges: frozenset[BridgeKind] = Field(default=["acp"])
+
+    class DefaultAgent(BaseAgent):
+        capabilities = DefaultCapabilities()
+
+    assert DefaultAgent.capabilities.windows is False
+    assert DefaultAgent.SUPPORTS_WINDOWS is False
+    assert isinstance(DefaultAgent.SUPPORTED_BRIDGES, frozenset)
+    assert tuple(DefaultAgent.SUPPORTED_BRIDGES)[0] is BridgeKind.ACP
+
+
+def test_invalid_capability_subclass_defaults_are_rejected() -> None:
+    class InvalidDefaults(AgentCapabilities):
+        windows: bool = Field(default="unknown")
+
+    with pytest.raises(ValidationError, match="windows"):
+        InvalidDefaults()
 
 
 def test_legacy_flags_are_normalized_to_capabilities() -> None:
