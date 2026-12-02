@@ -2,11 +2,12 @@ import os
 import sys
 import time
 from importlib.metadata import version
-from typing import Optional
+from typing import Optional, override
 
 import click
 import typer
 from typer import Typer
+from typer.core import TyperGroup
 
 from harbor.cli.adapters import adapters_app
 from harbor.cli.add import add_command
@@ -43,13 +44,26 @@ from harbor.telemetry import (
 
 
 def version_callback(value: bool) -> None:
-    if value:
+    ctx = click.get_current_context(silent=True)
+    if value and (ctx is None or not ctx.resilient_parsing):
         print(version("harbor"))
         raise typer.Exit()
 
 
+class _TelemetryGroup(TyperGroup):
+    @override
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        if not ctx.resilient_parsing:
+            ctx.meta["harbor_command_telemetry"] = _command_telemetry_from_argv(
+                ctx, args
+            )
+        return super().parse_args(ctx, args)
+
+
 app = Typer(
-    no_args_is_help=True, context_settings={"help_option_names": ["-h", "--help"]}
+    cls=_TelemetryGroup,
+    no_args_is_help=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
 )
 
 
@@ -60,6 +74,8 @@ def main(
         None, "--version", "-v", callback=version_callback, is_eager=True
     ),
 ) -> None:
+    if ctx.resilient_parsing:
+        return
     os.environ.setdefault(LAUNCH_SOURCE_ENV, "cli")
     reset_command_job_ids()
     _capture_command_finished_on_close(ctx)
@@ -67,7 +83,9 @@ def main(
 
 def _capture_command_finished_on_close(ctx: typer.Context) -> None:
     started_at = time.monotonic()
-    command_path, command_flags = _command_telemetry_from_argv(ctx, sys.argv[1:])
+    command_path, command_flags = ctx.meta.get(
+        "harbor_command_telemetry", ("unknown", [])
+    )
 
     def capture() -> None:
         capture_command_finished(
@@ -81,56 +99,62 @@ def _capture_command_finished_on_close(ctx: typer.Context) -> None:
 
 
 def _command_telemetry_from_argv(
-    ctx: typer.Context, args: list[str]
+    ctx: click.Context, args: list[str]
 ) -> tuple[str, list[str]]:
     """Resolve the invoked command path and used flag names from argv.
 
-    Only flag names registered on the resolved commands are recorded, so
-    user-provided values that merely look like flags are never collected.
+    Record registered option names only, consuming their values before
+    inspecting the next token. Stop at ambiguous syntax rather than guessing.
     """
     command = ctx.command
     path: list[str] = []
-    known_flags = set(ctx.help_option_names) | _option_names(command)
+    options = _option_arities(command, ctx.help_option_names)
     flags: list[str] = []
-    resolving = True
+    remaining = 0
 
     for arg in args:
         if arg == "--":
             break
-
-        if _looks_like_flag(arg):
-            flag = arg.split("=", 1)[0]
-            if flag in known_flags and flag not in flags:
-                flags.append(flag)
+        if remaining:
+            remaining -= 1
             continue
-
-        if not resolving:
+        if arg.startswith("-") and arg != "-":
+            name, equals, _ = arg.partition("=")
+            if not name.isprintable():
+                break
+            exact = name in options or arg.startswith("--")
+            names = (name,) if exact else ("-" + char for char in arg[1:])
+            for i, flag in enumerate(names):
+                arity = options.get(flag)
+                if arity is None or (exact and equals and not arity):
+                    return " ".join(path) if path else "unknown", flags
+                if flag not in flags:
+                    flags.append(flag)
+                if arity:
+                    attached = bool(equals) if exact else i + 2 < len(arg)
+                    remaining = arity - int(attached)
+                    break
             continue
-        commands = getattr(command, "commands", None)
-        if isinstance(commands, dict) and arg in commands:
+        if isinstance(command, click.Group):
+            if arg not in command.commands:
+                break
             path.append(arg)
-            command = commands[arg]
-            known_flags |= _option_names(command)
-        elif path:
-            resolving = False
-
+            command = command.commands[arg]
+            options = _option_arities(command, ctx.help_option_names)
+        elif (arg and not arg.isprintable()) or not command.context_settings.get(
+            "allow_interspersed_args", command.allow_interspersed_args
+        ):
+            break
     return " ".join(path) if path else "unknown", flags
 
 
-def _option_names(command: click.Command) -> set[str]:
-    names: set[str] = set()
+def _option_arities(command: click.Command, help_names: list[str]) -> dict[str, int]:
+    options = dict.fromkeys(help_names, 0) if command.add_help_option else {}
     for param in command.params:
-        names.update(param.opts)
-        names.update(param.secondary_opts)
-    return names
-
-
-def _looks_like_flag(arg: str) -> bool:
-    if arg.startswith("--") and len(arg) > 2:
-        return True
-    if arg.startswith("-") and len(arg) > 1 and arg[1].isalpha():
-        return True
-    return False
+        if isinstance(param, click.Option):
+            arity = 0 if param.is_flag or param.count else param.nargs
+            options.update(dict.fromkeys(param.opts + param.secondary_opts, arity))
+    return options
 
 
 # Primary commands (singular)
