@@ -131,3 +131,84 @@ class TestLlmCallCountZeroValidator:
         )
         assert step.llm_call_count == 2
         assert step.metrics is not None
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    [
+        None,
+        "2026-01-01T12:30:00Z",
+        "2026-01-01T12:30:00+05:30",
+        "2026-01-01T12:30:00.123456",
+        "2026-01-01 12:30:00+00:00",
+    ],
+)
+def test_timestamp_preserves_supported_iso_formats(timestamp):
+    step = Step(step_id=1, source="user", message="", timestamp=timestamp)
+    assert step.timestamp == timestamp
+
+
+@pytest.mark.parametrize("separator", ["\x00", "\x1f", "\t", "\n", "\r", "\x7f"])
+def test_timestamp_rejects_control_separator(separator):
+    with pytest.raises(ValidationError, match="timestamp"):
+        Step(
+            step_id=1,
+            source="user",
+            message="",
+            timestamp=f"2026-01-01{separator}12:30:00+00:00",
+        )
+
+
+@pytest.mark.parametrize("function_name", ["", "mcp__server.tool", "read file"])
+def test_step_preserves_tool_only_messages_and_tool_names(function_name):
+    step = Step(
+        step_id=1,
+        source="agent",
+        message="",
+        tool_calls=[
+            ToolCall(tool_call_id="c1", function_name=function_name, arguments={})
+        ],
+    )
+    assert step.message == ""
+    assert step.tool_calls is not None
+    assert step.tool_calls[0].function_name == function_name
+
+
+@pytest.mark.parametrize("character", ["\x00", "\x1f", "\t", "\n", "\r", "\x7f"])
+def test_step_rejects_control_characters_in_tool_names(character):
+    with pytest.raises(ValidationError, match="function_name"):
+        Step(
+            step_id=1,
+            source="agent",
+            message="",
+            tool_calls=[
+                ToolCall(
+                    tool_call_id="c1",
+                    function_name=f"shell{character}command",
+                    arguments={},
+                )
+            ],
+        )
+
+
+def test_step_preserves_terminal_transcripts_and_empty_content_arrays():
+    transcript = "line 1\r\n\x1b[31mline 2\t\x00\x7f\x1b[0m"
+    step = Step(
+        step_id=1,
+        source="agent",
+        message=transcript,
+        reasoning_content=transcript,
+    )
+    assert step.message == transcript
+    assert step.reasoning_content == transcript
+    assert Step(step_id=1, source="agent", message=[]).message == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"step_id": 0}, {"step_id": -1}, {"source": "agent\x00"}],
+)
+def test_step_retains_step_id_and_source_constraints(overrides):
+    payload = {"step_id": 1, "source": "agent", "message": ""}
+    with pytest.raises(ValidationError):
+        Step.model_validate(payload | overrides)

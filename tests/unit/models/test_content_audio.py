@@ -265,3 +265,16 @@ def test_audio_round_trips_through_json():
     reloaded = Trajectory(**trajectory.to_json_dict())
 
     assert reloaded.steps[0].message[0].source.media_type == "audio/flac"
+
+
+@pytest.mark.parametrize("duration", [float("nan"), float("inf"), float("-inf")])
+def test_duration_must_be_finite(duration):
+    with pytest.raises(ValidationError, match="duration_sec"):
+        AudioSource(
+            media_type="audio/wav", path="audio/clip.wav", duration_sec=duration
+        )
+
+
+def test_zero_duration_is_valid():
+    source = AudioSource(media_type="audio/wav", path="audio/clip.wav", duration_sec=0)
+    assert source.duration_sec == 0

@@ -1,8 +1,74 @@
 """Subagent trajectory reference model for ATIF trajectories."""
 
+import re
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
+_PARENT_COMPONENT = re.compile(r"(?:^(?:[A-Za-z]:)?|[/\\])\.\.(?:$|[/\\])")
+_URI_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
+_REMOTE_SCHEMES = {"http", "https", "s3", "gs"}
+
+
+def _has_control_characters(value: str) -> bool:
+    return _CONTROL_CHARACTER.search(value) is not None
+
+
+def _validate_nonblank_text(value: str) -> None:
+    if not value or value.isspace():
+        raise ValueError("must not be blank")
+    if _has_control_characters(value):
+        raise ValueError("must not contain ASCII control characters")
+
+
+def _validate_no_parent_component(value: str) -> None:
+    if _PARENT_COMPONENT.search(value):
+        raise ValueError("must not contain parent traversal components")
+
+
+def _validate_identifier(value: str | None) -> str | None:
+    if value is not None:
+        _validate_nonblank_text(value)
+        _validate_no_parent_component(value)
+    return value
+
+
+def _validate_reference_path(
+    value: str, *, max_reference_length: int | None = None
+) -> str:
+    _validate_nonblank_text(value)
+    if value[:5].lower() == "data:" and "," in value:
+        return value
+    if max_reference_length is not None and len(value) > max_reference_length:
+        raise ValueError("exceeds the reference length limit")
+
+    path = value
+    scheme_match = _URI_SCHEME.match(value)
+    if scheme_match:
+        scheme = scheme_match[1].lower()
+        if (
+            scheme in _REMOTE_SCHEMES
+            or scheme == "file"
+            or value.startswith("//", scheme_match.end())
+        ):
+            url = urlsplit(value)
+            if scheme in _REMOTE_SCHEMES:
+                hostname = url.hostname
+                if not hostname or any(char.isspace() for char in hostname):
+                    raise ValueError("URL requires a hostname")
+            _validate_no_parent_component(url.netloc)
+            path = unquote(url.path)
+            if _has_control_characters(path):
+                raise ValueError("URL path must not contain ASCII control characters")
+    _validate_no_parent_component(path)
+    return value
+
+
+def _validate_reference(value: str | None) -> str | None:
+    return _validate_reference_path(value) if value is not None else None
 
 
 class SubagentTrajectoryRef(BaseModel):
@@ -64,6 +130,11 @@ class SubagentTrajectoryRef(BaseModel):
     )
 
     model_config = {"extra": "forbid"}
+
+    _validate_identifiers = field_validator("trajectory_id", "session_id")(
+        _validate_identifier
+    )
+    _validate_path = field_validator("trajectory_path")(_validate_reference)
 
     @model_validator(mode="after")
     def validate_is_resolvable(self) -> "SubagentTrajectoryRef":
