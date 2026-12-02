@@ -571,3 +571,237 @@ def test_populate_context_optional_session_jsonl(tmp_path: Path) -> None:
     out = json.loads((tmp_path / "trajectory.json").read_text())
     assert len(out["steps"]) == 2
     assert out["steps"][1]["message"] == "a"
+
+
+def _session_text(usage=None, calls=()):
+    messages = [
+        {"role": "user", "content": "session question"},
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "session answer"}, *calls],
+            "usage": usage,
+        },
+    ]
+    return "\n".join(json.dumps({"type": "message", "message": m}) for m in messages)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+@pytest.mark.parametrize(
+    "name", ["openclaw.txt", "openclaw.session.jsonl", "instruction.txt"]
+)
+def test_untrusted_input_artifacts(tmp_path: Path, name: str, kind: str) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    agent = OpenClaw(logs_dir=logs)
+    stdout = json.dumps({"payloads": [{"text": "summary"}]})
+    artifacts = {
+        "openclaw.txt": stdout,
+        "openclaw.session.jsonl": _session_text(),
+        "instruction.txt": "outside instruction",
+    }
+    if name != "openclaw.txt":
+        (logs / "openclaw.txt").write_text(stdout)
+    path = logs / name
+    if kind == "directory":
+        path.mkdir()
+    else:
+        outside = tmp_path / name
+        outside.write_text(artifacts[name])
+        path.symlink_to(outside)
+
+    assert agent._contained_file(path) is None
+    agent.populate_context_post_run(AgentContext())
+    trajectory = logs / "trajectory.json"
+    if name == "openclaw.txt":
+        assert not trajectory.exists()
+    else:
+        steps = json.loads(trajectory.read_text())["steps"]
+        assert [s["message"] for s in steps] == ["", "summary"]
+
+
+def test_session_converter_checks_parent_and_file(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    session = logs / "session"
+    session.write_text(_session_text())
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "link-back").symlink_to(session)
+    (logs / "outside").symlink_to(outside, target_is_directory=True)
+    path = logs / "outside" / "link-back"
+    assert (
+        openclaw_session_jsonl_to_atif_steps(
+            path, logs_dir=logs, instruction="", model_name=""
+        )
+        is None
+    )
+    session.unlink()
+    session.mkdir()
+    assert (
+        openclaw_session_jsonl_to_atif_steps(session, instruction="", model_name="")
+        is None
+    )
+
+
+@pytest.mark.parametrize("valid_envelope", [True, False])
+def test_stale_trajectory_symlink_is_unlinked(
+    tmp_path: Path, valid_envelope: bool
+) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    outside = tmp_path / "other.json"
+    outside.write_text("untouched")
+    trajectory = logs / "trajectory.json"
+    trajectory.symlink_to(outside)
+    if valid_envelope:
+        (logs / "openclaw.txt").write_text('{"payloads":[{"text":"new"}]}')
+
+    OpenClaw(logs_dir=logs).populate_context_post_run(AgentContext())
+    assert outside.read_text() == "untouched"
+    assert not trajectory.is_symlink()
+    assert trajectory.exists() == valid_envelope
+    if valid_envelope:
+        assert json.loads(trajectory.read_text())["steps"][1]["message"] == "new"
+
+
+def test_symlinked_logs_directory_is_ignored(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    real = tmp_path / "other"
+    real.mkdir()
+    logs.symlink_to(real, target_is_directory=True)
+    (real / "openclaw.txt").write_text('{"payloads":[{"text":"other"}]}')
+    (real / "trajectory.json").write_text("untouched")
+    agent = OpenClaw(logs_dir=logs)
+    assert agent._parse_stdout() is None
+    agent.populate_context_post_run(AgentContext())
+    assert (real / "trajectory.json").read_text() == "untouched"
+
+
+@pytest.mark.parametrize("with_session", [False, True])
+def test_invalid_utf8_artifacts(agent: OpenClaw, with_session: bool) -> None:
+    logs = agent.logs_dir
+    (logs / "openclaw.txt").write_bytes(b'{"payloads":[{"text":"summary\xff"}]}')
+    (logs / "instruction.txt").write_bytes(b"question\xff")
+    if with_session:
+        (logs / "openclaw.session.jsonl").write_bytes(
+            _session_text().encode().replace(b"answer", b"answer\xff")
+        )
+    agent.populate_context_post_run(AgentContext())
+    steps = json.loads((logs / "trajectory.json").read_text())["steps"]
+    assert steps[0]["message"] == "question\ufffd"
+    assert steps[1]["message"] == (
+        "session answer\ufffd" if with_session else "summary\ufffd"
+    )
+
+
+def test_json_depth_and_tool_argument_shapes(agent: OpenClaw) -> None:
+    depth = 100_000
+    deep = '{"v":' + "[" * depth + "0" + "]" * depth + "}"
+    assert agent._load_json_object(deep) is None
+    assert agent._load_json_object("log: " + deep) is None
+    calls = [
+        {"type": "toolCall", "name": "read", "id": str(i), "arguments": raw}
+        for i, raw in enumerate([deep, "[1]", "null", '{"value":2}'])
+    ]
+    summary = agent._convert_envelope_to_trajectory(
+        {"meta": {"pendingToolCalls": calls}}, "question"
+    )
+    assert summary is not None
+    session = agent.logs_dir / "openclaw.session.jsonl"
+    session.write_text(deep + "\n[]\n" + _session_text(calls=calls))
+    steps = openclaw_session_jsonl_to_atif_steps(session, instruction="", model_name="")
+    assert steps is not None
+    for step in (summary.steps[1], steps[1]):
+        assert step.tool_calls is not None
+        assert [call.arguments for call in step.tool_calls] == [
+            {"raw": deep},
+            {},
+            {},
+            {"value": 2},
+        ]
+
+
+@pytest.mark.parametrize(
+    "nested",
+    [
+        {"result": [1]},
+        {"meta": 1},
+        {"meta": {"agentMeta": "oops"}},
+        {"meta": {"agentMeta": {"usage": ["oops"]}}},
+    ],
+)
+def test_malformed_nested_fields_keep_text(agent: OpenClaw, nested: dict) -> None:
+    (agent.logs_dir / "openclaw.txt").write_text(
+        json.dumps({"payloads": [{"text": "summary"}], **nested})
+    )
+    for with_session in (False, True):
+        if with_session:
+            (agent.logs_dir / "openclaw.session.jsonl").write_text(
+                _session_text(["oops"])
+            )
+        ctx = AgentContext()
+        agent.populate_context_post_run(ctx)
+        steps = json.loads((agent.logs_dir / "trajectory.json").read_text())["steps"]
+        assert steps[1]["message"] == ("session answer" if with_session else "summary")
+        assert "metrics" not in steps[1]
+        assert (ctx.n_input_tokens, ctx.n_output_tokens, ctx.n_cache_tokens) == (
+            0,
+            0,
+            0,
+        )
+
+
+@pytest.mark.parametrize("bad", [True, -1, "7", 2.5])
+@pytest.mark.parametrize("with_session", [False, True])
+def test_only_non_negative_integer_usage_counts(
+    agent: OpenClaw, bad, with_session: bool
+) -> None:
+    logs = agent.logs_dir
+    fields = ("input", "output", "cacheRead", "cacheWrite", "total")
+    for invalid_field in fields:
+        usage = dict.fromkeys(fields, 2)
+        usage[invalid_field] = bad
+        (logs / "openclaw.txt").write_text(
+            json.dumps({"meta": {"agentMeta": {"usage": usage}}})
+        )
+        if with_session:
+            (logs / "openclaw.session.jsonl").write_text(_session_text(usage))
+        ctx = AgentContext()
+        agent.populate_context_post_run(ctx)
+        out = json.loads((logs / "trajectory.json").read_text())
+        assert out["steps"][1]["message"] == (
+            "session answer" if with_session else "(no assistant text in JSON output)"
+        )
+        m = out["steps"][1]["metrics"]
+        cached = 0 if invalid_field == "cacheRead" else 2
+        prompt = cached + (0 if invalid_field == "input" else 2)
+        completion = 0 if invalid_field == "output" else 2
+        assert (ctx.n_input_tokens, ctx.n_output_tokens, ctx.n_cache_tokens) == (
+            prompt,
+            completion,
+            cached,
+        )
+        assert (
+            m["prompt_tokens"],
+            m.get("completion_tokens", 0),
+            m.get("cached_tokens", 0),
+        ) == (prompt, completion, cached)
+        assert m["extra"].get("cache_write_tokens", 0) == (
+            0 if invalid_field == "cacheWrite" else 2
+        )
+        total = 0 if invalid_field == "total" else 2
+        assert m["extra"].get("total_tokens", 0) == total
+
+
+def test_write_failure_preserves_context_metrics(agent: OpenClaw) -> None:
+    logs = agent.logs_dir
+    usage = {"input": 5, "output": 3, "cacheRead": 2}
+    (logs / "openclaw.txt").write_text(
+        json.dumps({"meta": {"agentMeta": {"usage": usage}}})
+    )
+    (logs / "trajectory.json").mkdir()
+    ctx = AgentContext(cost_usd=1)
+    agent.populate_context_post_run(ctx)
+    assert (logs / "trajectory.json").is_dir()
+    assert (ctx.n_input_tokens, ctx.n_output_tokens, ctx.n_cache_tokens) == (7, 3, 2)
+    assert ctx.cost_usd is None
