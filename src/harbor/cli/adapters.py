@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+import stat
 from pathlib import Path
 from typing import Annotated
 
@@ -8,6 +10,52 @@ from typer import Argument, Option, Typer
 adapters_app = Typer(
     no_args_is_help=True, context_settings={"help_option_names": ["-h", "--help"]}
 )
+
+
+def _parse_path(value: str | Path) -> Path:
+    raw = str(value)
+    if not raw.strip() or any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        print("Error: path must not be blank or contain control characters.")
+        raise SystemExit(1)
+    return Path(raw)
+
+
+def _resolve_adapter_dir(path: Path) -> Path:
+    if not path.is_absolute() and ".." in path.parts:
+        print("Error: relative adapter paths must not contain '..'.")
+        raise SystemExit(1)
+    if path.is_dir():
+        return path
+    if not path.is_absolute():
+        root = Path("adapters")
+        candidate = root / path
+        if not candidate.resolve().is_relative_to(root.resolve()):
+            print("Error: adapter lookup must stay within adapters/ directory.")
+            raise SystemExit(1)
+        if candidate.is_dir():
+            return candidate
+    print(f"Error: adapter directory not found: {str(path)!r}")
+    raise SystemExit(1)
+
+
+def _validate_output_path(output: Path) -> None:
+    if output.name == "..":
+        print(f"Error: output must be a file: {str(output)!r}")
+        raise SystemExit(1)
+    try:
+        mode = output.stat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(mode):
+            print(f"Error: output must be a file: {str(output)!r}")
+            raise SystemExit(1)
+    for parent in output.parents:
+        if parent.is_dir():
+            break
+        if parent.exists() or parent.is_symlink():
+            print(f"Error: output parent is not a directory: {str(parent)!r}")
+            raise SystemExit(1)
 
 
 @adapters_app.command()
@@ -49,7 +97,14 @@ def init(
     ] = None,
 ) -> None:
     """Launch the rich interactive wizard to initialize a new adapter template."""
-    from harbor.cli.adapter_wizard import AdapterWizard
+    from harbor.cli.adapter_wizard import _ADAPTER_ID_PATTERN, AdapterWizard
+
+    if adapter_id is not None and not re.fullmatch(_ADAPTER_ID_PATTERN, adapter_id):
+        print(
+            "Error: adapter ID must be lowercase letters/digits with optional "
+            "dashes and not start/end with a dash."
+        )
+        raise SystemExit(1)
 
     wizard = AdapterWizard(
         adapters_dir,
@@ -70,6 +125,8 @@ def review(
             "--path",
             "-p",
             help="Path to the adapter directory to review.",
+            parser=_parse_path,
+            metavar="PATH",
         ),
     ],
     agent: Annotated[
@@ -100,6 +157,8 @@ def review(
         Option(
             "--original-fork-repo",
             help="Path to the original benchmark fork repo for cross-review.",
+            parser=_parse_path,
+            metavar="PATH",
         ),
     ] = None,
     output: Annotated[
@@ -108,6 +167,8 @@ def review(
             "--output",
             "-o",
             help="Save review to a Markdown file.",
+            parser=_parse_path,
+            metavar="PATH",
         ),
     ] = Path("adapter-review-report.md"),
 ) -> None:
@@ -131,21 +192,30 @@ def review(
 
     Results are saved to a Markdown report (default: adapter-review-report.md).
     """
-    adapter_dir = Path(path)
-    if not adapter_dir.is_dir():
-        # Try resolving as adapter name under adapters/
-        candidate = Path("adapters") / path
-        if candidate.is_dir():
-            adapter_dir = candidate
-        else:
-            print(f"Error: adapter directory not found: {path}")
-            raise SystemExit(1)
-
     from harbor.cli.adapter_review import (
+        _SUPPORTED_AGENTS,
         run_ai_review,
         run_structural_validation,
         save_review,
     )
+
+    if agent not in _SUPPORTED_AGENTS:
+        print("Error: review agent must be 'claude' or 'codex'.")
+        raise SystemExit(1)
+
+    try:
+        adapter_dir = _resolve_adapter_dir(_parse_path(path))
+        output = _parse_path(output)
+        _validate_output_path(output)
+        fork_dir = None
+        if original_fork_repo is not None:
+            fork_dir = _parse_path(original_fork_repo)
+            if not fork_dir.is_dir():
+                print(f"Error: fork repo directory not found: {str(fork_dir)!r}")
+                raise SystemExit(1)
+    except (OSError, RuntimeError) as exc:
+        print(f"Error: invalid review path: {exc!r}")
+        raise SystemExit(1) from exc
 
     print(f"=== Adapter Review: {adapter_dir.name} ===")
 
@@ -155,13 +225,6 @@ def review(
 
     # Part 2: AI review (includes fork review if --original-fork-repo provided)
     ai_md = ""
-    fork_dir: Path | None = None
-    if original_fork_repo is not None:
-        fork_dir = Path(original_fork_repo)
-        if not fork_dir.is_dir():
-            print(f"Error: fork repo directory not found: {original_fork_repo}")
-            raise SystemExit(1)
-
     if not skip_ai:
         print("\n--- Part 2: AI Review ---")
         ai_md = run_ai_review(adapter_dir, agent=agent, model=model, fork_dir=fork_dir)
@@ -169,9 +232,13 @@ def review(
         print("\n--- Part 2: AI Review (skipped) ---")
 
     # Save combined report
-    save_review(
-        adapter_dir.name, structural_md, ai_md, output, agent=agent, model=model
-    )
+    try:
+        save_review(
+            adapter_dir.name, structural_md, ai_md, output, agent=agent, model=model
+        )
+    except OSError as exc:
+        print(f"Error: unable to save review: {exc!r}")
+        raise SystemExit(1) from exc
 
     if not passed:
         raise SystemExit(1)
