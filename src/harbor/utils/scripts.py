@@ -69,6 +69,11 @@ def quote_windows_shell_arg(value: str | PurePath) -> str:
     return f'"{s}"' if needs_quotes else s
 
 
+def _reject_nul(value: str, name: str) -> None:
+    if "\x00" in value:
+        raise ValueError(f"{name} cannot contain NUL bytes")
+
+
 def quote_shell_arg(value: str | PurePath, task_os: "TaskOS | None") -> str:
     """Quote a value for the shell of the given target OS.
 
@@ -80,7 +85,9 @@ def quote_shell_arg(value: str | PurePath, task_os: "TaskOS | None") -> str:
 
     if task_os == TaskOS.WINDOWS:
         return quote_windows_shell_arg(value)
-    return shlex.quote(str(value))
+    value_str = str(value)
+    _reject_nul(value_str, "value")
+    return shlex.quote(value_str)
 
 
 def _extensions_for_os(task_os: "TaskOS | None") -> list[str]:
@@ -139,6 +146,8 @@ def build_execution_command(
     callers must pre-quote in that case.
     """
     script_str = str(script_path)
+    if task_os is None:
+        _reject_nul(script_str, "script_path")
     ext = _extension(script_str)
     script_piece = (
         quote_shell_arg(script_str, task_os) if task_os is not None else script_str
@@ -152,6 +161,8 @@ def build_execution_command(
 
     if stdout_path is not None:
         stdout_str = str(stdout_path)
+        if task_os is None:
+            _reject_nul(stdout_str, "stdout_path")
         stdout_piece = (
             quote_shell_arg(stdout_str, task_os) if task_os is not None else stdout_str
         )
@@ -192,6 +203,14 @@ def ensure_acp_node_command() -> str:
     )
 
 
+def _validate_bin_command_path(value: str, name: str) -> None:
+    for char in ("\x00", "\r", "\n"):
+        if char in value:
+            raise ValueError(
+                f"{name} contains {char!r}; NUL, CR, and LF are not allowed"
+            )
+
+
 def pinned_bin_wrapper_command(interpreter: str, target: str, dest: str) -> str:
     """Shell snippet (Linux) writing an executable wrapper at ``dest`` that
     runs ``target`` with the given ``interpreter``.
@@ -203,15 +222,23 @@ def pinned_bin_wrapper_command(interpreter: str, target: str, dest: str) -> str:
     package's entry script through npm's symlink. Any other pre-existing
     ``dest`` is removed first so a symlink is replaced, never followed.
     """
+    for name, value in (
+        ("interpreter", interpreter),
+        ("target", target),
+        ("dest", dest),
+    ):
+        _validate_bin_command_path(value, name)
+
     interp = shlex.quote(interpreter)
     tgt = shlex.quote(target)
     dst = shlex.quote(dest)
+    wrapper = f'#!/bin/sh\nexec {interp} {tgt} "$@"\n'
     return (
-        f'_hb_tgt="$(readlink -f {tgt} 2>/dev/null || echo {tgt})"; '
-        f'_hb_dst="$(readlink -f {dst} 2>/dev/null || echo {dst})"; '
+        f"_hb_tgt=\"$(readlink -f {tgt} 2>/dev/null || printf '%s' {tgt})\"; "
+        f"_hb_dst=\"$(readlink -f {dst} 2>/dev/null || printf '%s' {dst})\"; "
         'if [ "$_hb_tgt" != "$_hb_dst" ]; then '
         f"rm -f {dst} && "
-        f'printf \'#!/bin/sh\\nexec "%s" "%s" "$@"\\n\' {interp} {tgt} > {dst} '
+        f"printf '%s' {shlex.quote(wrapper)} > {dst} "
         f"&& chmod 755 {dst}; "
         "fi"
     )
@@ -226,9 +253,12 @@ def safe_bin_symlink_command(source: str, dest: str) -> str:
     /usr/local/bin/node``. The source is resolved to its real path first, and
     linking is skipped when that path is ``dest`` itself.
     """
+    for name, value in (("source", source), ("dest", dest)):
+        _validate_bin_command_path(value, name)
+
     src = shlex.quote(source)
     dst = shlex.quote(dest)
     return (
-        f'_hb_real="$(readlink -f {src} 2>/dev/null || echo {src})" && '
+        f"_hb_real=\"$(readlink -f {src} 2>/dev/null || printf '%s' {src})\" && "
         f'if [ "$_hb_real" != {dst} ]; then ln -sf "$_hb_real" {dst}; fi'
     )
