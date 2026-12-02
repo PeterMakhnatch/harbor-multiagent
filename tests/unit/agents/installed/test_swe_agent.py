@@ -10,8 +10,10 @@ import pytest
 from harbor.agents.installed.swe_agent import (
     SweAgent,
     _build_swe_agent_clone_command,
+    convert_and_save_trajectory,
     convert_swe_agent_to_atif,
 )
+from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
 
 
@@ -408,3 +410,204 @@ async def test_repo_args_select_testbed_or_working_directory(temp_dir, testbed_e
         "--env.repo.type=preexisting",
         f"--env.repo.repo_name={expected_repo}",
     ]
+
+
+@pytest.mark.parametrize("location", ["file", "output_dir", "fallback"])
+def test_trajectory_discovery_rejects_escaping_symlinks(tmp_path, location):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    source = outside / "run.traj"
+    source.write_text('{"trajectory":[{}],"info":{"cost":5}}')
+    output = logs / "swe-agent-output"
+    if location == "file":
+        output.mkdir()
+        (output / "run.traj").symlink_to(source)
+    elif location == "output_dir":
+        output.symlink_to(outside, target_is_directory=True)
+    else:
+        (logs / "swe-agent.trajectory.json").symlink_to(source)
+
+    agent = SweAgent(logs_dir=logs, model_name="openai/gpt-5")
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    assert agent._find_trajectory_file() is None
+    assert context.cost_usd is None
+    assert not (logs / "trajectory.json").exists()
+
+
+def test_trajectory_discovery_skips_directories_and_refuses_ambiguity(tmp_path):
+    output = tmp_path / "swe-agent-output"
+    nested = output / "instance"
+    nested.mkdir(parents=True)
+    (output / "not-a-file.traj").mkdir()
+    (tmp_path / "swe-agent.trajectory.json").mkdir()
+    agent = SweAgent(logs_dir=tmp_path, model_name="openai/gpt-5")
+    assert agent._find_trajectory_file() is None
+
+    first = nested / "a.traj"
+    first.touch()
+    assert agent._find_trajectory_file() == first.resolve()
+    (output / "b.traj").touch()
+    assert agent._find_trajectory_file() is None
+
+
+def test_non_object_trajectory_clears_stale_atif(tmp_path):
+    source = tmp_path / "swe-agent.trajectory.json"
+    atif = tmp_path / "trajectory.json"
+    source.write_text("[]")
+    atif.write_text("stale")
+    agent = SweAgent(logs_dir=tmp_path, model_name="openai/gpt-5")
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    assert context.is_empty()
+    assert not atif.exists()
+    with pytest.raises(ValueError, match="JSON object"):
+        convert_and_save_trajectory(source, atif, "session")
+    assert not atif.exists()
+
+
+@pytest.mark.parametrize(
+    "query", [{"role": "system"}, [1, {"role": "system", "content": 4}]]
+)
+def test_malformed_entries_do_not_hide_usable_steps(query):
+    trajectory = convert_swe_agent_to_atif(
+        {
+            "environment": {},
+            "info": ["bad"],
+            "trajectory": [
+                False,
+                {
+                    "query": query,
+                    "thought": 0,
+                    "action": 12,
+                    "observation": False,
+                    "response": 42,
+                },
+            ],
+        },
+        "session",
+    )
+    assert trajectory.agent.model_name == trajectory.agent.version == "unknown"
+    assert trajectory.agent.extra["environment"] == "unknown"
+    (step,) = trajectory.steps
+    assert step.message == "42"
+    assert step.reasoning_content == "0"
+    assert step.tool_calls[0].arguments["raw_action"] == "12"
+    assert step.observation.results[0].content == "False"
+
+
+def test_convert_and_save_replaces_invalid_utf8_and_skips_invalid_messages(tmp_path):
+    source = tmp_path / "run.traj"
+    atif = tmp_path / "trajectory.json"
+    source.write_bytes(
+        b'{"trajectory":[{"query":[null,{"role":"system","content":"a\xff"}]}],'
+        b'"info":{"model_name":3,"model":"alias","swe_agent_version":" "}}'
+    )
+    convert_and_save_trajectory(source, atif, "session")
+    trajectory = json.loads(atif.read_text())
+    assert trajectory["steps"][0]["message"] == "a\ufffd"
+    assert trajectory["agent"]["model_name"] == "alias"
+    assert trajectory["agent"]["version"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("info", "expected"),
+    [
+        ({}, (None, None, None)),
+        *[
+            (
+                {"input_tokens": v, "output_tokens": v, "total_cost": v, "cost": v},
+                (None, None, None),
+            )
+            for v in (True, -2, float("nan"), float("inf"), "10")
+        ],
+        (
+            {
+                "input_tokens": 1.5,
+                "output_tokens": 1.0,
+                "total_cost": 10**400,
+                "cost": 0.5,
+            },
+            (None, None, 0.5),
+        ),
+        (
+            {"input_tokens": 0, "output_tokens": 0, "total_cost": 0, "cost": 4},
+            (0, 0, 0.0),
+        ),
+        (
+            {"input_tokens": 12, "output_tokens": 4, "total_cost": 1, "cost": 2},
+            (12, 4, 1.0),
+        ),
+    ],
+)
+def test_post_run_usage_matches_atif(tmp_path, info, expected):
+    (tmp_path / "swe-agent.trajectory.json").write_text(
+        json.dumps({"trajectory": [{}], "info": info})
+    )
+    context = AgentContext(n_input_tokens=9, n_output_tokens=9, cost_usd=9)
+    SweAgent(logs_dir=tmp_path, model_name="openai/gpt-5").populate_context_post_run(
+        context
+    )
+    assert (
+        context.n_input_tokens,
+        context.n_output_tokens,
+        context.cost_usd,
+    ) == expected
+    metrics = json.loads((tmp_path / "trajectory.json").read_text())["final_metrics"]
+    assert (
+        tuple(
+            metrics.get(k)
+            for k in (
+                "total_prompt_tokens",
+                "total_completion_tokens",
+                "total_cost_usd",
+            )
+        )
+        == expected
+    )
+
+
+def test_non_list_trajectory_preserves_context_without_stale_atif(tmp_path):
+    (tmp_path / "swe-agent.trajectory.json").write_text(
+        '{"trajectory":{"response":"bad"},"info":{"input_tokens":13}}'
+    )
+    atif = tmp_path / "trajectory.json"
+    atif.write_text("stale")
+    context = AgentContext()
+    SweAgent(logs_dir=tmp_path, model_name="openai/gpt-5").populate_context_post_run(
+        context
+    )
+    assert context.n_input_tokens == 13
+    assert not atif.exists()
+
+
+def test_exclusive_atif_write_preserves_destination_and_context(tmp_path, monkeypatch):
+    agent = SweAgent(logs_dir=tmp_path, model_name="openai/gpt-5")
+    source = tmp_path / "swe-agent.trajectory.json"
+    source.write_text(
+        '{"trajectory":[{}],"info":{"input_tokens":5,"output_tokens":2,"cost":0.5}}'
+    )
+    atif = tmp_path / "trajectory.json"
+    destination = tmp_path / "other.json"
+    destination.write_text("keep")
+
+    def convert_after_load(data, session_id):
+        source.unlink()
+        atif.symlink_to(destination)
+        return convert_swe_agent_to_atif(data, session_id)
+
+    monkeypatch.setattr(
+        "harbor.agents.installed.swe_agent.convert_swe_agent_to_atif",
+        convert_after_load,
+    )
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    assert (context.n_input_tokens, context.n_output_tokens, context.cost_usd) == (
+        5,
+        2,
+        0.5,
+    )
+    assert atif.is_symlink()
+    assert destination.read_text() == "keep"
