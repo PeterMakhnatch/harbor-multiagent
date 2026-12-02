@@ -4,9 +4,12 @@ import contextlib
 import hashlib
 import logging
 import math
+import os
+import stat
+import tempfile
 import traceback
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
 from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -102,6 +105,9 @@ from harbor.verifier.factory import VerifierFactory
 TrialHookCallback = Callable[[TrialHookEvent], Awaitable[None]]
 
 _MAX_VERIFIER_ENV_SESSION_ID_LEN = 63
+_MAX_SCRUB_FILES = 50_000
+_MAX_SCRUB_FILE_BYTES = 64 * 1024 * 1024
+_SCRUB_OPEN_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _UNSET_BRIDGE_USER = object()
 
 
@@ -657,9 +663,9 @@ class Trial(ABC):
                 await self._finalize()
             finally:
                 try:
-                    self._scrub_jobs_dir()
-                finally:
                     self._close_logger_handler()
+                finally:
+                    self._scrub_jobs_dir()
 
         return self.result
 
@@ -698,7 +704,7 @@ class Trial(ABC):
         self.result.finished_at = self._now()
         self.paths.result_path.write_text(self.result.model_dump_json(indent=4))
         # END hooks may upload trial files, so scrub them before hooks run.
-        self._scrub_jobs_dir()
+        self._scrub_before_end()
         await self._emit(TrialEvent.END)
 
     def _record_exception(self, exc: BaseException) -> None:
@@ -1272,8 +1278,43 @@ class Trial(ABC):
             return
 
         self.logger.removeHandler(self._log_handler)
-        self._log_handler.close()
-        self._log_handler = None
+        try:
+            self._log_handler.flush()
+        finally:
+            handler, self._log_handler = self._log_handler, None
+            handler.close()
+
+    def _scrub_before_end(self) -> None:
+        handler = getattr(self, "_log_handler", None)
+        if not isinstance(handler, logging.FileHandler) or handler.stream is None:
+            self._scrub_jobs_dir()
+            return
+        path = self.paths.log_path
+        owned = False
+        with contextlib.suppress(OSError):
+            owned = os.path.samestat(path.lstat(), os.fstat(handler.stream.fileno()))
+        # Atomic replacement would leave END-hook logs on the old inode.
+        self._close_logger_handler()
+        self._scrub_jobs_dir()
+        if not owned or self.paths.trial_dir.is_symlink():
+            return
+        new_handler = logging.FileHandler(path, delay=True)
+        try:
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode):
+                return
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | _SCRUB_OPEN_FLAGS)
+            new_handler.stream = os.fdopen(fd, "a", encoding=handler.encoding)
+            if not os.path.samestat(before, os.fstat(fd)):
+                return
+            new_handler.setLevel(handler.level)
+            self.logger.addHandler(new_handler)
+            self._log_handler = new_handler
+        except OSError as exc:
+            global_logger.debug("Could not reopen trial log after scrubbing: %s", exc)
+        finally:
+            if self._log_handler is not new_handler:
+                new_handler.close()
 
     def _secrets_to_scrub(
         self,
@@ -1294,7 +1335,7 @@ class Trial(ABC):
                 try:
                     env_sources.append(bridge.env())
                 except Exception as exc:
-                    self.logger.debug(
+                    global_logger.debug(
                         "Could not collect bridge env for scrubbing: %s", exc
                     )
 
@@ -1348,33 +1389,60 @@ class Trial(ABC):
         return {secret for secret in secrets if not is_bool_env_value(secret)}
 
     def _scrub_jobs_dir(self) -> None:
+        trial_dir = self.paths.trial_dir
+        if not trial_dir.exists() or trial_dir.is_symlink():
+            return
         secrets = self._secrets_to_scrub()
         if not secrets:
             return
         ordered_secrets = sorted(secrets, key=len, reverse=True)
 
-        for path in self.paths.trial_dir.rglob("*"):
-            if not path.is_file() or path.is_symlink():
-                continue
+        def eligible(info: os.stat_result) -> bool:
+            return stat.S_ISREG(info.st_mode) and info.st_size <= _MAX_SCRUB_FILE_BYTES
+
+        def walk_files() -> Iterator[Path]:
+            for dirpath, dirnames, filenames in os.walk(trial_dir, followlinks=False):
+                directory = Path(dirpath)
+                dirnames[:] = [d for d in dirnames if not (directory / d).is_symlink()]
+                yield from (directory / filename for filename in filenames)
+
+        for inspected, path in enumerate(walk_files(), 1):
+            if inspected > _MAX_SCRUB_FILES:
+                return
+            tmp_path = None
             try:
-                with path.open("rb") as file:
-                    sample = file.read(8192)
-                if b"\0" in sample:
+                before = os.lstat(path)
+                if not eligible(before):
                     continue
-                try:
-                    sample.decode("utf-8")
-                except UnicodeDecodeError:
+                fd = os.open(path, os.O_RDONLY | _SCRUB_OPEN_FLAGS)
+                with os.fdopen(fd, "rb") as file:
+                    opened = os.fstat(fd)
+                    if not eligible(opened) or not os.path.samestat(before, opened):
+                        continue
+                    data = file.read(opened.st_size + 1)
+                if len(data) != opened.st_size or b"\0" in data[:8192]:
                     continue
-                text = path.read_text()
+                text = data.decode("utf-8")
                 scrubbed = scrub_file_text(path, text, ordered_secrets)
-                if scrubbed != text:
-                    path.write_text(scrubbed)
+                if scrubbed == text:
+                    continue
+                with tempfile.NamedTemporaryFile(
+                    dir=path.parent, delete=False, mode="wb"
+                ) as tmp:
+                    tmp_path = Path(tmp.name)
+                    tmp.write(scrubbed.encode("utf-8"))
+                    tmp.flush()
+                    os.chmod(tmp_path, stat.S_IMODE(opened.st_mode))
+                os.replace(tmp_path, path)
+                tmp_path = None
             except (OSError, UnicodeDecodeError) as exc:
-                # Leave unreadable/unscrubbable files alone; don't delete them.
-                self.logger.debug(
+                global_logger.debug(
                     "Skipping unscrubbable trial output %s: %s", path, exc
                 )
-                continue
+            finally:
+                if tmp_path is not None:
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
 
     def _init_agent(self) -> None:
         extra_kwargs: dict[str, Any] = {}
