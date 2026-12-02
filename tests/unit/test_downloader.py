@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import stat
 import tarfile
 from datetime import datetime, timezone
 from io import BytesIO
@@ -11,6 +14,7 @@ from uuid import uuid4
 import pytest
 from harbor_client.errors import ApiError
 
+from harbor.download import downloader as download_module
 from harbor.download.downloader import Downloader
 from harbor.models.agent.context import AgentContext
 from harbor.models.job.result import JobResult
@@ -142,6 +146,23 @@ def _make_invalid_trial_archive() -> bytes:
         info = tarfile.TarInfo(name="result.json")
         info.size = len(data)
         tar.addfile(info, BytesIO(data))
+    return buf.getvalue()
+
+
+def _small_archive(
+    files: dict[str, bytes], *, mode: int = 0o644, directories: tuple[str, ...] = ()
+) -> bytes:
+    buf = BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name in directories:
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.DIRTYPE
+            tar.addfile(info)
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mode = mode
+            tar.addfile(info, BytesIO(content))
     return buf.getvalue()
 
 
@@ -1098,3 +1119,445 @@ async def test_reconstruction_rejects_unsafe_trial_names_before_archive_extracti
     assert marker.read_text() == "keep"
     assert list(outside.iterdir()) == [marker]
     assert list(output.iterdir()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["exact", "oversized", "directory", "symlink"])
+async def test_download_archive_requires_bounded_regular_file(
+    tmp_path, monkeypatch, mock_downloader, kind
+):
+    monkeypatch.setattr(download_module, "MAX_ARCHIVE_COMPRESSED_BYTES", 3)
+    fixture = tmp_path / "fixture"
+    fixture.write_bytes(b"abc")
+
+    async def transfer(*, destination, **kwargs):
+        if kind == "directory":
+            destination.mkdir()
+        elif kind == "symlink":
+            destination.symlink_to(fixture)
+        else:
+            destination.write_bytes(b"abc" if kind == "exact" else b"abcd")
+
+    mock_downloader._api.transfers.download = AsyncMock(side_effect=transfer)
+    resource_id = str(uuid4())
+    if kind == "exact":
+        assert (
+            await Downloader._download_archive(mock_downloader, "trial", resource_id)
+            == b"abc"
+        )
+    else:
+        with pytest.raises(ValueError):
+            await Downloader._download_archive(mock_downloader, "trial", resource_id)
+    assert fixture.read_bytes() == b"abc"
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        "MAX_ARCHIVE_COMPRESSED_BYTES",
+        "MAX_ARCHIVE_MEMBERS",
+        "MAX_ARCHIVE_EXTRACTED_BYTES",
+    ],
+)
+def test_extract_tarball_enforces_archive_bounds(tmp_path, monkeypatch, limit):
+    files = {"nested/one": b"x" * 65537, "two": b"abc"}
+    archive = _small_archive(files, directories=("nested",))
+    exact = {
+        "MAX_ARCHIVE_COMPRESSED_BYTES": len(archive),
+        "MAX_ARCHIVE_MEMBERS": 3,
+        "MAX_ARCHIVE_EXTRACTED_BYTES": sum(map(len, files.values())),
+    }[limit]
+    monkeypatch.setattr(download_module, limit, exact)
+    download_module._extract_tarball(archive, tmp_path)
+    for name, content in files.items():
+        assert (tmp_path / name).read_bytes() == content
+
+    monkeypatch.setattr(download_module, limit, exact - 1)
+    output = tmp_path / "second"
+    output.mkdir()
+    with pytest.raises(ValueError):
+        download_module._extract_tarball(archive, output)
+    if limit == "MAX_ARCHIVE_COMPRESSED_BYTES":
+        assert not list(output.iterdir())
+    elif limit == "MAX_ARCHIVE_MEMBERS":
+        assert not (output / "two").exists()
+
+
+def test_extract_tarball_bounds_extended_headers_before_creating_file(
+    tmp_path, monkeypatch
+):
+    name = "a" * 110  # Stored in a PAX extended header.
+    archive = _small_archive({name: b"ok"})
+    download_module._extract_tarball(archive, tmp_path)
+    assert (tmp_path / name).read_bytes() == b"ok"
+
+    monkeypatch.setattr(
+        download_module, "_MAX_ARCHIVE_METADATA_RECORD_BYTES", tarfile.BLOCKSIZE
+    )
+    second = tmp_path / "second"
+    second.mkdir()
+    with pytest.raises(ValueError, match="metadata"):
+        download_module._extract_tarball(archive, second)
+    assert not (second / name).exists()
+
+
+def test_extract_tarball_counts_bytes_returned_by_extractor(tmp_path, monkeypatch):
+    archive = _small_archive({"note": b"a"})
+    monkeypatch.setattr(download_module, "MAX_ARCHIVE_EXTRACTED_BYTES", 3)
+    with patch.object(tarfile.TarFile, "extractfile", return_value=BytesIO(b"abcd")):
+        with pytest.raises(ValueError):
+            download_module._extract_tarball(archive, tmp_path)
+
+
+@pytest.mark.parametrize(("mode", "expected"), [(0o7777, 0o755), (0o444, 0o644)])
+def test_extract_tarball_preserves_filtered_file_permissions(tmp_path, mode, expected):
+    archive = _small_archive({"nested/note.txt": b"hello"}, mode=mode)
+    download_module._extract_tarball(archive, tmp_path)
+    extracted = tmp_path / "nested" / "note.txt"
+    assert extracted.read_bytes() == b"hello"
+    assert stat.S_IMODE(extracted.stat().st_mode) == expected
+
+
+@pytest.mark.parametrize("kind", ["parent", "file", "directory"])
+def test_extract_tarball_rejects_existing_symlinks_beneath_output(tmp_path, kind):
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    marker = actual / "note.txt"
+    marker.write_bytes(b"original")
+    alias = tmp_path / "alias"
+    if kind in ("parent", "directory"):
+        alias.symlink_to(actual, target_is_directory=True)
+        if kind == "directory":
+            archive = _small_archive({}, directories=("alias",))
+        else:
+            archive = _small_archive({"alias/note.txt": b"new"})
+    else:
+        alias.symlink_to(marker)
+        archive = _small_archive({"alias": b"new"})
+
+    with pytest.raises((ValueError, RuntimeError, OSError, tarfile.FilterError)):
+        download_module._extract_tarball(archive, tmp_path)
+    assert marker.read_bytes() == b"original"
+    assert (tmp_path / "alias").is_symlink()
+
+
+@pytest.mark.parametrize("link_type", [tarfile.SYMTYPE, tarfile.LNKTYPE])
+def test_extract_tarball_rejects_archive_links(tmp_path, link_type):
+    buf = BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        file = tarfile.TarInfo("note.txt")
+        file.size = 3
+        tar.addfile(file, BytesIO(b"abc"))
+        link = tarfile.TarInfo("alias.txt")
+        link.type = link_type
+        link.linkname = "note.txt"
+        tar.addfile(link)
+
+    with pytest.raises((ValueError, tarfile.FilterError)):
+        download_module._extract_tarball(buf.getvalue(), tmp_path)
+    assert not (tmp_path / "alias.txt").exists()
+    assert not (tmp_path / "alias.txt").is_symlink()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "valid",
+        "symlink",
+        "dangling_symlink",
+        "directory",
+        "oversized",
+        "invalid_utf8",
+        "json_array",
+        "missing_id",
+        "invalid_id",
+        "missing",
+    ],
+)
+def test_bounded_result_json(tmp_path, monkeypatch, kind):
+    result_path = tmp_path / "result.json"
+    result = _make_trial_result("café")
+    payload = result.model_dump_json().encode("utf-8")
+    monkeypatch.setattr(download_module, "MAX_RESULT_JSON_BYTES", len(payload))
+    if kind == "valid":
+        result_path.write_bytes(payload)
+        assert download_module._load_trial_result(result_path) == (result, "")
+        assert download_module._archived_trial_id(tmp_path) == str(result.id)
+        return
+    if kind == "symlink":
+        fixture = tmp_path / "fixture.json"
+        fixture.write_bytes(payload)
+        result_path.symlink_to(fixture)
+    elif kind == "dangling_symlink":
+        result_path.symlink_to(tmp_path / "missing.json")
+    elif kind == "directory":
+        result_path.mkdir()
+    elif kind != "missing":
+        result_path.write_bytes(
+            {
+                "oversized": payload + b" ",
+                "invalid_utf8": b"\xff",
+                "json_array": b"[]",
+                "missing_id": b"{}",
+                "invalid_id": b'{"id": "invalid"}',
+            }[kind]
+        )
+
+    reason = (
+        "archive_missing_result_json"
+        if kind == "missing"
+        else "archive_invalid_result_json"
+    )
+    assert download_module._load_trial_result(result_path) == (None, reason)
+    assert download_module._archived_trial_id(tmp_path) is None
+    if kind in {
+        "symlink",
+        "dangling_symlink",
+        "directory",
+        "oversized",
+        "invalid_utf8",
+    }:
+        with pytest.raises(ValueError):
+            download_module._read_bounded_regular_text(result_path, len(payload))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO unavailable")
+def test_bounded_result_json_rejects_fifo_without_blocking(tmp_path):
+    result_path = tmp_path / "result.json"
+    os.mkfifo(result_path)
+
+    def read_deadline(*_):
+        raise AssertionError("FIFO read blocked")
+
+    previous_handler = signal.signal(signal.SIGALRM, read_deadline)
+    previous_alarm = signal.alarm(2)
+    try:
+        assert download_module._load_trial_result(result_path) == (
+            None,
+            "archive_invalid_result_json",
+        )
+        assert download_module._archived_trial_id(tmp_path) is None
+        with pytest.raises(ValueError):
+            download_module._read_bounded_regular_text(result_path, 8)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        signal.alarm(previous_alarm)
+
+
+def test_check_target_dir_rejects_dangling_symlink(tmp_path):
+    target = tmp_path / "target"
+    missing = tmp_path / "missing"
+    target.symlink_to(missing)
+
+    with pytest.raises(RuntimeError):
+        download_module._check_target_dir(target, overwrite=False)
+    assert target.is_symlink()
+    assert not missing.exists()
+
+
+@pytest.fixture
+def staged_swap(tmp_path):
+    staged = tmp_path / "staging" / "trial"
+    staged.mkdir(parents=True)
+    (staged / "result.json").write_text("new")
+    return staged, tmp_path / "trial"
+
+
+def test_replace_target_dir_unlinks_symlink_created_after_check(
+    tmp_path, monkeypatch, staged_swap
+):
+    staged, target = staged_swap
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "keep.txt"
+    marker.write_text("keep")
+
+    real_check = download_module._check_target_dir
+
+    def check_and_create_symlink(path, *, overwrite):
+        real_check(path, overwrite=overwrite)
+        path.symlink_to(outside, target_is_directory=True)
+
+    monkeypatch.setattr(download_module, "_check_target_dir", check_and_create_symlink)
+    download_module._replace_target_dir(staged, target, overwrite=True)
+    assert not target.is_symlink()
+    assert (target / "result.json").read_text() == "new"
+    assert not staged.exists()
+    assert marker.read_text() == "keep"
+    assert list(outside.iterdir()) == [marker]
+
+
+def test_replace_target_dir_rolls_back_old_directory_on_failed_rename(
+    monkeypatch, staged_swap
+):
+    staged, target = staged_swap
+    target.mkdir()
+    (target / "result.json").write_text("old")
+
+    real_rename = Path.rename
+    error = OSError("injected rename failure")
+
+    def fail_staged_rename(path, destination):
+        if path == staged and Path(destination) == target:
+            raise error
+        return real_rename(path, destination)
+
+    monkeypatch.setattr(Path, "rename", fail_staged_rename)
+    with pytest.raises(OSError) as raised:
+        download_module._replace_target_dir(staged, target, overwrite=True)
+    assert raised.value is error
+    assert (target / "result.json").read_text() == "old"
+    assert (staged / "result.json").read_text() == "new"
+    assert list(staged.parent.iterdir()) == [staged]
+
+
+def test_archive_trial_directory_scans_ignore_symlinks(tmp_path):
+    archive, target = tmp_path / "archive", tmp_path / "target"
+    actual, blocked, fixture = (
+        archive / "actual",
+        archive / "blocked",
+        tmp_path / "fixture",
+    )
+    ids = {path: str(uuid4()) for path in (actual, blocked, fixture)}
+    for path, trial_id in ids.items():
+        path.mkdir(parents=True)
+        (path / "result.json").write_text(json.dumps({"id": trial_id}))
+    target.mkdir()
+    missing = tmp_path / "missing"
+    (target / blocked.name).symlink_to(missing, target_is_directory=True)
+    directory_link = archive / "directory-link"
+    directory_link.symlink_to(fixture, target_is_directory=True)
+    file_link = archive / "file-link"
+    file_link.symlink_to(fixture / "result.json")
+
+    assert download_module._archived_trial_dirs(archive) == {
+        ids[actual]: actual,
+        ids[blocked]: blocked,
+    }
+    assert download_module._count_trial_dirs(archive) == 2
+    download_module._keep_unlisted_archived_trials(archive, target, [])
+    assert sorted(path.name for path in target.iterdir()) == ["actual", "blocked"]
+    assert (target / "actual" / "result.json").is_file()
+    assert (blocked / "result.json").is_file()
+    assert (target / blocked.name).is_symlink()
+    assert not missing.exists()
+    assert directory_link.is_symlink() and file_link.is_symlink()
+
+
+@pytest.fixture
+def reconstruction_args(tmp_path, mock_downloader):
+    job_id = uuid4()
+    set_job(mock_downloader._api, {"id": str(job_id), "job_name": "test-job"})
+    summary = trial_summary(id=str(uuid4()), trial_name="t1", archive_path=None)
+    archive_dir, target = tmp_path / "archive", tmp_path / "target"
+    archive_dir.mkdir()
+    target.mkdir()
+    return {
+        "job_id": job_id,
+        "job": mock_downloader._api.jobs.get.return_value.job,
+        "include_retries": False,
+        "summaries": [summary],
+        "archive_dir": archive_dir,
+        "target": target,
+    }
+
+
+@pytest.mark.asyncio
+async def test_reconstruction_moves_only_regular_archive_root_files(
+    tmp_path, mock_downloader, reconstruction_args
+):
+    archive, target = reconstruction_args["archive_dir"], reconstruction_args["target"]
+    fixture = tmp_path / "fixture"
+    fixture.write_text("fixture")
+    (archive / "config.json").symlink_to(fixture)
+    (archive / "job.log").symlink_to(tmp_path / "missing.log")
+    (archive / "extra.txt").write_text("archived")
+    (archive / "result.json").write_text("old result")
+
+    await mock_downloader._reconstruct_job_from_trials(**reconstruction_args)
+    assert not (target / "config.json").is_symlink()
+    assert json.loads((target / "config.json").read_text()) == (
+        reconstruction_args["job"].config or {}
+    )
+    assert not (target / "job.log").is_symlink()
+    assert (target / "job.log").is_file()
+    assert (target / "extra.txt").read_text() == "archived"
+    assert (archive / "config.json").is_symlink()
+    assert (archive / "job.log").is_symlink()
+    assert not (archive / "extra.txt").exists()
+    assert (archive / "result.json").read_text() == "old result"
+    assert fixture.read_text() == "fixture"
+    assert not (tmp_path / "missing.log").exists()
+
+
+@pytest.mark.asyncio
+async def test_reconstruction_does_not_write_synthetic_files_through_dangling_links(
+    tmp_path, mock_downloader, reconstruction_args
+):
+    target = reconstruction_args["target"]
+    for filename in ("config.json", "job.log"):
+        (target / filename).symlink_to(tmp_path / filename)
+
+    await mock_downloader._reconstruct_job_from_trials(**reconstruction_args)
+    for filename in ("config.json", "job.log"):
+        assert (target / filename).is_symlink()
+        assert not (tmp_path / filename).exists()
+
+
+@pytest.mark.asyncio
+async def test_trials_missing_from_archive_rejects_malformed_id(
+    tmp_path, mock_downloader
+):
+    summary = trial_summary(id=str(uuid4()), trial_name="t1")
+    malformed = summary.model_copy(update={"id": "invalid-id"})
+    mock_downloader._api.trials.list.return_value = items([summary, malformed])
+    with pytest.raises(ValueError, match=r"(?i)id"):
+        await mock_downloader._trials_missing_from_archive(
+            uuid4(), tmp_path, include_retries=False
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["summary", "detail"])
+async def test_reconstruction_rejects_malformed_api_ids(
+    mock_downloader, reconstruction_args, kind
+):
+    summary = reconstruction_args["summaries"][0]
+    if kind == "summary":
+        reconstruction_args["summaries"] = [
+            summary.model_copy(update={"id": "invalid-id"})
+        ]
+    else:
+        detail = TRIAL_DETAILS[summary.id]
+        mock_downloader._api.trials.get.return_value = detail.model_copy(
+            update={"trial": detail.trial.model_copy(update={"id": "invalid-id"})}
+        )
+    with pytest.raises(ValueError, match=r"(?i)id"):
+        await mock_downloader._reconstruct_job_from_trials(**reconstruction_args)
+    if kind == "summary":
+        mock_downloader._api.trials.get.assert_not_awaited()
+    mock_downloader._download_archive.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["regular", "symlink"])
+async def test_reconstruction_rejects_conflicting_archive_root_file(
+    tmp_path, mock_downloader, reconstruction_args, kind
+):
+    archive, target = reconstruction_args["archive_dir"], reconstruction_args["target"]
+    source = archive / "extra.txt"
+    source.write_text("archived")
+    destination = target / source.name
+    if kind == "symlink":
+        fixture = tmp_path / "fixture"
+        fixture.write_text("existing")
+        destination.symlink_to(fixture)
+    else:
+        destination.write_text("existing")
+
+    with pytest.raises(RuntimeError):
+        await mock_downloader._reconstruct_job_from_trials(**reconstruction_args)
+    assert source.read_text() == "archived"
+    assert destination.read_text() == "existing"
+    assert destination.is_symlink() == (kind == "symlink")
