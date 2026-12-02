@@ -1,6 +1,9 @@
 from typing import TypedDict
 
+from pydantic import ConfigDict, with_config
 
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class TrajectoryConfig(TypedDict, total=False):
     """Configuration options for trajectory recording and formatting.
 

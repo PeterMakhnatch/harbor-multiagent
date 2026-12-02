@@ -4,6 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from harbor.models.trajectories.agent import AtifIdentifier
 from harbor.models.trajectories.content import ContentPart
 from harbor.models.trajectories.subagent_trajectory_ref import SubagentTrajectoryRef
 
@@ -11,7 +12,7 @@ from harbor.models.trajectories.subagent_trajectory_ref import SubagentTrajector
 class ObservationResult(BaseModel):
     """A single result within an observation."""
 
-    source_call_id: str | None = Field(
+    source_call_id: AtifIdentifier | None = Field(
         default=None,
         description=(
             "The `tool_call_id` from the _tool_calls_ array in _StepObject_ that this "

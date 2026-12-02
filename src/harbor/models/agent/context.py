@@ -1,8 +1,9 @@
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from harbor.models.agent.rollout_detail import RolloutDetail
+from harbor.models.metric.usage_info import CostUsd, TokenCount
 
 
 class ModelUsage(BaseModel):
@@ -12,23 +13,27 @@ class ModelUsage(BaseModel):
     includes cached tokens.
     """
 
-    n_input_tokens: int = 0
-    n_cache_tokens: int = 0
-    n_output_tokens: int = 0
-    cost_usd: float | None = None
+    model_config = ConfigDict(validate_assignment=True)
+
+    n_input_tokens: TokenCount = 0
+    n_cache_tokens: TokenCount = 0
+    n_output_tokens: TokenCount = 0
+    cost_usd: CostUsd | None = None
 
 
 class AgentContext(BaseModel):
-    n_input_tokens: int | None = Field(
+    model_config = ConfigDict(validate_assignment=True)
+
+    n_input_tokens: TokenCount | None = Field(
         default=None, description="The number of input tokens used including cache."
     )
-    n_cache_tokens: int | None = Field(
+    n_cache_tokens: TokenCount | None = Field(
         default=None, description="The number of cache tokens used."
     )
-    n_output_tokens: int | None = Field(
+    n_output_tokens: TokenCount | None = Field(
         default=None, description="The number of output tokens used."
     )
-    cost_usd: float | None = Field(
+    cost_usd: CostUsd | None = Field(
         default=None, description="The cost in USD for the agent execution."
     )
     model_usage: dict[str, ModelUsage] | None = Field(

@@ -1,6 +1,9 @@
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
+
+from pydantic import ConfigDict, Field, FiniteFloat, NonNegativeInt, with_config
 
 
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class RolloutDetail(TypedDict, total=False):
     """Details about a complete chat history.
 
@@ -14,13 +17,13 @@ class RolloutDetail(TypedDict, total=False):
     """
 
     prompt_token_ids: list[
-        list[int]
+        list[NonNegativeInt]
     ]  # Each element contains full prompt token IDs for that turn, including previous chat history (if applicable)
     completion_token_ids: list[
-        list[int]
+        list[NonNegativeInt]
     ]  # Each element contains response token IDs for that turn
     logprobs: list[
-        list[float]
+        list[Annotated[FiniteFloat, Field(le=0)]]
     ]  # Each element contains logprobs corresponding to completion_token_ids for that turn
     extra: dict[
         str, list[Any]
