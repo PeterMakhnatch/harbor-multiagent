@@ -1006,3 +1006,193 @@ def test_stdout_skips_non_object_json(tmp_path):
     agent = _agent(tmp_path)
     _events(tmp_path, ["unrelated JSON", [], _text()])
     assert agent._parse_stdout() == [_text()]
+
+
+def _turn(part=None, text="Implemented the task."):
+    return [
+        {"type": "step_start", "sessionID": "ses_fixture"},
+        _text(text),
+        {"type": "step_finish", "part": {} if part is None else part},
+    ]
+
+
+_STEP_METRICS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cost_usd")
+_FINAL_METRICS = tuple(f"total_{field}" for field in _STEP_METRICS)
+_CONTEXT_METRICS = ("n_input_tokens", "n_output_tokens", "n_cache_tokens", "cost_usd")
+
+
+def _values(source, fields):
+    get = (
+        source.get if isinstance(source, dict) else lambda field: getattr(source, field)
+    )
+    return tuple(get(field) for field in fields)
+
+
+def _invalid_part(value):
+    tokens = dict.fromkeys(("input", "output", "reasoning"), value)
+    tokens["cache"] = dict.fromkeys(("read", "write"), value)
+    return {"tokens": tokens}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX path fixtures")
+@pytest.mark.parametrize(
+    "kind", ["contained", "escaping", "dangling", "directory", "fifo"]
+)
+def test_stdout_input_path_validation(tmp_path, kind):
+    import signal
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    source = logs / "opencode-v2.txt"
+    expected = []
+    if kind in ("contained", "escaping"):
+        root = logs / "nested" if kind == "contained" else tmp_path
+        target = root / source.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _events(target.parent, [_text(kind)])
+        if kind == "contained":
+            expected = [_text(kind)]
+            alias = logs / "alias.jsonl"
+            alias.symlink_to(target)
+            target = alias
+        source.symlink_to(target)
+    elif kind == "dangling":
+        source.symlink_to(logs / "missing.jsonl")
+    elif kind == "directory":
+        source.mkdir()
+    else:
+        os.mkfifo(source)
+        previous = signal.signal(
+            signal.SIGALRM, lambda signum, frame: pytest.fail("FIFO read blocked")
+        )
+        signal.alarm(2)
+    try:
+        assert _agent(logs)._parse_stdout() == expected
+    finally:
+        if kind == "fifo":
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixtures")
+@pytest.mark.parametrize("kind", ["inside", "outside", "directory"])
+def test_trajectory_atomic_destination_replacement(tmp_path, kind):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    agent = _agent(logs)
+    _events(logs, [_text()])
+    destination = logs / "trajectory.json"
+    if kind == "directory":
+        destination.mkdir()
+        (destination / "keep").write_text("unchanged", encoding="utf-8")
+    else:
+        root = logs if kind == "inside" else tmp_path
+        target = root / "target.json"
+        target.write_text("do not modify", encoding="utf-8")
+        destination.symlink_to(target)
+    before = {path.name for path in logs.iterdir()}
+    agent.populate_context_post_run(AgentContext())
+    if kind == "directory":
+        assert {path.name for path in logs.iterdir()} == before
+        assert (destination / "keep").read_text(encoding="utf-8") == "unchanged"
+    else:
+        assert destination.is_file() and not destination.is_symlink()
+        stored = json.loads(destination.read_text(encoding="utf-8"))
+        assert stored["agent"]["name"] == "opencode-v2"
+        assert target.read_text(encoding="utf-8") == "do not modify"
+
+
+def test_stdout_recovers_per_line_from_bad_json_and_encoding(tmp_path):
+    invalid_utf8 = json.dumps(_text("valid ")).encode("utf-8")
+    invalid_utf8 = invalid_utf8.replace(b"valid ", b"valid \xff")
+    good = _text("after the bad records")
+    payload = b"\n".join(
+        [
+            b'{"type":',
+            b'{"nested":' + b"[" * 100_000 + b"!" + b"]" * 100_000 + b"}",
+            invalid_utf8,
+            b"null",
+            b"[]",
+            json.dumps(good).encode("utf-8"),
+        ]
+    )
+    (tmp_path / "opencode-v2.txt").write_bytes(payload + b"\n")
+    assert _agent(tmp_path)._parse_stdout() == [_text("valid \ufffd"), good]
+
+
+def test_trajectory_ignores_invalid_metrics(tmp_path):
+    agent = _agent(tmp_path)
+    parts = [
+        _invalid_part(value)
+        for value in (True, False, -1, 1.0, "1", float("inf"), float("nan"))
+    ]
+    parts += [
+        {"tokens": {}, "cost": value}
+        for value in (True, -0.01, "0.25", float("nan"), float("inf"), 10**400)
+    ]
+    for part in parts:
+        trajectory = agent._convert_events_to_trajectory(_turn(part))
+        assert trajectory.steps[-1].metrics is None
+        assert trajectory.final_metrics.model_dump(exclude_none=True) == {
+            "total_steps": 1
+        }
+
+
+def test_cost_overflow_does_not_discard_other_totals(tmp_path):
+    part = {"tokens": {"input": 2, "output": 1}, "cost": 1e308}
+    trajectory = _agent(tmp_path)._convert_events_to_trajectory(
+        _turn(part) + _turn(part)
+    )
+    assert [step.metrics.cost_usd for step in trajectory.steps] == [1e308, 1e308]
+    assert _values(trajectory.final_metrics, _FINAL_METRICS) == (4, 2, None, None)
+
+
+def test_mixed_metrics_keep_valid_fields_and_sums(tmp_path):
+    agent = _agent(tmp_path)
+    tokens = {"input": 5, "output": "bad", "cache": {"read": 2}}
+    events = _turn({"tokens": tokens, "cost": float("nan")}, text="first") + _turn(
+        {"tokens": {"input": True, "output": 3}, "cost": 0.25}, text="second"
+    )
+    expected = (7, 3, 2, 0.25)
+    _events(tmp_path, events)
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    stored = json.loads((tmp_path / "trajectory.json").read_text(encoding="utf-8"))
+    first, second = stored["steps"]
+    assert _values(first["metrics"], _STEP_METRICS) == (7, None, 2, None)
+    assert _values(second["metrics"], _STEP_METRICS) == (None, 3, None, 0.25)
+    assert _values(stored["final_metrics"], _FINAL_METRICS) == expected
+    assert _values(context, _CONTEXT_METRICS) == expected
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_explicit_zero_metrics_differ_from_absent_metrics(tmp_path, observed):
+    agent = _agent(tmp_path)
+    part = {}
+    if observed:
+        tokens = {"input": 0, "output": 0, "cache": {"read": 0}}
+        part = {"tokens": tokens, "cost": 0}
+    _events(tmp_path, _turn(part))
+    seeded = (11, 12, 13, 1.25)
+    context = AgentContext(**dict(zip(_CONTEXT_METRICS, seeded)))
+    agent.populate_context_post_run(context)
+    stored = json.loads((tmp_path / "trajectory.json").read_text(encoding="utf-8"))
+    expected = (0,) * 4 if observed else (None,) * 4
+    metrics = stored["steps"][0].get("metrics", {})
+    assert _values(metrics, _STEP_METRICS) == expected
+    assert _values(stored["final_metrics"], _FINAL_METRICS) == expected
+    assert _values(context, _CONTEXT_METRICS) == ((0,) * 4 if observed else seeded)
+
+
+def test_context_boundary_rejects_invalid_typed_final_metrics(tmp_path):
+    agent = _agent(tmp_path)
+    trajectory = agent._convert_events_to_trajectory(_turn())
+    invalid = dict.fromkeys(_FINAL_METRICS[:3], -1) | {"total_cost_usd": -0.1}
+    trajectory.final_metrics = trajectory.final_metrics.model_copy(update=invalid)
+    agent._convert_events_to_trajectory = lambda events: trajectory
+    _events(tmp_path, [_text()])
+    seeded = (11, 12, 13, 1.25)
+    context = AgentContext(**dict(zip(_CONTEXT_METRICS, seeded)))
+    agent.populate_context_post_run(context)
+    assert (tmp_path / "trajectory.json").is_file()
+    assert _values(context, _CONTEXT_METRICS) == seeded
