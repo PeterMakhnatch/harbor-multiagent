@@ -244,29 +244,46 @@ def _lint_layout(
             )
         )
 
-    if not config.environment.docker_image and not paths.environment_dir.is_dir():
+    def check_instruction(path: Path, missing: str) -> None:
+        if path not in files:
+            invalid(path, missing)
+        elif not strip_canary(path.read_text()).strip():
+            invalid(path, "Instruction is empty; describe the agent's task.")
+
+    if config.agents:
+        compose = paths.environment_dir / "docker-compose.yaml"
+        if compose not in files:
+            invalid(
+                compose, "Multi-seat tasks require environment/docker-compose.yaml."
+            )
+        for seat in config.agents:
+            check_instruction(
+                paths.seat_instruction_path(seat),
+                f"Missing seat instruction file; add instructions/{seat}.md.",
+            )
+    elif not config.environment.docker_image and not paths.environment_dir.is_dir():
         invalid(
             paths.environment_dir,
             "Missing environment directory; add environment/ or set environment.docker_image.",
         )
     overlapping: set[str] = set()
     for index, step in enumerate(config.steps or [None]):
-        try:
-            instruction = (
-                paths.step_instruction_path(step.name)
-                if step
-                else paths.instruction_path
+        if not config.agents:
+            try:
+                instruction = (
+                    paths.step_instruction_path(step.name)
+                    if step
+                    else paths.instruction_path
+                )
+            except (ValueError, RuntimeError):
+                invalid(
+                    paths.task_dir,
+                    "Step inputs must stay within the task without symlink cycles.",
+                )
+                continue
+            check_instruction(
+                instruction, "Missing instruction file; add instruction.md."
             )
-        except (ValueError, RuntimeError):
-            invalid(
-                paths.task_dir,
-                "Step inputs must stay within the task without symlink cycles.",
-            )
-            continue
-        if instruction not in files:
-            invalid(instruction, "Missing instruction file; add instruction.md.")
-        elif not strip_canary(instruction.read_text()).strip():
-            invalid(instruction, "Instruction is empty; describe the agent's task.")
         try:
             definition = resolve_verifier_environment_definition(
                 config,
@@ -351,7 +368,15 @@ def _lint_config(config: TaskConfig, path: Path) -> list[LintFinding]:
                     f"steps[{index}].artifacts: {collision.describe()}",
                 )
 
-    if task_has_any_shared_verifier(config):
+    shared_verifier = task_has_any_shared_verifier(config)
+    if config.agents:
+        if not shared_verifier:
+            emit(
+                LintRule.INVALID_TASK_CONFIG,
+                'Multi-seat tasks require verifier.environment_mode = "shared".',
+            )
+        return findings
+    if shared_verifier:
         emit(
             LintRule.SHARED_VERIFIER,
             'Verifier shares the agent sandbox; set verifier.environment_mode = "separate", including shared step overrides.',
@@ -757,13 +782,31 @@ def lint_task(
         )
         findings.extend(_lint_config(config, paths.config_path))
         findings.extend(_lint_sources(config, paths, files))
-    if selected_rules is None or selected_rules & COMPOSE_RULES:
+    check_compose = selected_rules is None or bool(selected_rules & COMPOSE_RULES)
+    seats = tuple(config.agents) if config is not None else ()
+    check_seat_users = (
+        bool(seats)
+        and selected_rules is not None
+        and LintRule.ROOT_AGENT in selected_rules
+    )
+    if check_compose or check_seat_users:
+        seat_compose = paths.environment_dir / "docker-compose.yaml"
         contexts = _compose_contexts(config, paths) if config is not None else {}
         for path in sorted(files):
             if path.name == "docker-compose.yaml" and _is_task_build_file(path, root):
                 # One Compose file may be reused by verifiers with different envs.
-                for env in contexts.get(path, [{}]):
-                    for finding in lint_compose(path, task_root=root, task_env=env):
+                for index, env in enumerate(contexts.get(path, [{}])):
+                    if seats and path == seat_compose and index == 0:
+                        compose_findings = lint_compose(
+                            path, task_root=root, task_env=env, seat_names=seats
+                        )
+                    elif check_compose:
+                        compose_findings = lint_compose(
+                            path, task_root=root, task_env=env
+                        )
+                    else:
+                        continue
+                    for finding in compose_findings:
                         if finding not in findings:
                             findings.append(finding)
     return sort_findings(

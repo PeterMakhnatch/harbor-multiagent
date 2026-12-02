@@ -44,7 +44,7 @@ DEFAULT_RULES = {
     LintRule.AGENT_IMAGE_TEST_LEAK,
 }
 
-# Rules Compose can report, including shared validity and image checks.
+# Rules Compose can report for any task; seat user checks are selected separately.
 COMPOSE_RULES = {
     LintRule.INVALID_TASK_CONFIG,
     LintRule.INVALID_TASK_FILES,
