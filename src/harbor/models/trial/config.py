@@ -86,8 +86,9 @@ class AgentConfig(BaseModel):
         default=None,
         ge=1,
         description=(
-            "Per-agent cap on concurrent agent.run() phases. Must not exceed "
-            "the job's n_concurrent_trials and is usually useful only when lower. "
+            "Per-pool cap on concurrent agent.run() phases. Must not exceed the "
+            "job's n_concurrent_trials times the number of seats in the pool "
+            "per trial (one for single-agent trials). "
             "When omitted, agent execution is only limited by n_concurrent_trials."
         ),
     )
@@ -198,7 +199,7 @@ class AgentConfig(BaseModel):
 
         identity = self.model_dump(
             mode="json",
-            exclude={"concurrency_group", "n_concurrent"},
+            exclude={"concurrency_group", "n_concurrent", "seat"},
             exclude_none=True,
             context={"redact_sensitive_env": False},
         )
@@ -213,8 +214,8 @@ class AgentConfig(BaseModel):
 class Participant(AgentConfig):
     """The agent and model for the service a task names ``[agents.<seat>]``.
 
-    Timeouts, concurrency, skills, trajectory loading and network allowlists
-    apply to the whole trial, so a participant cannot set them.
+    Participants may set n_concurrent and concurrency_group. Timeouts, skills,
+    trajectory loading and network allowlists remain trial-wide.
     """
 
     seat: str
@@ -226,8 +227,6 @@ class Participant(AgentConfig):
             for name in (
                 "override_timeout_sec",
                 "max_timeout_sec",
-                "n_concurrent",
-                "concurrency_group",
                 "skills",
                 "load_trajectory",
                 "extra_allowed_hosts",
