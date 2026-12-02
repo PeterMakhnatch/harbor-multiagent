@@ -7,7 +7,10 @@ import codecs
 import contextlib
 import json
 import os
+import re
 import signal
+import stat
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,16 +50,66 @@ from acp.schema import (
 )
 
 
-def _jsonable(value: Any) -> Any:
-    if hasattr(value, "model_dump"):
-        return value.model_dump(mode="json", by_alias=True, exclude_none=True)
+MAX_JSONABLE_DEPTH = 64
+MAX_READ_TEXT_FILE_BYTES = 16 * 1024 * 1024
+MAX_ACTIVE_TERMINALS = 32
+DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT = 1 * 1024 * 1024
+TERMINAL_SHUTDOWN_TIMEOUT = 1.0
+SENSITIVE_ENV_NAME = re.compile(
+    "KEY|SECRET|TOKEN|PASS|AUTH|CREDENTIAL|COOKIE|PRIVATE|BEARER", re.IGNORECASE
+)
+
+
+def _jsonable(value: Any, depth: int = 0, active: set[int] | None = None) -> Any:
+    if depth > MAX_JSONABLE_DEPTH:
+        return "[max depth exceeded]"
     if isinstance(value, Path):
         return str(value)
-    if isinstance(value, dict):
-        return {key: _jsonable(val) for key, val in value.items()}
-    if isinstance(value, list):
-        return [_jsonable(item) for item in value]
-    return value
+    is_model = hasattr(value, "model_dump")
+    if not is_model and not isinstance(value, (dict, list, tuple, set)):
+        return value
+    if active is None:
+        active = set()
+    identity = id(value)
+    if identity in active:
+        return "[circular reference]"
+    active.add(identity)
+    try:
+        if is_model:
+            try:
+                dumped = value.model_dump(mode="json", by_alias=True, exclude_none=True)
+            except (ValueError, RecursionError) as exc:
+                if str(exc) == "Circular reference detected (id repeated)":
+                    return "[circular reference]"
+                if isinstance(exc, RecursionError) or str(exc) == (
+                    "Circular reference detected (depth exceeded)"
+                ):
+                    return "[max depth exceeded]"
+                raise
+            return _jsonable(dumped, depth + 1, active)
+        if isinstance(value, dict):
+            return {
+                key: _jsonable(val, depth + 1, active) for key, val in value.items()
+            }
+        return [_jsonable(item, depth + 1, active) for item in value]
+    finally:
+        active.remove(identity)
+
+
+def _read_regular_text(path: Path) -> str:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Path must refer to a regular file")
+        data = bytearray()
+        while len(data) <= MAX_READ_TEXT_FILE_BYTES:
+            chunk = os.read(fd, min(65536, MAX_READ_TEXT_FILE_BYTES + 1 - len(data)))
+            if not chunk:
+                return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            data.extend(chunk)
+        raise ValueError("File exceeds maximum read size")
+    finally:
+        os.close(fd)
 
 
 def _request_error_payload(exc: RequestError) -> dict[str, Any]:
@@ -241,17 +294,16 @@ def _resolve_authenticate_method_id(
 class _TerminalState:
     session_id: str
     process: asyncio.subprocess.Process
-    output_byte_limit: int | None
+    output_byte_limit: int
     output: str = ""
     truncated: bool = False
     reader_task: asyncio.Task[None] | None = None
+    discard_task: asyncio.Task[None] | None = None
 
     def append_output(self, chunk: str) -> None:
         if not chunk:
             return
         self.output += chunk
-        if self.output_byte_limit is None:
-            return
         self.output, was_truncated = _truncate_text_to_last_bytes(
             self.output, self.output_byte_limit
         )
@@ -271,6 +323,9 @@ class HarborAcpClient(Client):
         self.latest_usage_update: dict[str, Any] | None = None
         self.latest_session_info_update: dict[str, Any] | None = None
         self._terminals: dict[str, _TerminalState] = {}
+        self._detached: dict[str, _TerminalState] = {}
+        self._terminal_lock = asyncio.Lock()
+        self._closed = False
 
     def _record(self, event_type: str, payload: Any) -> None:
         entry = {"event_type": event_type, "payload": _jsonable(payload)}
@@ -281,6 +336,10 @@ class HarborAcpClient(Client):
         self._record("on_connect", {"connection": type(conn).__name__})
 
     def _validate_absolute_path(self, path: str, method: str) -> Path:
+        if "\0" in path:
+            raise RequestError.invalid_params(
+                {"method": method, "message": "NUL in path"}
+            )
         resolved_path = Path(path)
         if not resolved_path.is_absolute():
             raise RequestError.invalid_params(
@@ -325,6 +384,51 @@ class HarborAcpClient(Client):
                 },
             )
             raise
+
+    @staticmethod
+    async def _discard_terminal_output(stdout: asyncio.StreamReader) -> None:
+        while await stdout.read(4096):
+            pass
+
+    @staticmethod
+    def _cancel_terminal_output(
+        terminal: _TerminalState,
+    ) -> asyncio.Task[None] | None:
+        # Process.wait() can wait for stdout EOF even after the child exits.
+        # asyncio exposes no public API to close only the subprocess read pipe.
+        pipe = terminal.process._transport.get_pipe_transport(1)
+        if pipe is not None:
+            pipe.close()
+        task = terminal.discard_task or terminal.reader_task
+        if task is not None:
+            task.cancel()
+        return task
+
+    @staticmethod
+    async def _await_reader(task: asyncio.Task[None] | None) -> None:
+        if task is not None:
+            await asyncio.wait((task,))
+            if not task.cancelled():
+                task.result()
+
+    async def aclose(self) -> None:
+        self._closed = True
+        async with self._terminal_lock:
+            terminals = (*self._terminals.values(), *self._detached.values())
+            for terminal in terminals:
+                self._cancel_terminal_output(terminal)
+                if terminal.process.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        terminal.process.kill()
+            async with asyncio.timeout(TERMINAL_SHUTDOWN_TIMEOUT):
+                for terminal in terminals:
+                    await terminal.process.wait()
+                async with asyncio.TaskGroup() as group:
+                    for terminal in terminals:
+                        task = terminal.discard_task or terminal.reader_task
+                        group.create_task(self._await_reader(task))
+            self._terminals.clear()
+            self._detached.clear()
 
     async def request_permission(
         self, options: list[Any], session_id: str, tool_call: ToolCall, **kwargs: Any
@@ -447,9 +551,13 @@ class HarborAcpClient(Client):
             },
         )
         try:
-            content = target_path.read_text(encoding="utf-8")
+            content = await asyncio.to_thread(_read_regular_text, target_path)
         except FileNotFoundError as exc:
             raise RequestError.resource_not_found(str(target_path)) from exc
+        except (OSError, ValueError) as exc:
+            raise RequestError.invalid_params(
+                {"method": "fs/read_text_file", "message": str(exc), "path": path}
+            ) from exc
 
         if line is not None or limit is not None:
             lines = content.splitlines(keepends=True)
@@ -489,7 +597,37 @@ class HarborAcpClient(Client):
         )
         if not working_dir.exists():
             raise RequestError.resource_not_found(str(working_dir))
+        if not working_dir.is_dir():
+            raise RequestError.invalid_params(
+                {"method": "terminal/create", "message": "cwd must be a directory"}
+            )
 
+        async with self._terminal_lock:
+            for key, detached in list(self._detached.items()):
+                if detached.process.returncode is not None:
+                    await self._await_reader(self._cancel_terminal_output(detached))
+                    del self._detached[key]
+            count = len(self._terminals) + len(self._detached)
+            if self._closed or count >= MAX_ACTIVE_TERMINALS:
+                raise RequestError.invalid_params(
+                    {
+                        "method": "terminal/create",
+                        "message": "Terminal capacity unavailable",
+                    }
+                )
+            return await self._create_terminal(
+                command, session_id, args, working_dir, env, output_byte_limit
+            )
+
+    async def _create_terminal(
+        self,
+        command: str,
+        session_id: str,
+        args: list[str] | None,
+        working_dir: Path,
+        env: list[EnvVariable] | None,
+        output_byte_limit: int | None,
+    ) -> CreateTerminalResponse:
         env_vars = dict(os.environ)
         for env_var in env or []:
             env_vars[env_var.name] = env_var.value
@@ -503,7 +641,15 @@ class HarborAcpClient(Client):
                 "command": command,
                 "args": args or [],
                 "cwd": str(working_dir),
-                "env": env or [],
+                "env": [
+                    {
+                        "name": var.name,
+                        "value": "[REDACTED]"
+                        if SENSITIVE_ENV_NAME.search(var.name)
+                        else var.value,
+                    }
+                    for var in env or []
+                ],
                 "output_byte_limit": output_byte_limit,
             },
         )
@@ -530,7 +676,11 @@ class HarborAcpClient(Client):
         terminal = _TerminalState(
             session_id=session_id,
             process=process,
-            output_byte_limit=output_byte_limit,
+            output_byte_limit=(
+                DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
+                if output_byte_limit is None
+                else output_byte_limit
+            ),
         )
         terminal.reader_task = asyncio.create_task(
             self._drain_terminal_output(terminal_id)
@@ -615,13 +765,23 @@ class HarborAcpClient(Client):
     async def release_terminal(
         self, session_id: str, terminal_id: str, **kwargs: Any
     ) -> ReleaseTerminalResponse | None:
-        terminal = self._get_terminal(session_id, terminal_id)
-        if terminal.process.returncode is not None and terminal.reader_task is not None:
-            await terminal.reader_task
-
-        terminal.output = ""
-        terminal.truncated = False
-        terminal.output_byte_limit = 0
+        async with self._terminal_lock:
+            terminal = self._get_terminal(session_id, terminal_id)
+            if terminal.process.returncode is None:
+                if terminal.reader_task is not None:
+                    terminal.reader_task.cancel()
+                    await self._await_reader(terminal.reader_task)
+                if terminal.process.stdout is not None:
+                    terminal.discard_task = asyncio.create_task(
+                        self._discard_terminal_output(terminal.process.stdout)
+                    )
+                self._detached[terminal_id] = terminal
+            else:
+                await self._await_reader(self._cancel_terminal_output(terminal))
+            terminal.output = ""
+            terminal.truncated = False
+            terminal.output_byte_limit = 0
+            self._terminals.pop(terminal_id)
 
         self._record(
             "release_terminal",
@@ -631,7 +791,6 @@ class HarborAcpClient(Client):
                 "exit_status": _terminal_exit_status(terminal.process),
             },
         )
-        self._terminals.pop(terminal_id, None)
         return ReleaseTerminalResponse()
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -660,7 +819,6 @@ async def run(argv: list[str] | None = None) -> int:
     auth_policy = os.environ.get("ACP_RUNNER_AUTH_POLICY", "auto")
     authenticate_method_id = os.environ.get("ACP_RUNNER_AUTHENTICATE_METHOD_ID")
     requested_model = os.environ.get("ACP_RUNNER_REQUESTED_MODEL")
-    mcp_servers = json.loads(os.environ.get("ACP_RUNNER_MCP_SERVERS_JSON", "[]"))
 
     client = HarborAcpClient(
         logs_dir=logs_dir,
@@ -680,6 +838,9 @@ async def run(argv: list[str] | None = None) -> int:
     exit_code = 0
 
     try:
+        mcp_servers = json.loads(os.environ.get("ACP_RUNNER_MCP_SERVERS_JSON", "[]"))
+        if not isinstance(mcp_servers, list):
+            raise ValueError("ACP_RUNNER_MCP_SERVERS_JSON must contain a list")
         async with spawn_agent_process(
             client,
             args.launcher,
@@ -812,13 +973,28 @@ async def run(argv: list[str] | None = None) -> int:
         summary["error"] = {"type": type(exc).__name__, "message": str(exc)}
         exit_code = 1
     finally:
+        try:
+            await client.aclose()
+        except Exception as exc:
+            summary.setdefault(
+                "error", {"type": type(exc).__name__, "message": str(exc)}
+            )
+            exit_code = 1
         summary["latest_usage_update"] = client.latest_usage_update
         summary["latest_session_info_update"] = client.latest_session_info_update
         summary["permissions_requested"] = client.permissions_requested
         summary["events_file"] = "acp-events.jsonl"
-        (logs_dir / "acp-summary.json").write_text(
-            json.dumps(summary, indent=2, ensure_ascii=False)
-        )
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=logs_dir, delete=False, mode="w", encoding="utf-8"
+            ) as f:
+                temp_path = Path(f.name)
+                json.dump(_jsonable(summary), f, indent=2, ensure_ascii=False)
+            os.replace(temp_path, logs_dir / "acp-summary.json")
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     return exit_code
 
