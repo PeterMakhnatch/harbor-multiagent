@@ -1,3 +1,5 @@
+import sys
+import traceback
 from unittest.mock import AsyncMock, MagicMock
 from pathlib import Path
 
@@ -200,12 +202,12 @@ class TestPluginConfigsFromCli:
     def test_unmatched_prefix_with_multiple_plugins_raises(self):
         with pytest.raises(
             ValueError,
-            match=r"Plugin kwargs require exactly one --plugin.*'unknown\.flag=true'",
+            match=r"Plugin kwargs require exactly one --plugin.*'unknown\.flag'",
         ):
             self._configs(["first:Plugin", "second:Plugin"], ["unknown.flag=true"])
 
     def test_empty_param_after_prefix_raises(self):
-        with pytest.raises(ValueError, match=r"Invalid plugin kwarg: 'langsmith\.=1'"):
+        with pytest.raises(ValueError, match=r"Invalid plugin kwarg: 'langsmith\.'"):
             self._configs(["langsmith", "wandb"], ["langsmith.=1"])
 
     def test_duplicate_plugin_values_share_bound_kwargs(self):
@@ -222,6 +224,72 @@ class TestPluginConfigsFromCli:
     def test_value_with_equals_sign(self):
         configs = self._configs(["langsmith", "wandb"], ["langsmith.k=a=b"])
         assert configs[0] == PluginConfig(import_path="langsmith", kwargs={"k": "a=b"})
+
+    @pytest.mark.parametrize(
+        "import_path",
+        [
+            "",
+            "   ",
+            "\u2000",
+            "foo\x00bar",
+            "foo\t",
+            "foo\n",
+            "foo\x1f",
+            "foo\x7f",
+            "foo\x80",
+            "foo\x9f",
+        ],
+    )
+    def test_invalid_import_paths(self, import_path):
+        with pytest.raises(ValueError, match="Plugin import path"):
+            self._configs([import_path], [])
+
+    @pytest.mark.parametrize(
+        "control", ["\x00", "\t", "\n", "\x1f", "\x7f", "\x80", "\x9f"]
+    )
+    @pytest.mark.parametrize("template", ["tok{}en=secret", "token=secret{}tail"])
+    def test_plugin_kwargs_reject_controls(self, control, template):
+        with pytest.raises(ValueError, match="Plugin kwargs.*control") as exc:
+            self._configs(["langsmith"], [template.format(control)])
+
+        assert "secret" not in str(exc.value)
+        assert template.format(control) not in str(exc.value)
+
+    @pytest.mark.parametrize(
+        ("plugins", "kwarg", "message"),
+        [
+            (
+                ["langsmith", "wandb"],
+                "unknown.token=hidden",
+                r"Offending kwarg: 'unknown\.token'",
+            ),
+            (
+                ["langsmith", "wandb"],
+                "langsmith.=hidden",
+                r"Invalid plugin kwarg: 'langsmith\.'",
+            ),
+            (["langsmith"], "hidden", "Invalid kwarg format"),
+            (["langsmith"], "langsmith.hidden", "Invalid plugin kwarg"),
+            (["langsmith", "wandb"], "hidden", "Offending kwarg:"),
+            ([], "token=hidden", "Offending kwarg: 'token'"),
+        ],
+    )
+    def test_invalid_kwargs_redact_values(self, plugins, kwarg, message):
+        with pytest.raises(ValueError, match=message) as exc:
+            self._configs(plugins, [kwarg])
+
+        assert "hidden" not in str(exc.value)
+
+    def test_kwargs_parser_error_suppresses_exception_chain(self):
+        limit = sys.get_int_max_str_digits()
+        if limit == 0:
+            pytest.skip("Python integer conversion limit is disabled")
+        value = "9" * (limit + 1)
+
+        with pytest.raises(ValueError, match="Invalid plugin kwargs") as exc:
+            self._configs(["langsmith"], [f"token={value}"])
+
+        assert value not in "".join(traceback.format_exception(exc.value))
 
 
 @pytest.mark.unit

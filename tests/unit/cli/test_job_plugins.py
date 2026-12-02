@@ -1,3 +1,5 @@
+import traceback
+
 import pytest
 
 from harbor.cli.job_plugins import (
@@ -32,6 +34,11 @@ class KwargPlugin(BaseJobPlugin):
 
     async def on_job_end(self, job_result):
         pass
+
+
+class SecretErrorPlugin(KwargPlugin):
+    def __init__(self, *, token: str, api_key: str):
+        raise TypeError(f"Rejected credentials {token}: {api_key}")
 
 
 class EndPlugin(BaseJobPlugin):
@@ -74,6 +81,47 @@ async def test_attach_job_plugin_passes_kwargs_to_constructor():
 
     assert plugin.flag is True
     assert job.plugins == [plugin]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "import_path",
+    [
+        "",
+        "   ",
+        "\u2000",
+        "foo\x00bar",
+        "foo\t",
+        "foo\n",
+        "foo\x1f",
+        "foo\x7f",
+        "foo\x80",
+        "foo\x9f",
+    ],
+)
+async def test_attach_job_plugin_rejects_invalid_import_path(import_path):
+    job = type("Job", (), {"plugins": []})()
+
+    with pytest.raises(ValueError, match="Plugin import path"):
+        await attach_job_plugin(job, import_path)
+    assert not job.plugins
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("class_name", ["KwargPlugin", "SecretErrorPlugin"])
+async def test_attach_job_plugin_redacts_constructor_errors(class_name):
+    job = type("Job", (), {"plugins": []})()
+    import_path = f"tests.unit.cli.test_job_plugins:{class_name}"
+    kwargs = {"token": "private-token", "api_key": "private-key"}
+
+    with pytest.raises(ValueError, match="Failed to construct plugin") as exc:
+        await attach_job_plugin(job, import_path, kwargs=kwargs)
+
+    assert "['api_key', 'token']" in str(exc.value)
+    traceback_text = "".join(traceback.format_exception(exc.value))
+    assert "private-token" not in traceback_text
+    assert "private-key" not in traceback_text
+    assert not job.plugins
 
 
 @pytest.mark.asyncio
