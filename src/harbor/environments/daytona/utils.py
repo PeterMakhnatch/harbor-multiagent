@@ -99,9 +99,19 @@ def _is_non_retryable(exception: BaseException) -> bool:
         # cancellation and keep creating sandboxes for a trial that is being
         # torn down; they must always propagate immediately.
         return True
-    if isinstance(exception, TimeoutError):
+    invalid = (TimeoutError, ValueError, FileNotFoundError, PermissionError)
+    if isinstance(exception, invalid):
         return True
-    return is_sandbox_build_failure(exception)
+    try:
+        from daytona.common import errors as sdk
+    except ImportError:
+        return is_sandbox_build_failure(exception)
+    permanent = (
+        sdk.DaytonaAuthenticationError,
+        sdk.DaytonaForbiddenError,
+        sdk.DaytonaNotFoundError,
+    )
+    return isinstance(exception, permanent) or is_sandbox_build_failure(exception)
 
 
 def daytona_retry_callbacks(
@@ -127,7 +137,7 @@ def daytona_retry_callbacks(
         exception = retry_state.outcome.exception() if retry_state.outcome else None
         if is_transient_daytona_error(exception):
             return transient_linear_step * retry_state.attempt_number
-        return min(30, max(2, 2**retry_state.attempt_number))
+        return min(30, 1 << min(5, max(1, retry_state.attempt_number)))
 
     return retry_callback, wait_callback
 
