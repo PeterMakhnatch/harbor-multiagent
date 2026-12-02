@@ -1001,3 +1001,242 @@ async def test_resume_regenerates_neutral_runtime_from_existing_logs_and_handoff
     target = tmp_path / "local-data/muse/sessions" / SESSION
     assert target.is_file()
     assert source.read_bytes() == original_session
+
+
+@pytest.mark.parametrize("artifact", ["manifest", "sessions", "root", "child"])
+@pytest.mark.parametrize("replacement", ["external-link", "wrong-type"])
+def test_post_run_rejects_uncontained_or_wrong_type(tmp_path, artifact, replacement):
+    logs = tmp_path / "logs"
+    sessions = logs / "sessions"
+    root = _write_session(sessions / SESSION, _events())
+    child = _write_session(
+        root.parent / "subagent" / CHILD / "session.jsonl", _events(), CHILD
+    )
+    _manifest(logs)
+    path = {
+        "manifest": logs / MuseCode._MANIFEST,
+        "sessions": sessions,
+        "root": root,
+        "child": child,
+    }[artifact]
+    original = path.rename(tmp_path / "original")
+    if replacement == "external-link":
+        path.symlink_to(original, target_is_directory=original.is_dir())
+    elif artifact == "sessions":
+        path.touch()
+    else:
+        path.mkdir()
+
+    agent = MuseCode(logs_dir=logs)
+    validate = agent._contained_dir if artifact == "sessions" else agent._contained_file
+    assert validate(path) is None
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    output = logs / "trajectory.json"
+    if artifact == "child":
+        assert context.n_input_tokens == 60
+        assert not Trajectory.model_validate_json(
+            output.read_bytes()
+        ).subagent_trajectories
+    else:
+        assert context.n_input_tokens is None
+        assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "sid",
+    [
+        None,
+        12,
+        "",
+        ".",
+        "..",
+        "a..b",
+        "../x",
+        "a/b",
+        "a\\b",
+        "a\0b",
+        "*",
+        "?",
+        "[a]",
+        "]",
+    ],
+)
+def test_manifest_rejects_unsafe_session_id(tmp_path, sid):
+    _manifest(tmp_path, session_id=sid)
+    _write_session(tmp_path / "sessions" / SESSION, _events())
+    agent = MuseCode(logs_dir=tmp_path)
+    with pytest.raises(ValueError, match="session_id"):
+        agent._read_manifest()
+    agent.populate_context_post_run(AgentContext())
+    assert not (tmp_path / "trajectory.json").exists()
+
+
+@pytest.mark.parametrize(
+    "content", [b"null", b"[]", b'{"session_id":', b"[" * 5000 + b"]" * 5000]
+)
+def test_post_run_ignores_malformed_manifest(tmp_path, content):
+    _write_session(tmp_path / "sessions" / SESSION, _events())
+    (tmp_path / MuseCode._MANIFEST).write_bytes(content)
+    MuseCode(logs_dir=tmp_path).populate_context_post_run(AgentContext())
+    assert not (tmp_path / "trajectory.json").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires a named pipe")
+def test_containment_rejects_fifo_without_opening_it(tmp_path):
+    path = tmp_path / "session.jsonl"
+    os.mkfifo(path)
+    agent = MuseCode(logs_dir=tmp_path)
+    assert agent._contained_file(path) is None
+    assert agent._contained_dir(path) is None
+
+
+def test_manifest_matches_the_exact_session_directory_name(tmp_path):
+    _write_session(tmp_path / "sessions/2026/09/09/session.A/session.jsonl", _events())
+    _manifest(tmp_path, session_id="session.a")
+    MuseCode(logs_dir=tmp_path).populate_context_post_run(AgentContext())
+    assert not (tmp_path / "trajectory.json").exists()
+
+
+def test_post_run_recovers_utf8_and_keeps_physical_line_offsets(tmp_path):
+    sid = "session.v1"
+    path = _write_session(
+        tmp_path / "sessions/2026/09/09" / sid / "session.jsonl", _events()
+    )
+    data = path.read_bytes().replace(b"Read the answer", b"Read \xff")
+    path.write_bytes(b"null\n[]\n" + b"[" * 5000 + b"]" * 5000 + b"\n" + data)
+    _manifest(tmp_path, session_id=sid, note="invalid-byte")
+    manifest = tmp_path / MuseCode._MANIFEST
+    manifest.write_bytes(manifest.read_bytes().replace(b"invalid-byte", b"\xff"))
+    agent = MuseCode(logs_dir=tmp_path)
+    assert agent._read_manifest()["note"] == "\ufffd"
+    assert agent._read_session(path)[0][0] == 4
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    trajectory = Trajectory.model_validate_json(
+        (tmp_path / "trajectory.json").read_bytes()
+    )
+    assert trajectory.steps[0].message == "Read \ufffd"
+    assert context.n_input_tokens == 60
+
+
+@pytest.mark.parametrize("invalid", [True, False, -1, "4", 3.0])
+def test_usage_rejects_invalid_token_counts(tmp_path, invalid):
+    usage = dict.fromkeys(
+        [
+            "input_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "reasoning_tokens",
+            "cache_read_tokens",
+        ],
+        invalid,
+    )
+    usage.update(cost_usd=0, cache_write_tokens=0)
+    path = _write_session(
+        tmp_path / "session.jsonl", [{"kind": "model_completed", "usage": usage}]
+    )
+    trajectory = MuseCode._convert_session(
+        MuseCode._read_session(path), Agent(name="muse-code", version="test")
+    )
+    metrics = trajectory.steps[0].metrics
+    assert (
+        metrics.prompt_tokens,
+        metrics.completion_tokens,
+        metrics.cached_tokens,
+    ) == (None, None, None)
+    assert metrics.extra == {"cache_write_tokens": 0}
+    totals = trajectory.final_metrics
+    assert (
+        totals.total_prompt_tokens,
+        totals.total_completion_tokens,
+        totals.total_cached_tokens,
+    ) == (None, None, None)
+    assert totals.total_cost_usd == 0
+
+
+@pytest.mark.parametrize(
+    "invalid", [True, False, -1, "1", float("nan"), float("inf"), 10**400]
+)
+def test_invalid_cost_does_not_discard_tokens_or_report_partial_price(
+    tmp_path, invalid
+):
+    events = [
+        {"kind": "model_completed", "usage": {"cost_usd": cost, "input_tokens": 3}}
+        for cost in (0.25, invalid)
+    ]
+    path = _write_session(tmp_path / "sessions" / SESSION, events)
+    _manifest(tmp_path)
+    agent = MuseCode(logs_dir=tmp_path)
+    assert agent._metrics_from_usage(events[-1]["usage"]).cost_usd is None
+    totals = agent._session_usage(agent._read_session(path))
+    assert totals.total_cost_usd is None
+    assert totals.total_prompt_tokens == 6
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    assert context.cost_usd is None
+    assert context.n_input_tokens == 6
+
+
+@pytest.mark.parametrize("split_sessions", [False, True])
+def test_cost_overflow_drops_only_the_cost(tmp_path, split_sessions):
+    event = {
+        "kind": "model_completed",
+        "usage": {"cost_usd": 1e308, "output_tokens": 7},
+    }
+    root = tmp_path / "sessions" / SESSION
+    if split_sessions:
+        _write_session(root, [event])
+        _write_session(
+            root.parent / "subagent" / CHILD / "session.jsonl", [event], CHILD
+        )
+    else:
+        _write_session(root, [event, event])
+    _manifest(tmp_path)
+    context = AgentContext()
+    MuseCode(logs_dir=tmp_path).populate_context_post_run(context)
+    trajectory = Trajectory.model_validate_json(
+        (tmp_path / "trajectory.json").read_bytes()
+    )
+    assert trajectory.final_metrics.total_cost_usd is None
+    assert trajectory.final_metrics.total_completion_tokens == 14
+    assert context.cost_usd is None
+    assert context.n_output_tokens == 14
+
+
+def test_trajectory_replaces_stale_symlink_without_writing_target(tmp_path):
+    logs = tmp_path / "logs"
+    _write_session(logs / "sessions" / SESSION, _events())
+    _manifest(logs)
+    target = tmp_path / "previous"
+    target.write_bytes(b"unchanged")
+    trajectory = logs / "trajectory.json"
+    trajectory.symlink_to(target)
+    MuseCode(logs_dir=logs).populate_context_post_run(AgentContext())
+    assert target.read_bytes() == b"unchanged"
+    assert not trajectory.is_symlink()
+    assert Trajectory.model_validate_json(trajectory.read_bytes()).session_id == SID
+
+
+def test_trajectory_write_error_preserves_context_metrics(tmp_path):
+    usage = {
+        "input_tokens": 5,
+        "output_tokens": 3,
+        "cached_tokens": 2,
+        "cost_usd": 0.25,
+    }
+    _write_session(
+        tmp_path / "sessions" / SESSION, [{"kind": "model_completed", "usage": usage}]
+    )
+    _manifest(tmp_path)
+    output = tmp_path / "trajectory.json"
+    output.mkdir()
+    context = AgentContext()
+    MuseCode(logs_dir=tmp_path).populate_context_post_run(context)
+    assert output.is_dir()
+    assert (
+        context.n_input_tokens,
+        context.n_cache_tokens,
+        context.n_output_tokens,
+        context.cost_usd,
+    ) == (5, 2, 3, 0.25)
