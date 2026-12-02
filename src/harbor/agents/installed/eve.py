@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import shlex
@@ -7,10 +8,9 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, override
 
-from harbor.agents.capabilities import AgentCapabilities
 from pydantic import Field
 
-
+from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import (
     BaseInstalledAgent,
     NonZeroAgentExitCodeError,
@@ -33,6 +33,20 @@ from harbor.models.trajectories import (
 from harbor.models.trial.paths import EnvironmentPaths
 from harbor.utils.env import parse_bool_env_value
 from harbor.utils.trajectory_utils import format_trajectory_json
+
+
+def _token_count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _cost_usd(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        cost = float(value)
+    except OverflowError:
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
 
 
 class EveOptions(InstalledAgentOptions):
@@ -639,21 +653,32 @@ class Eve(BaseInstalledAgent):
             except Exception as exc:  # noqa: BLE001 - logs are best-effort here
                 self.logger.debug(f"Failed to download Eve artifact {filename}: {exc}")
 
-    @staticmethod
-    def _read_events(path: Path) -> list[dict[str, Any]]:
-        if not path.exists():
+    def _contained_file(self, path: Path) -> Path | None:
+        try:
+            root = self.logs_dir.resolve(strict=False)
+            resolved = path.resolve(strict=True)
+            if resolved.is_relative_to(root) and resolved.is_file():
+                return resolved
+        except (OSError, RuntimeError):
+            pass
+        return None
+
+    def _read_events(self, path: Path) -> list[dict[str, Any]]:
+        contained = self._contained_file(path)
+        if contained is None:
             return []
         events: list[dict[str, Any]] = []
-        for line in path.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(event, dict):
-                events.append(event)
+        try:
+            with contained.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    try:
+                        event = json.loads(line)
+                    except (json.JSONDecodeError, RecursionError):
+                        continue
+                    if isinstance(event, dict):
+                        events.append(event)
+        except (OSError, UnicodeError) as exc:
+            self.logger.debug("Failed to read Eve events %s: %s", contained, exc)
         return events
 
     @staticmethod
@@ -708,16 +733,14 @@ class Eve(BaseInstalledAgent):
 
         def get_int(*keys: str) -> int | None:
             for key in keys:
-                value = source.get(key)
-                if isinstance(value, int):
+                if (value := _token_count(source.get(key))) is not None:
                     return value
             return None
 
         def get_float(*keys: str) -> float | None:
             for key in keys:
-                value = source.get(key)
-                if isinstance(value, (int, float)):
-                    return float(value)
+                if (value := _cost_usd(source.get(key))) is not None:
+                    return value
             return None
 
         prompt_tokens = get_int(
@@ -807,15 +830,15 @@ class Eve(BaseInstalledAgent):
         for step in steps:
             if not step.metrics:
                 continue
-            prompt += step.metrics.prompt_tokens or 0
-            completion += step.metrics.completion_tokens or 0
-            cached += step.metrics.cached_tokens or 0
-            cost += step.metrics.cost_usd or 0.0
+            prompt += _token_count(step.metrics.prompt_tokens) or 0
+            completion += _token_count(step.metrics.completion_tokens) or 0
+            cached += _token_count(step.metrics.cached_tokens) or 0
+            cost += _cost_usd(step.metrics.cost_usd) or 0.0
         return FinalMetrics(
             total_prompt_tokens=prompt or None,
             total_completion_tokens=completion or None,
             total_cached_tokens=cached or None,
-            total_cost_usd=cost or None,
+            total_cost_usd=cost if cost and math.isfinite(cost) else None,
             total_steps=len(steps),
         )
 
@@ -1003,25 +1026,44 @@ class Eve(BaseInstalledAgent):
             extra={"event_source": "eve"},
         )
 
+    def _write_trajectory(self, trajectory: Trajectory | None) -> None:
+        path = self.logs_dir / self._TRAJECTORY_FILENAME
+        try:
+            parent = path.parent.resolve(strict=True)
+            if not parent.is_relative_to(self.logs_dir.resolve(strict=False)):
+                return
+            path = parent / path.name
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            if trajectory is None:
+                return
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(path, flags, 0o644), "w", encoding="utf-8") as out:
+                out.write(format_trajectory_json(trajectory.to_json_dict()))
+        except (OSError, RuntimeError) as exc:
+            self.logger.debug("Failed to write Eve trajectory %s: %s", path, exc)
+
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        result_path = self.logs_dir / self._RESULT_FILENAME
-        if result_path.exists():
+        result_path = self._contained_file(self.logs_dir / self._RESULT_FILENAME)
+        if result_path is not None:
             try:
-                result = json.loads(result_path.read_text())
-            except json.JSONDecodeError:
-                result = {}
+                result = json.loads(
+                    result_path.read_text(encoding="utf-8", errors="replace")
+                )
+            except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+                result = None
             if isinstance(result, dict):
                 usage = result.get("usage")
                 if isinstance(usage, dict):
-                    if isinstance(usage.get("inputTokens"), int):
-                        context.n_input_tokens = usage["inputTokens"]
-                    if isinstance(usage.get("outputTokens"), int):
-                        context.n_output_tokens = usage["outputTokens"]
-                    if isinstance(usage.get("cachedTokens"), int):
-                        context.n_cache_tokens = usage["cachedTokens"]
-                    if isinstance(usage.get("costUsd"), (int, float)):
-                        context.cost_usd = float(usage["costUsd"])
+                    if (count := _token_count(usage.get("inputTokens"))) is not None:
+                        context.n_input_tokens = count
+                    if (count := _token_count(usage.get("outputTokens"))) is not None:
+                        context.n_output_tokens = count
+                    if (count := _token_count(usage.get("cachedTokens"))) is not None:
+                        context.n_cache_tokens = count
+                    if (cost := _cost_usd(usage.get("costUsd"))) is not None:
+                        context.cost_usd = cost
                 context.metadata = {
                     **(context.metadata or {}),
                     "eve_status": result.get("status"),
@@ -1030,28 +1072,14 @@ class Eve(BaseInstalledAgent):
                 }
 
         events = self._read_events(self.logs_dir / self._EVENTS_FILENAME)
-        if not events:
-            return
-
         try:
             trajectory = self._convert_events_to_trajectory(events)
         except Exception:
             self.logger.exception("Failed to convert Eve events to trajectory")
-            return
-        if not trajectory:
-            return
+            trajectory = None
 
-        trajectory_path = self.logs_dir / self._TRAJECTORY_FILENAME
-        try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
-        except OSError as exc:
-            self.logger.debug(
-                f"Failed to write Eve trajectory {trajectory_path}: {exc}"
-            )
-
-        if trajectory.final_metrics:
+        self._write_trajectory(trajectory)
+        if trajectory and trajectory.final_metrics:
             context.n_input_tokens = (
                 trajectory.final_metrics.total_prompt_tokens or context.n_input_tokens
             )
