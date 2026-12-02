@@ -1,10 +1,12 @@
 import json
+import re
 import shlex
 from typing import Annotated, override
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from harbor.agents.capabilities import AgentCapabilities
+from harbor.agents.installed.antigravity_base_url import http_endpoint_scheme
 from harbor.agents.installed.base import (
     BaseInstalledAgent,
     with_prompt_template,
@@ -25,6 +27,14 @@ from harbor.models.model_api_format import ModelApiFormat
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
 
+
+def _has_controls(value: str, *, multiline: bool = False) -> bool:
+    return any(
+        127 <= ord(c) <= 159 or (ord(c) < 32 and (not multiline or c not in "\t\n\r"))
+        for c in value
+    )
+
+
 _SNAPSHOT_UNTRACKED_WORKSPACE = (
     "if command -v git >/dev/null 2>&1 "
     "&& ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then "
@@ -41,7 +51,7 @@ class AiderOptions(InstalledAgentOptions):
         default=None, description="Model reasoning effort."
     )
     thinking_tokens: Annotated[int | None, Cli("--thinking-tokens")] = Field(
-        default=None, description="Thinking token budget."
+        default=None, ge=0, description="Thinking token budget."
     )
     cache_prompts: Annotated[bool | None, Cli("--cache-prompts")] = Field(
         default=None, description="Cache prompts."
@@ -59,8 +69,22 @@ class AiderOptions(InstalledAgentOptions):
         default=None, description="Stream model output."
     )
     map_tokens: Annotated[int | None, Cli("--map-tokens")] = Field(
-        default=None, description="Repo map token budget."
+        default=None, ge=0, description="Repo map token budget."
     )
+
+    @field_validator("thinking_tokens", "map_tokens", mode="before")
+    @classmethod
+    def reject_boolean_token_budgets(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Aider token budgets must be nonnegative integers")
+        return value
+
+    @field_validator("reasoning_effort", "test_cmd")
+    @classmethod
+    def validate_text_options(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or _has_controls(value)):
+            raise ValueError("Aider text options must be nonempty without controls")
+        return value
 
 
 class Aider(BaseInstalledAgent):
@@ -99,9 +123,19 @@ class Aider(BaseInstalledAgent):
     def resolve_model_connection_config(
         cls, model_name, resolve_env, **connection_kwargs
     ):
+        if model_name is not None and not all(
+            re.fullmatch(r"@?[^\W_][\w.:@+~-]*", part) for part in model_name.split("/")
+        ):
+            raise ValueError("Invalid Aider model name")
+        explicit_endpoint = connection_kwargs.get("base_url")
+        if explicit_endpoint is not None:
+            http_endpoint_scheme(explicit_endpoint, name="Aider model endpoint")
         access = super().resolve_model_connection_config(
             model_name, resolve_env, **connection_kwargs
         )
+        endpoint = access.execution_base_url
+        if endpoint is not None and endpoint != explicit_endpoint:
+            http_endpoint_scheme(endpoint, name="Aider model endpoint")
         return with_litellm_credentials(access)
 
     @staticmethod
@@ -147,16 +181,18 @@ class Aider(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
+        if _has_controls(instruction, multiline=True):
+            raise ValueError("Aider instruction contains forbidden control characters")
         escaped_instruction = shlex.quote(instruction)
 
         if not self.model_name:
             raise ValueError("Model name must be in the format provider/model_name")
+        access = self.model_connection
         model = litellm_model_name(
             self.model_name,
             model_api_format=self._model_api_format,
             skip_model_parsing=self.skip_model_parsing,
         )
-        access = self.model_connection
         env = {**with_canonical_provider_envs(access).env, **access.env}
 
         cli_flags = self.build_cli_flags()
@@ -188,6 +224,13 @@ class Aider(BaseInstalledAgent):
                 'printf \'%s\' "$AIDER_API_KEY_SETTINGS" > "$settings_path" || exit $?; '
             )
             extra_flags += '--model-settings-file="$settings_path" '
+        environment_name = re.compile(r"[A-Za-z_]\w*", re.ASCII)
+        for source in (self._extra_env, env):
+            for key, value in source.items():
+                if not isinstance(key, str) or not environment_name.fullmatch(key):
+                    raise ValueError("Invalid Aider launch environment name")
+                if not isinstance(value, str) or "\0" in value:
+                    raise ValueError("Invalid Aider launch environment NUL value")
         restore_flag = "--restore-chat-history " if self._resume else ""
 
         await self.exec_as_agent(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from keyword import iskeyword
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -17,7 +18,9 @@ class JobPlugin(Protocol):
 
 class BaseJobPlugin(ABC):
     def __init__(self, **kwargs: Any) -> None:
-        pass
+        for key in kwargs:
+            if not key.isidentifier() or iskeyword(key):
+                raise ValueError("kwargs keys must be valid Python identifiers")
 
     @abstractmethod
     async def on_job_start(self, job: Job) -> None: ...
