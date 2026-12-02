@@ -3,7 +3,7 @@ from __future__ import annotations
 from harbor.api.packages import dataset_manifest
 
 from functools import cached_property
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import override
 from uuid import uuid4
 
@@ -22,6 +22,33 @@ from harbor.registry.client.base import (
     UnavailableDatasetTasksError,
 )
 from harbor.utils.logger import logger
+
+
+def _is_safe_segment(segment: str) -> bool:
+    return (
+        bool(segment)
+        and segment not in (".", "..")
+        and not any(char in segment for char in ("/", "\\", "\0"))
+        and not PureWindowsPath(segment).drive
+    )
+
+
+def _resolve_cache_root(path: Path) -> Path:
+    if path.is_symlink():
+        raise ValueError(f"Symlink in dataset cache: {path}")
+    return path.resolve()
+
+
+def _validate_destination(root: Path, resolved_root: Path, destination: Path) -> Path:
+    current = root
+    for part in destination.relative_to(root).parts:
+        current /= part
+        if current.is_symlink():
+            raise ValueError(f"Symlink in dataset cache: {current}")
+    resolved = destination.resolve()
+    if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+        raise ValueError(f"Dataset path outside cache: {destination}")
+    return resolved
 
 
 class PackageDatasetClient(BaseRegistryClient):
@@ -108,23 +135,51 @@ class PackageDatasetClient(BaseRegistryClient):
             package_download_session,
         )
 
-        if not metadata.files or not metadata.dataset_version_content_hash:
+        version = metadata.dataset_version_content_hash
+        if (
+            not metadata.files
+            or version is None
+            or (output_dir is not None and not version)
+        ):
             return {}
         if not metadata.dataset_version_id:
             raise ValueError("Dataset files require a dataset version ID")
 
         if output_dir is not None:
             cache_dir = output_dir
+            resolved_cache = _resolve_cache_root(cache_dir)
         else:
-            org, name = metadata.name.split("/", 1)
-            version = metadata.dataset_version_content_hash
+            parts = metadata.name.split("/")
+            if len(parts) != 2 or not all(_is_safe_segment(part) for part in parts):
+                raise ValueError(f"Invalid dataset name: {metadata.name!r}")
+            org, name = parts
+            if not _is_safe_segment(version):
+                raise ValueError(f"Invalid dataset version: {version!r}")
             cache_dir = DATASET_CACHE_DIR / org / name / version
+            resolved_cache = _validate_destination(
+                DATASET_CACHE_DIR, _resolve_cache_root(DATASET_CACHE_DIR), cache_dir
+            )
+
+        result: dict[str, Path] = {}
+        destinations: set[Path] = set()
+        for file_info in metadata.files:
+            path = file_info.path
+            if (
+                not path
+                or path.startswith("/")
+                or any(part and not _is_safe_segment(part) for part in path.split("/"))
+            ):
+                raise ValueError(f"Invalid dataset file path: {path!r}")
+            local_path = cache_dir / PurePosixPath(path)
+            resolved_path = _validate_destination(cache_dir, resolved_cache, local_path)
+            if resolved_path in destinations:
+                raise ValueError(f"Duplicate dataset file path: {path!r}")
+            destinations.add(resolved_path)
+            result[path] = local_path
 
         transfer_id = transfer_id or str(uuid4())
-        result: dict[str, Path] = {}
         async with package_download_session() as client:
-            for file_info in metadata.files:
-                local_path = cache_dir / file_info.path
+            for path, local_path in result.items():
                 if not local_path.exists() or overwrite:
                     await download_package_artifact(
                         client,
@@ -132,9 +187,8 @@ class PackageDatasetClient(BaseRegistryClient):
                         metadata.dataset_version_id,
                         local_path,
                         transfer_id=transfer_id,
-                        path=file_info.path,
+                        path=path,
                     )
-                result[file_info.path] = local_path
 
         return result
 
