@@ -1,7 +1,11 @@
 import base64
 import json
+import os
 import shlex
+import stat
+import sys
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,6 +64,24 @@ _CURRENT_TRANSCRIPT_TYPES = frozenset(("USER_INPUT", "PLANNER_RESPONSE"))
 _INTERNAL_TRANSCRIPT_TYPES = frozenset(
     ("CHECKPOINT", "CONVERSATION_HISTORY", "EPHEMERAL_MESSAGE")
 )
+
+
+def _nonnegative_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _nonnegative_float(value: Any) -> float | None:
+    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
+        return float(value)
+    return None
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
 
 
 def _validate_antigravity_reasoning_effort(value: Any) -> Any:
@@ -515,6 +537,56 @@ class AntigravityCli(BaseInstalledAgent):
             )
         return key
 
+    def _open_log(self, name: str, flags: int) -> int:
+        # Resolve input links, then open each component beneath the trusted root
+        # without following links. Outputs use only adapter-generated names.
+        relative = Path(name)
+        writing = bool(flags & os.O_WRONLY)
+        if not writing:
+            relative = (self.logs_dir / name).resolve(strict=True).relative_to(
+                self.logs_dir.resolve(strict=True)
+            )
+        if os.open not in os.supports_dir_fd:
+            raise OSError("Directory-relative log access is unavailable")
+        directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(self.logs_dir, directory)
+        try:
+            for part in relative.parts[:-1]:
+                if writing:
+                    with suppress(FileExistsError):
+                        os.mkdir(part, dir_fd=parent)
+                child = os.open(part, directory, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            flags = (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(relative.name, flags, 0o666, dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (writing and info.st_nlink != 1):
+                raise OSError("Expected a regular log file")
+            if writing:
+                os.ftruncate(fd, 0)
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+
+    def _read_log(self, name: str) -> str | None:
+        try:
+            with open(name, encoding="utf-8", errors="replace", opener=self._open_log) as f:
+                return f.read()
+        except (OSError, ValueError, RuntimeError):  # Includes resolution loops on 3.12.
+            return None
+
+    def _write_trajectory(self, trajectory: Trajectory) -> None:
+        try:
+            with open("trajectory.json", "w", encoding="utf-8", opener=self._open_log) as f:
+                json.dump(trajectory.to_json_dict(), f, indent=2)
+        except (OSError, ValueError, RecursionError) as exc:
+            self.logger.debug("Could not write trajectory.json: %s", exc)
+
     def _save_image(
         self,
         image_data: str,
@@ -535,10 +607,6 @@ class AntigravityCli(BaseInstalledAgent):
         Returns:
             Tuple of (relative_path, media_type) for the saved image, or (None, None) on failure
         """
-        # Create images directory if it doesn't exist
-        images_dir = self.logs_dir / "images"
-        images_dir.mkdir(exist_ok=True)
-
         # Determine file extension from mime type
         # Only accept MIME types that ImageSource validates
         extension_map: dict[_ImageMediaType, str] = {
@@ -557,12 +625,12 @@ class AntigravityCli(BaseInstalledAgent):
 
         # Generate unique filename
         filename = f"step_{step_id}_obs_{obs_index}_img_{image_index}.{extension}"
-        image_path = images_dir / filename
 
         # Decode and save the image
         try:
             image_bytes = base64.b64decode(image_data)
-            image_path.write_bytes(image_bytes)
+            with open(f"images/{filename}", "wb", opener=self._open_log) as f:
+                f.write(image_bytes)
         except Exception as e:
             self.logger.debug(f"Failed to save image: {e}")
             return None, None
@@ -600,6 +668,8 @@ class AntigravityCli(BaseInstalledAgent):
         total_cached_tokens = 0
 
         for message in messages:
+            if not isinstance(message, dict):
+                continue
             msg_type = message.get("type")
             timestamp = message.get("timestamp")
 
@@ -619,8 +689,8 @@ class AntigravityCli(BaseInstalledAgent):
             # Gemini (agent) message
             elif msg_type == "gemini":
                 content = _extract_text(message.get("content", ""))
-                thoughts = message.get("thoughts", [])
-                tool_calls_data = message.get("toolCalls", [])
+                thoughts = _as_list(message.get("thoughts"))
+                tool_calls_data = _as_list(message.get("toolCalls"))
                 tokens = message.get("tokens", {})
                 model_name = message.get("model")
 
@@ -629,6 +699,8 @@ class AntigravityCli(BaseInstalledAgent):
                 if thoughts:
                     reasoning_parts = []
                     for thought in thoughts:
+                        if not isinstance(thought, dict):
+                            continue
                         subject = thought.get("subject", "")
                         description = thought.get("description", "")
                         if subject and description:
@@ -647,10 +719,12 @@ class AntigravityCli(BaseInstalledAgent):
                     observation_results: list[ObservationResult] = []
 
                     for tc in tool_calls_data:
+                        if not isinstance(tc, dict):
+                            continue
                         tool_call_id = tc.get("id", "")
                         tool_name = tc.get("name", "")
-                        args = tc.get("args", {})
-                        result = tc.get("result", [])
+                        args = _as_dict(tc.get("args"))
+                        result = _as_list(tc.get("result"))
 
                         tool_calls.append(
                             ToolCall(
@@ -671,18 +745,18 @@ class AntigravityCli(BaseInstalledAgent):
 
                             for res_item in result:
                                 if isinstance(res_item, dict):
-                                    func_resp = res_item.get("functionResponse", {})
-                                    response = func_resp.get("response", {})
+                                    func_resp = _as_dict(res_item.get("functionResponse"))
+                                    response = _as_dict(func_resp.get("response"))
                                     output = response.get("output")
                                     if output:
                                         text_output = output
 
                                     # Check for image data in parts
-                                    parts = func_resp.get("parts", [])
+                                    parts = _as_list(func_resp.get("parts"))
                                     image_index = 0
                                     for part in parts:
                                         if isinstance(part, dict):
-                                            inline_data = part.get("inlineData", {})
+                                            inline_data = _as_dict(part.get("inlineData"))
                                             if inline_data:
                                                 mime_type = inline_data.get(
                                                     "mimeType", "image/png"
@@ -825,18 +899,17 @@ class AntigravityCli(BaseInstalledAgent):
             else:
                 message[key] = value
 
-    def _load_gemini_session(self, path: Path) -> dict[str, Any] | None:
+    def _load_gemini_session(self, text: str) -> dict[str, Any] | None:
         # Gemini CLI v0.40+ writes JSONL; older versions wrote a single JSON
         # blob with a `messages` array. Normalize to the legacy shape.
-        text = path.read_text()
         if not text.strip():
             return None
 
         try:
             data = json.loads(text)
             if isinstance(data, dict) and "messages" in data:
-                return data
-        except json.JSONDecodeError:
+                return data if isinstance(data["messages"], list) else None
+        except (ValueError, RecursionError):
             pass
 
         metadata: dict[str, Any] = {}
@@ -850,7 +923,7 @@ class AntigravityCli(BaseInstalledAgent):
                 continue
             try:
                 record = json.loads(stripped)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(record, dict):
                 continue
@@ -869,7 +942,7 @@ class AntigravityCli(BaseInstalledAgent):
                     pending_updates.clear()
             elif "$set" in record and isinstance(record["$set"], dict):
                 metadata.update(record["$set"])
-            elif record.get("type") in {"user", "gemini"}:
+            elif record.get("type") in ("user", "gemini"):
                 mid = record.get("id")
                 if isinstance(mid, str) and mid in messages_by_id:
                     message = messages_by_id[mid]
@@ -893,7 +966,7 @@ class AntigravityCli(BaseInstalledAgent):
                     if k != "messages":
                         metadata[k] = v
 
-        if not message_ids and not metadata:
+        if not message_ids:
             return None
 
         result: dict[str, Any] = {
@@ -906,18 +979,18 @@ class AntigravityCli(BaseInstalledAgent):
         return result
 
     @staticmethod
-    def _load_step_transcript(path: Path) -> list[dict[str, Any]] | None:
-        """Load an Antigravity 1.1.x step transcript, if ``path`` contains one."""
+    def _load_step_transcript(text: str) -> list[dict[str, Any]] | None:
+        """Load an Antigravity 1.1.x step transcript, if ``text`` contains one."""
         # Full transcripts repeat in-progress snapshots, so files can be large
         # and duplicate keys common: track the last entry per normalized
         # (step_index, type, source) in a dict and tombstone superseded
         # snapshots in place instead of rescanning the list per line.
         entries: list[tuple[int, int, dict[str, Any]] | None] = []
         last_by_key: dict[tuple[int, str, str], int] = {}
-        for line_number, line in enumerate(path.read_text().splitlines()):
+        for line_number, line in enumerate(text.splitlines()):
             try:
                 record = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(record, dict):
                 continue
@@ -970,8 +1043,8 @@ class AntigravityCli(BaseInstalledAgent):
             return None
         if isinstance(value, (int, float)):
             # Antigravity transcripts have used both Unix seconds and milliseconds.
-            seconds = value / 1000 if abs(value) >= 100_000_000_000 else value
             try:
+                seconds = value / 1000 if abs(value) >= 100_000_000_000 else value
                 return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
             except (OSError, OverflowError, ValueError):
                 return None
@@ -1011,7 +1084,7 @@ class AntigravityCli(BaseInstalledAgent):
             if record_type == "PLANNER_RESPONSE":
                 tool_calls: list[ToolCall] = []
                 step_index = record.get("step_index")
-                for call_index, raw_call in enumerate(record.get("tool_calls") or []):
+                for call_index, raw_call in enumerate(_as_list(record.get("tool_calls"))):
                     if not isinstance(raw_call, dict):
                         continue
                     call_id = f"antigravity-{step_index}-{call_index}"
@@ -1127,22 +1200,18 @@ class AntigravityCli(BaseInstalledAgent):
         while ATIF's prompt total is defined as inclusive of cache hits, so the
         two are summed; otherwise cached would exceed the total it is part of.
         """
-        path = self.logs_dir / self._STREAM_LOG_FILENAME
-        if not path.exists():
+        text = self._read_log(self._STREAM_LOG_FILENAME)
+        if text is None:
             return None
 
-        def _as_int(value: Any) -> int:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                return 0
-            return int(value)
-
-        def _totals(usage: dict[str, Any]) -> tuple[int, int, int]:
-            cached = _as_int(usage.get("cache_read_tokens"))
-            return (
-                _as_int(usage.get("input_tokens")) + cached,
-                _as_int(usage.get("output_tokens")),
-                cached,
-            )
+        def _totals(usage: dict[str, Any]) -> tuple[int, int, int] | None:
+            input_tokens = _nonnegative_int(usage.get("input_tokens"))
+            output_tokens = _nonnegative_int(usage.get("output_tokens"))
+            cached_value = _nonnegative_int(usage.get("cache_read_tokens"))
+            if input_tokens is output_tokens is cached_value is None:
+                return None
+            cached = cached_value or 0
+            return (input_tokens or 0) + cached, output_tokens or 0, cached
 
         def _largest(
             seen: tuple[int, int, int] | None, totals: tuple[int, int, int]
@@ -1173,26 +1242,24 @@ class AntigravityCli(BaseInstalledAgent):
         unkeyed_totals: list[tuple[int, int, int]] = []
         # A run killed mid-write leaves the last line truncated. agy also prints
         # its interactive auth fallback as plain text.
-        text = path.read_text(encoding="utf-8", errors="replace")
         for line in text.splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(event, dict):
                 continue
             if event.get("event") == "result":
-                usage = (event.get("result") or {}).get("usage")
-                if isinstance(usage, dict):
-                    result_total = _largest(result_total, _totals(usage))
+                usage = _as_dict(event.get("result")).get("usage")
+                if isinstance(usage, dict) and (totals := _totals(usage)) is not None:
+                    result_total = _largest(result_total, totals)
             elif event.get("event") == "step_update":
-                payload = event.get("step_update") or {}
+                payload = _as_dict(event.get("step_update"))
                 usage = payload.get("usage")
-                if isinstance(usage, dict):
-                    usage_totals = _totals(usage)
+                if isinstance(usage, dict) and (usage_totals := _totals(usage)) is not None:
                     step_index = payload.get("step_index")
                     if isinstance(step_index, bool) or not isinstance(step_index, int):
                         unkeyed_totals.append(usage_totals)
@@ -1249,41 +1316,46 @@ class AntigravityCli(BaseInstalledAgent):
                 pricing = entry
                 break
 
-        if pricing is None:
+        if not isinstance(pricing, dict):
             self.logger.debug(
                 "No LiteLLM pricing for '%s'; cost_usd left as None",
                 self.model_name,
             )
             return None
 
-        input_rate = pricing.get("input_cost_per_token") or 0.0
-        output_rate = pricing.get("output_cost_per_token") or 0.0
-        cache_read_rate = pricing.get("cache_read_input_token_cost") or input_rate
+        input_rate = _nonnegative_float(pricing.get("input_cost_per_token", 0.0))
+        output_rate = _nonnegative_float(pricing.get("output_cost_per_token", 0.0))
+        cache_read_rate = _nonnegative_float(
+            pricing.get("cache_read_input_token_cost", input_rate)
+        )
+        if input_rate is None or output_rate is None or cache_read_rate is None:
+            return None
 
         uncached = max(0, (prompt_tokens or 0) - (cached_tokens or 0))
         cached = cached_tokens or 0
         output = completion_tokens or 0
 
-        return uncached * input_rate + cached * cache_read_rate + output * output_rate
+        try:
+            cost = uncached * input_rate + cached * cache_read_rate + output * output_rate
+        except OverflowError:
+            return None
+        return _nonnegative_float(cost)
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        gemini_path: Path | None = None
         for candidate in (
             "antigravity-cli.trajectory.jsonl",
             "antigravity-cli.trajectory.json",
         ):
-            p = self.logs_dir / candidate
-            if p.exists():
-                gemini_path = p
+            gemini_text = self._read_log(candidate)
+            if gemini_text is not None:
                 break
-
-        if gemini_path is None:
+        else:
             # No trajectory to build, but the stream log may still show usage.
             self._apply_stream_usage(context, None)
             return
 
-        step_records = self._load_step_transcript(gemini_path)
+        step_records = self._load_step_transcript(gemini_text)
         if step_records is not None:
             try:
                 trajectory = self._convert_step_transcript_to_atif(step_records)
@@ -1291,9 +1363,7 @@ class AntigravityCli(BaseInstalledAgent):
                     # Step transcripts expose no usage, so tokens and cost come
                     # from the stream-json log written by the same run.
                     self._apply_stream_usage(context, trajectory)
-                    (self.logs_dir / "trajectory.json").write_text(
-                        json.dumps(trajectory.to_json_dict(), indent=2)
-                    )
+                    self._write_trajectory(trajectory)
                     return
             except Exception as e:
                 self.logger.debug(
@@ -1302,9 +1372,9 @@ class AntigravityCli(BaseInstalledAgent):
             # A mixed or partially parseable transcript may still contain a
             # legacy Gemini session, so let that parser make a best effort.
 
-        gemini_trajectory = self._load_gemini_session(gemini_path)
+        gemini_trajectory = self._load_gemini_session(gemini_text)
         if gemini_trajectory is None:
-            self.logger.debug(f"Could not parse Gemini session at {gemini_path}")
+            self.logger.debug("Could not parse Gemini session at %s", candidate)
             # An empty or malformed transcript still leaves the stream log, which
             # is written separately and carries the run's usage. Reporting no
             # trajectory is not a reason to also report no tokens and no cost.
@@ -1315,8 +1385,15 @@ class AntigravityCli(BaseInstalledAgent):
         n_output_tokens = 0
         n_cache_tokens = 0
         for message in gemini_trajectory.get("messages", []):
+            if not isinstance(message, dict):
+                continue
             if message.get("type") == "gemini":
-                tokens = message.get("tokens") or {}
+                # Normalize once for both context accounting and ATIF conversion.
+                tokens = message["tokens"] = {
+                    key: value
+                    for key, value in _as_dict(message.get("tokens")).items()
+                    if _nonnegative_int(value) is not None
+                }
                 n_input_tokens += tokens.get("input", 0)
                 n_output_tokens += (
                     tokens.get("output", 0)
@@ -1336,10 +1413,7 @@ class AntigravityCli(BaseInstalledAgent):
             atif_trajectory = self._convert_gemini_to_atif(gemini_trajectory)
 
             if atif_trajectory:
-                atif_path = self.logs_dir / "trajectory.json"
-                atif_path.write_text(
-                    json.dumps(atif_trajectory.to_json_dict(), indent=2)
-                )
+                self._write_trajectory(atif_trajectory)
         except Exception as e:
             self.logger.debug(f"Error converting Gemini trajectory to ATIF: {e}")
 
