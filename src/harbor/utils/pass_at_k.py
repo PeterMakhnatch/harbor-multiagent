@@ -1,3 +1,4 @@
+import math
 from collections import defaultdict
 
 from harbor.models.job.result import JobStats
@@ -30,8 +31,14 @@ def compute_pass_at_k_by_evals(
 
 def _compute_pass_at_k_for_trials(trial_results: list[TrialResult]) -> dict[int, float]:
     task_successes: defaultdict[str, list[int]] = defaultdict(list)
+    task_trial_names: defaultdict[str, set[str]] = defaultdict(set)
 
     for trial_result in trial_results:
+        trial_name = trial_result.trial_name
+        if not trial_name or trial_name in task_trial_names[trial_result.task_name]:
+            return {}
+        task_trial_names[trial_result.task_name].add(trial_name)
+
         if not trial_result.reward_valid:
             continue
         rewards = (
@@ -45,7 +52,9 @@ def _compute_pass_at_k_for_trials(trial_results: list[TrialResult]) -> dict[int,
             return {}
 
         reward_value = next(iter(rewards.values()))
-        if not isinstance(reward_value, int | float):
+        if isinstance(reward_value, bool) or not isinstance(reward_value, int | float):
+            return {}
+        if isinstance(reward_value, float) and not math.isfinite(reward_value):
             return {}
         if reward_value not in (0, 1):
             return {}
@@ -85,6 +94,14 @@ def _eligible_k_values(max_k: int) -> list[int]:
 
 
 def _pass_at_k_for_task(n: int, c: int, k: int) -> float:
+    if any(isinstance(value, bool) for value in (n, c, k)):
+        raise ValueError("n, c, and k must be integers, not booleans")
+    if n <= 0:
+        raise ValueError("n must be greater than 0")
+    if c < 0 or c > n:
+        raise ValueError("c must satisfy 0 <= c <= n")
+    if k <= 0:
+        raise ValueError("k must be greater than 0")
     if n - c < k:
         return 1.0
 

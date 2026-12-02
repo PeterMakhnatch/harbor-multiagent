@@ -246,6 +246,11 @@ class TestQuoteShellArg:
     def test_none_task_os_defaults_to_posix(self):
         assert quote_shell_arg("/a b", None) == "'/a b'"
 
+    @pytest.mark.parametrize("task_os", [TaskOS.LINUX, None])
+    def test_posix_rejects_nul(self, task_os):
+        with pytest.raises(ValueError, match="NUL"):
+            quote_shell_arg("/tests/bad\x00path.sh", task_os)
+
 
 # ---------------------------------------------------------------------------
 # build_execution_command with task_os
@@ -286,6 +291,20 @@ class TestBuildExecutionCommandOSAware:
             task_os=TaskOS.LINUX,
         )
         assert cmd == "(/tests/test.sh) > /logs/out.txt 2>&1"
+
+    @pytest.mark.parametrize("task_os", [TaskOS.LINUX, None])
+    def test_posix_rejects_nul_in_script_path(self, task_os):
+        with pytest.raises(ValueError, match="NUL"):
+            build_execution_command("/tests/bad\x00path.sh", task_os=task_os)
+
+    @pytest.mark.parametrize("task_os", [TaskOS.LINUX, None])
+    def test_posix_rejects_nul_in_stdout_path(self, task_os):
+        with pytest.raises(ValueError, match="NUL"):
+            build_execution_command(
+                "/tests/test.sh",
+                stdout_path="/logs/bad\x00path.txt",
+                task_os=task_os,
+            )
 
     def test_windows_rejects_unsafe_chars(self):
         with pytest.raises(ValueError, match="cmd.exe"):
