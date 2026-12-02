@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from inspect import isabstract
 from pathlib import Path
 
 from harbor.agents.base import BaseAgent
@@ -23,12 +24,14 @@ class BaseBridge(ABC):
 
     @classmethod
     async def create(cls, config: BridgeConfig, agent: BaseAgent) -> "BaseBridge":
+        if not isinstance(config, BridgeConfig):
+            raise TypeError("config must be a BridgeConfig.")
+        if not isinstance(agent, BaseAgent):
+            raise TypeError("agent must be a BaseAgent.")
         bridge_class = bridge_class_for_kind(config.kind)
 
         if config.kind not in agent.capabilities.bridges:
-            raise ValueError(
-                f"Agent '{agent.name()}' does not support the '{config.kind}' bridge."
-            )
+            raise ValueError(f"Agent does not support the '{config.kind}' bridge.")
         return bridge_class(config, agent)
 
     @abstractmethod
@@ -53,17 +56,29 @@ class BaseBridge(ABC):
 
 
 def bridge_class_for_kind(kind: BridgeKind) -> type[BaseBridge]:
-    try:
-        return _BRIDGE_CLASSES[kind]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported bridge kind: {kind}") from exc
+    if not isinstance(kind, BridgeKind):
+        raise TypeError("kind must be a BridgeKind.")
+    bridge_class = _BRIDGE_CLASSES.get(kind)
+    if bridge_class is None:
+        raise ValueError(f"Unsupported bridge kind: {kind}")
+    return bridge_class
 
 
 def bridge_input_files(config: BridgeConfig) -> dict[str, Path]:
+    if not isinstance(config, BridgeConfig):
+        raise TypeError("config must be a BridgeConfig.")
     return bridge_class_for_kind(config.kind).input_files(config)
 
 
 def register_bridge(kind: BridgeKind, bridge_class: type[BaseBridge]) -> None:
+    if not isinstance(kind, BridgeKind):
+        raise TypeError("kind must be a BridgeKind.")
+    if (
+        not isinstance(bridge_class, type)
+        or not issubclass(bridge_class, BaseBridge)
+        or isabstract(bridge_class)
+    ):
+        raise TypeError("bridge_class must be a concrete subclass of BaseBridge.")
     _BRIDGE_CLASSES[kind] = bridge_class
 
 
