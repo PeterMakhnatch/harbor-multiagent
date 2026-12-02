@@ -14,6 +14,7 @@ from harbor.hosted.config import (
 )
 from harbor.hosted.status import HostedJobTrialStatus, get_job_trial_status
 from harbor.hosted.submit import (
+    HostedQuotaExceededError,
     HostedSubmitResult,
     dump_hosted_config,
     submit_hosted_job,
@@ -303,6 +304,13 @@ def test_dump_hosted_config_preserves_static_outbound_ip(
         (1, 20, 20, "free Developer"),
         (1000, 2000, 2000, "1,000 trials"),
         (1, 20, None, None),
+        (0, 20, 20, None),
+        (True, 20, 20, None),
+        (-1, 20, 20, None),
+        (1, True, 20, None),
+        (1, -1, 20, None),
+        (1, 20, True, None),
+        (1, 20, -1, None),
     ],
 )
 def test_concurrency_notice_uses_effective_limit(limit, requested, trials, expected):
@@ -365,6 +373,24 @@ def test_cancel_command_succeeds_when_only_status_refresh_fails(monkeypatch):
     result = CliRunner().invoke(hub.hub_app, ["job", "cancel", str(job_id)])
     assert result.exit_code == 0, result.exception
     cancel.assert_awaited_once_with(str(job_id), force=True)
+
+
+def _stub_submit_client(monkeypatch, data=None, error=None):
+    client = MagicMock()
+    client.__aenter__.return_value = client
+    response = MagicMock()
+    response.model_dump.return_value = (
+        {"job_id": str(uuid4()), "job_name": "native"} if data is None else data
+    )
+    client.jobs.submit = AsyncMock(
+        side_effect=error if error is not None else None,
+        return_value=response if error is None else None,
+    )
+    monkeypatch.setattr(
+        "harbor.hosted.submit.create_client", MagicMock(return_value=client)
+    )
+    monkeypatch.setattr("harbor.hosted.submit.require_user_id", AsyncMock())
+    return client
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
@@ -467,6 +493,173 @@ async def test_native_submit_forwards_config_controls_and_full_response(
         "extra_instructions",
     ]:
         assert body["config"][field] == expected[field]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"organization": ""},
+        {"organization": " \t"},
+        {"organization": "acme\n"},
+        {"organization": "acme\x7f"},
+        {"job_secrets": {"lower": "value"}},
+        {"job_secrets": {"1TOKEN": "value"}},
+        {"job_secrets": {"TOKEN\n": "value"}},
+        {"job_secrets": {"TOKEN ": "value"}},
+        {"job_secrets": {"TÖKEN": "value"}},
+        {"job_secrets": {"TOKEN": "must-not-be-printed\x00value"}},
+        {"registry_credentials": {"": "selector"}},
+        {"registry_credentials": {"bad host": "selector"}},
+        {"registry_credentials": {"host\u2028name": "selector"}},
+        {"registry_credentials": {"host\x7f": "selector"}},
+        {"registry_credentials": {"host": ""}},
+        {"registry_credentials": {"host": "   "}},
+        {"registry_credentials": {"host": " leading"}},
+        {"registry_credentials": {"host": "trailing "}},
+        {"registry_credentials": {"host": "line\nbreak"}},
+        {"registry_credentials": {"host": "line\u2028break"}},
+        {"registry_credentials": {"host": "line\x7fbreak"}},
+    ],
+)
+@pytest.mark.asyncio
+async def test_native_submit_rejects_invalid_inputs_before_auth(monkeypatch, kwargs):
+    auth = AsyncMock()
+    create = MagicMock()
+    monkeypatch.setattr("harbor.hosted.submit.require_user_id", auth)
+    monkeypatch.setattr("harbor.hosted.submit.create_client", create)
+
+    with pytest.raises((ValueError, RuntimeError)) as caught:
+        await submit_hosted_job(_hosted_config(), **kwargs)
+
+    assert "must-not-be-printed" not in str(caught.value)
+    auth.assert_not_awaited()
+    create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_native_submit_preserves_interior_spaces_in_credential_display_name(
+    monkeypatch,
+):
+    client = _stub_submit_client(monkeypatch)
+
+    await submit_hosted_job(
+        _hosted_config(),
+        registry_credentials={"us-docker.pkg.dev": "test puller"},
+    )
+
+    assert client.jobs.submit.await_args.kwargs["registry_credentials"] == {
+        "us-docker.pkg.dev": "test puller"
+    }
+
+
+@pytest.mark.parametrize(
+    ("n_trials", "capacity", "expected"),
+    [(None, None, (None, None)), (0, 0, (0, None))],
+)
+@pytest.mark.asyncio
+async def test_native_submit_distinguishes_zero_and_missing_counts(
+    monkeypatch, n_trials, capacity, expected
+):
+    job_id = uuid4()
+    data = {"job_id": str(job_id), "owner_organization": {}}
+    if n_trials is not None:
+        data["n_trials"] = n_trials
+    if capacity is not None:
+        data["owner_organization"]["max_running_trials"] = capacity
+    _stub_submit_client(monkeypatch, data=data)
+
+    result = await submit_hosted_job(_hosted_config())
+
+    assert result.job_id == job_id
+    assert (result.n_trials, result.max_running_trials) == expected
+
+
+@pytest.mark.parametrize("count", [True, False, -1, "3", 1.0, 1.5, "bad", {}, []])
+@pytest.mark.asyncio
+async def test_native_submit_treats_malformed_optional_counts_as_unknown(
+    monkeypatch, count
+):
+    job_id = uuid4()
+    _stub_submit_client(
+        monkeypatch,
+        data={
+            "job_id": str(job_id),
+            "n_trials": count,
+            "owner_organization": {"max_running_trials": count},
+        },
+    )
+
+    result = await submit_hosted_job(_hosted_config())
+
+    assert result.job_id == job_id
+    assert result.n_trials is None
+    assert result.max_running_trials is None
+
+
+@pytest.mark.parametrize(
+    "job_id", ["not-a-uuid", "", False, 42, {"bad": "id"}, ["bad"]]
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.asyncio
+async def test_native_submit_rejects_malformed_uuid_cleanly(
+    monkeypatch, job_id, dry_run
+):
+    _stub_submit_client(monkeypatch, data={"job_id": job_id})
+
+    with pytest.raises(RuntimeError, match="API returned an invalid job id") as caught:
+        await submit_hosted_job(_hosted_config(), dry_run=dry_run)
+
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ is True
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "error_type"),
+    [
+        (500, "server_error", RuntimeError),
+        (429, "quota_exceeded", HostedQuotaExceededError),
+    ],
+)
+@pytest.mark.asyncio
+async def test_native_submit_api_errors_never_expose_job_secrets(
+    monkeypatch, status, code, error_type
+):
+    from harbor.api.client import HarborAPIError
+
+    secret = "must-not-be-printed"
+    error = HarborAPIError(
+        status_code=status,
+        message=secret,
+        body={"error": {"code": code, "message": secret}},
+    )
+    _stub_submit_client(monkeypatch, error=error)
+
+    with pytest.raises(error_type) as caught:
+        await submit_hosted_job(_hosted_config(), job_secrets={"TOKEN": secret})
+
+    message = str(caught.value)
+    assert secret not in message
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ is True
+    if status == 429:
+        assert "Hosted quota exceeded" in message
+        assert "https://hub.harborframework.com/billing" in message
+    else:
+        assert "Hosted submit" in message and "HTTP 500" in message
+
+
+@pytest.mark.asyncio
+async def test_native_submit_transport_error_never_exposes_job_secrets(monkeypatch):
+    secret = "must-not-be-printed"
+    _stub_submit_client(monkeypatch, error=httpx.ReadError(secret))
+
+    with pytest.raises(RuntimeError) as caught:
+        await submit_hosted_job(_hosted_config(), job_secrets={"TOKEN": secret})
+
+    assert "Hosted submit" in str(caught.value)
+    assert secret not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ is True
 
 
 @pytest.mark.parametrize("force", [True, False])

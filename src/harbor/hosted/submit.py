@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 from uuid import UUID, uuid4
 
 import httpx
 from harbor_client import AsyncHarborAPIClient
 from harbor_client.jobs.types.submit_job_request_config import SubmitJobRequestConfig
 
-from harbor.api.client import HarborAPIError, api_error_message, create_client
-from harbor.hosted.api_errors import problem_details
-
+from harbor.api.client import HarborAPIError, create_client
 from harbor.auth.client import require_user_id
 from harbor.constants import HARBOR_VIEWER_JOBS_URL
+from harbor.hosted.api_errors import (
+    has_control_characters,
+    hosted_api_failure,
+    problem_details,
+)
 from harbor.hosted.config import HostedJobConfig, HostedRegradeSource
+from harbor.hosted.secrets import validate_secret
+
+
+def _is_nonnegative_int(value: object) -> TypeGuard[int]:
+    return type(value) is int and value >= 0
 
 
 @dataclass(frozen=True)
@@ -38,10 +46,13 @@ class HostedSubmitResult:
     def concurrency_notice(self, requested: int) -> str | None:
         """Explain an organization limit that restricts this submitted job."""
         limit = self.max_running_trials
+        trials = self.n_trials
         if (
-            limit is None
-            or self.n_trials is None
-            or min(requested, self.n_trials) <= limit
+            not _is_nonnegative_int(requested)
+            or not _is_nonnegative_int(limit)
+            or limit == 0
+            or not _is_nonnegative_int(trials)
+            or min(requested, trials) <= limit
         ):
             return None
         if limit == 1:
@@ -116,6 +127,54 @@ async def _organization_id(
         return (await client.organizations.get_by_name(name=organization)).id
 
 
+def _validate_submit_inputs(
+    job_secrets: dict[str, str] | None,
+    registry_credentials: dict[str, str] | None,
+    organization: str | None,
+) -> None:
+    if organization is not None and (
+        not isinstance(organization, str)
+        or not organization.strip()
+        or has_control_characters(organization)
+    ):
+        raise ValueError("organization must not be blank or contain control characters")
+    if job_secrets is not None:
+        for env_var, value in job_secrets.items():
+            validate_secret(env_var, value)
+    if registry_credentials is None:
+        return
+    for host, selector in registry_credentials.items():
+        if (
+            not isinstance(host, str)
+            or not host
+            or has_control_characters(host)
+            or any(char.isspace() for char in host)
+        ):
+            raise ValueError(
+                "registry credential hosts must be non-empty and contain no "
+                "whitespace or control characters"
+            )
+        if (
+            not isinstance(selector, str)
+            or not selector
+            or selector[0].isspace()
+            or selector[-1].isspace()
+            or has_control_characters(selector)
+            or any(char.isspace() and char != " " for char in selector)
+        ):
+            raise ValueError(
+                "registry credential selectors must be non-blank, use only "
+                "ordinary interior spaces, and contain no boundary whitespace "
+                "or control characters"
+            )
+
+
+def _optional_count(value: object, *, allow_zero: bool = True) -> int | None:
+    if not _is_nonnegative_int(value) or (value == 0 and not allow_zero):
+        return None
+    return value
+
+
 async def submit_hosted_job(
     config: HostedJobConfig,
     job_secrets: dict[str, str] | None = None,
@@ -146,6 +205,7 @@ async def submit_hosted_job(
     Credentials are validated by name only — a dry run skips encryption, so it
     works against a deployment with no credential encryptor configured.
     """
+    _validate_submit_inputs(job_secrets, registry_credentials, organization)
     await require_user_id()
     submit_config = dump_hosted_config(config)
     submit_config.setdefault("credential_mode", "gateway")
@@ -175,20 +235,30 @@ async def submit_hosted_job(
             )
             response = await client.jobs.submit(**request)
     except HarborAPIError as exc:
-        message = api_error_message(exc)
         problem = problem_details(exc)
-        if exc.status_code == 429 or problem.get("code") == "quota_exceeded":
-            raise HostedQuotaExceededError(message) from exc
-        raise RuntimeError(f"Hosted submit failed: {message}") from exc
+        if exc.status_code == 429 or problem.get("code") == _QUOTA_ERROR_CODE:
+            raise HostedQuotaExceededError(
+                "Hosted quota exceeded. Check your hosted usage and plan at "
+                "https://hub.harborframework.com/billing."
+            ) from None
+        raise hosted_api_failure("Hosted submit", exc) from None
     except httpx.RequestError as exc:
-        raise RuntimeError(f"Hosted submit failed: {exc}") from exc
+        raise hosted_api_failure("Hosted submit", exc) from None
     data = response.model_dump(mode="json", by_alias=True)
-    if not data.get("job_id") and not dry_run:
-        raise RuntimeError("Hosted submit failed: API returned no job id.")
-    job_id = UUID(str(data["job_id"])) if data.get("job_id") else None
+    raw_job_id = data.get("job_id")
+    job_id = None
+    if raw_job_id is None:
+        if not dry_run:
+            raise RuntimeError("Hosted submit failed: API returned no job id.")
+    else:
+        try:
+            job_id = UUID(raw_job_id)
+        except (AttributeError, TypeError, ValueError):
+            raise RuntimeError(
+                "Hosted submit failed: API returned an invalid job id."
+            ) from None
     owner = data.get("owner_organization")
     owner = owner if isinstance(owner, dict) else {}
-    capacity = owner.get("max_running_trials")
     return HostedSubmitResult(
         job_id=job_id,
         job_name=str(data.get("job_name") or config.job_name),
@@ -197,7 +267,9 @@ async def submit_hosted_job(
             if job_id
             else None
         ),
-        n_trials=int(data["n_trials"]) if data.get("n_trials") is not None else None,
+        n_trials=_optional_count(data.get("n_trials")),
         owner_org=str(owner["name"]) if owner.get("name") else None,
-        max_running_trials=capacity if type(capacity) is int and capacity > 0 else None,
+        max_running_trials=_optional_count(
+            owner.get("max_running_trials"), allow_zero=False
+        ),
     )
