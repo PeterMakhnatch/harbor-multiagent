@@ -90,12 +90,27 @@ async def validate_job_config(
 
 async def _check_git_metadata(url: str, ref: str | None) -> list[str]:
     """Inspect advertised refs only. Never fetch objects or populate a cache."""
+    if any(re.search(r"[\x00-\x1f\x7f-\x9f]", value) for value in (url, ref or "")):
+        raise ValueError("Git repository URL or ref contains control characters.")
+    if url.startswith("ext::"):
+        raise ValueError("Git ext:: remote helpers are not allowed.")
     pinned = bool(ref and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", ref))
     check_ref = "HEAD" if not ref or pinned else ref
     try:
         result = await asyncio.to_thread(
             subprocess.run,
-            ["git", "ls-remote", "--exit-code", "--", url, check_ref],
+            [
+                "git",
+                "-c",
+                "protocol.ext.allow=never",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "ls-remote",
+                "--exit-code",
+                "--",
+                url,
+                check_ref,
+            ],
             capture_output=True,
             text=True,
             timeout=30,

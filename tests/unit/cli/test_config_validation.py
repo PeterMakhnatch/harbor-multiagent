@@ -423,7 +423,14 @@ async def test_remote_source_validation_never_downloads_or_clones(
         organization_name="org", name="task", ref="latest"
     )
     assert git.call_count == 1
-    assert git.call_args.args[0][:2] == ["git", "ls-remote"]
+    assert git.call_args.args[0][:6] == [
+        "git",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "ls-remote",
+    ]
     assert not list(tmp_path.iterdir())
 
 
