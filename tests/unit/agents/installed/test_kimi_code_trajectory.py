@@ -4,6 +4,7 @@ Fixtures are a real hello-world run on kimi-code 2.1.1 (wire protocol 1.5)
 with the system prompt and tool schema truncated."""
 
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -546,3 +547,289 @@ def test_populate_context_swallows_converter_errors(monkeypatch):
     root = _logs_dir()
     _agent(root).populate_context_post_run(AgentContext())  # must not raise
     assert not (root / "trajectory.json").exists()
+
+
+def _journal(root, *rows, sid=SESSION_ID):
+    path = (
+        root / ".kimi-code" / "sessions" / WORKSPACE_ID / sid / "agents/main/wire.jsonl"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(map(json.dumps, rows)))
+    return path
+
+
+def _event(kind, **fields):
+    return {"type": "context.append_loop_event", "event": {"type": kind, **fields}}
+
+
+@pytest.mark.parametrize("source", ["kimi-code.txt", ".kimi-code", "wire.jsonl"])
+def test_only_reads_input_inside_log_directory(tmp_path, source):
+    root, outside = tmp_path / "logs", tmp_path / "outside"
+    root.mkdir()
+    wire = _journal(outside, {"type": "turn.prompt", "input": [{"text": "outside"}]})
+    if source == "kimi-code.txt":
+        (outside / source).write_text(_STREAM_JSON)
+        (root / source).symlink_to(outside / source)
+    elif source == ".kimi-code":
+        (root / source).symlink_to(outside / source, target_is_directory=True)
+    else:
+        link = root / wire.relative_to(outside)
+        link.parent.mkdir(parents=True)
+        link.symlink_to(wire)
+    assert _build(root) is None
+    assert kct.find_wire_log(root) is None
+
+
+def test_contained_stream_symlink_is_read(tmp_path):
+    target = tmp_path / "stdout"
+    target.write_text(_STREAM_JSON)
+    (tmp_path / "kimi-code.txt").symlink_to(target)
+    assert _build(tmp_path).session_id == SESSION_ID
+
+
+@pytest.mark.parametrize("external_index", [False, True])
+def test_index_priority_requires_local_index_and_string_ids(tmp_path, external_index):
+    root = tmp_path / "logs"
+    older = _journal(root, sid="session_old")
+    newer = _journal(root, sid="session_new")
+    os.utime(older, (10, 10))
+    os.utime(newer, (20, 20))
+    index = root / ".kimi-code/session_index.jsonl"
+    if external_index:
+        index.symlink_to(tmp_path / "outside")
+    index.write_text(
+        '{"sessionId":"session_old"}\n{"sessionId":["bad"]}\n{"sessionId":{"a":1}}'
+    )
+    assert kct.wire_log_candidates(root) == (
+        [newer, older] if external_index else [older, newer]
+    )
+
+
+def test_unindexed_journal_disappears_during_discovery(tmp_path, monkeypatch):
+    gone = _journal(tmp_path, sid="session_gone")
+    kept = _journal(tmp_path, {"type": "turn.prompt", "input": [{"text": "kept"}]})
+    index = tmp_path / ".kimi-code/session_index.jsonl"
+    index.touch()
+    read = kct._read_jsonl
+
+    def read_after_sync(path):
+        if path == index:
+            gone.unlink()
+        return read(path)
+
+    monkeypatch.setattr(kct, "_read_jsonl", read_after_sync)
+    assert kct.find_wire_log(tmp_path) == kept
+
+
+@pytest.mark.parametrize("empty_stream", [False, True])
+@pytest.mark.parametrize("symlink", [False, True])
+def test_missing_or_empty_logs_remove_stale_trajectory(tmp_path, empty_stream, symlink):
+    root = tmp_path / "logs"
+    root.mkdir()
+    target = tmp_path / "outside"
+    target.write_text("unchanged")
+    path = root / "trajectory.json"
+    if symlink:
+        path.symlink_to(target)
+    else:
+        path.write_text("stale")
+    if empty_stream:
+        (root / "kimi-code.txt").touch()
+    _agent(root).populate_context_post_run(AgentContext())
+    assert not os.path.lexists(path)
+    assert target.read_text() == "unchanged"
+
+
+@pytest.mark.parametrize("during_conversion", [False, True])
+def test_trajectory_write_never_overwrites_symlink_target(
+    tmp_path, monkeypatch, during_conversion
+):
+    root = tmp_path / "logs"
+    root.mkdir()
+    (root / "kimi-code.txt").write_text(_STREAM_JSON)
+    target = tmp_path / "outside"
+    target.write_text("unchanged")
+    path = root / "trajectory.json"
+    if during_conversion:
+
+        def build(*args, **kwargs):
+            path.symlink_to(target)
+            return kct.build_trajectory(*args, **kwargs)
+
+        monkeypatch.setattr(kimi_code, "build_trajectory", build)
+    else:
+        path.symlink_to(target)
+    _agent(root).populate_context_post_run(AgentContext())
+    assert target.read_text() == "unchanged"
+    if not during_conversion:
+        assert not path.is_symlink()
+        assert json.loads(path.read_text())["session_id"] == SESSION_ID
+
+
+def test_malformed_stream_fields_and_deep_json_preserve_valid_records(tmp_path):
+    nested = "[" * 10000 + "]" * 10000
+    rows = [
+        {"role": "meta", "type": "system.version", "version": 123},
+        {"role": "meta", "type": "session.resume_hint", "session_id": ["bad"]},
+        {"role": "assistant", "content": {"text": "bad"}, "tool_calls": {"id": "bad"}},
+        {
+            "role": "assistant",
+            "content": "kept",
+            "tool_calls": [
+                123,
+                {"id": "invalid", "function": ["bad"]},
+                {"id": "valid", "function": {"name": "read", "arguments": nested}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "invalid", "content": ["bad"]},
+        {"role": "tool", "tool_call_id": "valid", "content": "done"},
+    ]
+    (tmp_path / "kimi-code.txt").write_text(
+        nested + "\n" + "\n".join(map(json.dumps, rows))
+    )
+    t = _build(tmp_path)
+    assert t.session_id == t.agent.version == "unknown"
+    first, second = t.steps
+    assert first.message == "" and first.tool_calls is None
+    assert second.message == "kept"
+    assert [(call.function_name, call.arguments) for call in second.tool_calls] == [
+        ("", {}),
+        ("read", {"_raw": nested}),
+    ]
+    (obs,) = second.observation.results
+    assert (obs.source_call_id, obs.content) == ("valid", "done")
+
+
+def test_malformed_wire_fields_do_not_discard_valid_siblings(tmp_path):
+    _journal(
+        tmp_path,
+        {"type": "profile.bind", "profileName": "local", "environmentDisclosure": [1]},
+        {"type": "context.append_message", "message": "bad"},
+        {"type": "context.append_message", "message": {"origin": [1]}},
+        {"type": "context.append_loop_event", "event": "bad"},
+        {"type": "turn.prompt", "input": [1, {"text": [1]}, {"text": "question"}]},
+        _event("step.begin"),
+        {"type": "llm.request", "model": {"id": 1}, "thinkingEffort": [1]},
+        _event("content.part", part=1),
+        _event("content.part", part={"type": "think", "think": [1]}),
+        _event("content.part", part={"type": "text", "text": 123}),
+        _event("content.part", part={"type": "text", "text": "answer"}),
+        {"type": "usage.record", "usage": ["bad"]},
+        {"type": "usage.record", "usage": {"output": 7}},
+        _event("step.end", usage="bad"),
+    )
+    t = _build(tmp_path, model_name="fallback")
+    assert t.agent.extra == {"profile": "local"}
+    prompt, answer = t.steps
+    assert (prompt.message, answer.message) == ("question", "answer")
+    assert answer.reasoning_content is answer.reasoning_effort is None
+    assert answer.model_name == t.agent.model_name == "fallback"
+    assert t.final_metrics.total_completion_tokens == 7
+
+
+@pytest.mark.parametrize(
+    "value,timestamp,duration",
+    [
+        (True, None, None),
+        ("100", None, None),
+        (-1, "1969-12-31T23:59:59.999Z", None),
+        (0, "1970-01-01T00:00:00.000Z", 0),
+        (1.5, "1970-01-01T00:00:00.001Z", None),
+        (float("nan"), None, None),
+        (float("inf"), None, None),
+        (1e300, None, None),
+        (10**400, None, 10**400),
+    ],
+)
+def test_wire_timestamp_and_duration_domains(tmp_path, value, timestamp, duration):
+    _journal(
+        tmp_path,
+        {**_event("step.begin"), "time": value},
+        _event("tool.call", toolCallId="c", name="read"),
+        _event(
+            "tool.result", toolCallId="c", result={"output": "ok", "durationMs": value}
+        ),
+        {"type": "turn.ended", "durationMs": value},
+        {"type": "turn.ended", "durationMs": 5},
+    )
+    t = _build(tmp_path)
+    (step,) = t.steps
+    assert step.timestamp == timestamp
+    assert step.observation.results[0].extra == (
+        {"duration_ms": duration} if duration is not None else None
+    )
+    assert t.final_metrics.extra["total_turn_duration_ms"] == 5 + (duration or 0)
+
+
+@pytest.mark.parametrize(
+    "usage,expected",
+    [
+        (["bad"], None),
+        ({"other": 3}, None),
+        (
+            {
+                "inputOther": True,
+                "inputCacheRead": -1,
+                "inputCacheCreation": "2",
+                "output": 1.5,
+            },
+            None,
+        ),
+        (
+            {
+                "inputOther": -3,
+                "inputCacheRead": 4,
+                "inputCacheCreation": 2,
+                "output": False,
+            },
+            (6, 0, 4, 2),
+        ),
+        (
+            {
+                "inputOther": 2,
+                "inputCacheRead": True,
+                "inputCacheCreation": 2.5,
+                "output": 3,
+            },
+            (2, 3, 0, 0),
+        ),
+        ({"output": 0}, (0, 0, 0, 0)),
+    ],
+)
+def test_step_metrics_and_totals_use_only_nonnegative_integer_counts(
+    tmp_path, usage, expected
+):
+    _journal(tmp_path, _event("step.begin"), _event("step.end", usage=usage))
+    t = _build(tmp_path)
+    m, fm = t.steps[0].metrics, t.final_metrics
+    if expected is None:
+        assert m is None
+        assert (
+            fm.total_prompt_tokens
+            is fm.total_completion_tokens
+            is fm.total_cached_tokens
+            is None
+        )
+        assert "total_cache_creation_input_tokens" not in fm.extra
+    else:
+        prompt, output, read, created = expected
+        assert m.prompt_tokens == fm.total_prompt_tokens == prompt
+        assert m.completion_tokens == fm.total_completion_tokens == output
+        assert m.cached_tokens == (read or None)
+        assert fm.total_cached_tokens == read
+        assert fm.extra["total_cache_creation_input_tokens"] == created
+
+
+@pytest.mark.parametrize(
+    "prices",
+    [(2, -1), (1, float("nan")), (1, float("inf")), (1e308, 1e308)],
+)
+def test_invalid_step_or_total_cost_stamps_no_price(tmp_path, monkeypatch, prices):
+    litellm = pytest.importorskip("litellm")
+    costs = iter(prices)
+    monkeypatch.setattr(litellm, "cost_per_token", lambda **kw: (next(costs), 0))
+    _journal(tmp_path, *[_event("step.end", usage={"output": 1}) for _ in prices])
+    t = _build(tmp_path)
+    assert t.final_metrics.total_cost_usd is None
+    assert "cost_source" not in t.final_metrics.extra
+    assert [s.metrics.cost_usd for s in t.steps] == [None, None]

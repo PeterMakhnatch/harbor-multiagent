@@ -1,4 +1,5 @@
 import json
+import os
 import shlex
 import uuid
 from dataclasses import replace
@@ -370,6 +371,15 @@ npm install --global --prefix "$HOME/.local" {_PACKAGE_NAME}{version_spec}
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        try:
+            if trajectory_path.is_symlink() or trajectory_path.is_file():
+                trajectory_path.unlink()
+        except OSError as exc:
+            self.logger.debug(
+                "Failed to remove stale trajectory %s: %s", trajectory_path, exc
+            )
+
         try:
             trajectory = build_trajectory(
                 self.logs_dir,
@@ -383,11 +393,11 @@ npm install --global --prefix "$HOME/.local" {_PACKAGE_NAME}{version_spec}
         if trajectory is None:
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(trajectory_path, flags, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(format_trajectory_json(trajectory.to_json_dict()))
         except OSError as exc:
             self.logger.debug(
                 f"Failed to write trajectory file {trajectory_path}: {exc}"
