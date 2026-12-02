@@ -2,9 +2,13 @@
 
 import copy
 import json
+import os
 import re
 import shlex
-from pathlib import PurePosixPath
+import stat
+import sys
+import tempfile
+from pathlib import Path, PurePosixPath
 from typing import Any, override
 
 import semver
@@ -25,7 +29,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
 from harbor.models.bridge import BridgeKind
-from harbor.models.trajectories import Trajectory
+from harbor.models.trajectories import FinalMetrics, Metrics, Trajectory
 from harbor.utils.trajectory_utils import format_trajectory_json
 
 _VERSION = r"2\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
@@ -37,6 +41,110 @@ _NATIVE_PACKAGES = {
     "@ai-sdk/anthropic": "@opencode/ai/providers/anthropic",
     "@ai-sdk/openai-compatible": "@opencode/ai/providers/openai-compatible",
 }
+
+
+def _token_count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _cost(value: Any) -> float | None:
+    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
+        return float(value)
+    return None
+
+
+def _add_observed[T: (int, float)](left: T | None, right: T | None) -> T | None:
+    if left is None:
+        return right
+    return left if right is None else left + right
+
+
+def _finish_metrics(part: Any) -> Metrics | None:
+    if not isinstance(part, dict):
+        return None
+    tokens = part.get("tokens")
+    tokens = tokens if isinstance(tokens, dict) else {}
+    cache = tokens.get("cache")
+    cache = cache if isinstance(cache, dict) else {}
+    input_tokens = _token_count(tokens.get("input"))
+    output_tokens = _token_count(tokens.get("output"))
+    cache_read = _token_count(cache.get("read"))
+    extra = {
+        key: count
+        for key, raw in (
+            ("reasoning_tokens", tokens.get("reasoning")),
+            ("cache_write_tokens", cache.get("write")),
+        )
+        if (count := _token_count(raw)) is not None
+    }
+    cost = _cost(part.get("cost"))
+    prompt = _add_observed(input_tokens, cache_read)
+    if prompt is None and output_tokens is None and cost is None and not extra:
+        return None
+    return Metrics(
+        prompt_tokens=prompt,
+        completion_tokens=output_tokens,
+        cached_tokens=cache_read,
+        cost_usd=cost,
+        extra=extra or None,
+    )
+
+
+def _open_output(logs_dir: Path, filename: str) -> int:
+    root = logs_dir.resolve(strict=True)
+    path = (root / filename).resolve(strict=True)
+    relative = path.relative_to(root)
+    if not path.is_file():
+        raise OSError("OpenCode output is not a regular file")
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        descriptor = os.open(path, os.O_RDONLY | os.O_BINARY)
+        try:
+            # Windows has no openat. Check the kernel's path for the opened handle.
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(descriptor))
+            buffer = ctypes.create_unicode_buffer(32768)
+            size = ctypes.windll.kernel32.GetFinalPathNameByHandleW(
+                handle, buffer, len(buffer), 0
+            )
+            if not 0 < size < len(buffer):
+                raise OSError("Could not locate opened OpenCode output")
+            name = buffer.value.removeprefix("\\\\?\\")
+            if name.startswith("UNC\\"):
+                name = "\\\\" + name[4:]
+            if not (
+                Path(name).is_relative_to(root)
+                or Path(buffer.value).is_relative_to(root)
+            ):
+                raise OSError("OpenCode output is outside the logs directory")
+            return descriptor
+        except BaseException:
+            os.close(descriptor)
+            raise
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    dir_fd = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        for component in relative.parts[:-1]:
+            child = os.open(component, flags | os.O_DIRECTORY, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = child
+        return os.open(relative.name, flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    temp = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=path.parent, delete=False
+    )
+    try:
+        with temp:
+            temp.write(content)
+        os.replace(temp.name, path)
+    except BaseException:
+        Path(temp.name).unlink(missing_ok=True)
+        raise
 
 
 def _connection_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -426,21 +534,44 @@ class OpenCodeV2(OpenCode):
 
     @override
     def _parse_stdout(self) -> list[dict[str, Any]]:
-        return [event for event in super()._parse_stdout() if isinstance(event, dict)]
+        events: list[dict[str, Any]] = []
+        try:
+            fd = _open_output(self.logs_dir, self._OUTPUT_FILENAME)
+            with os.fdopen(fd, encoding="utf-8", errors="replace") as output:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return []
+                for line in output:
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(event, dict):
+                        events.append(event)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.logger.debug("Skipping OpenCode output: %s", exc)
+        return events
 
     @override
     def _convert_events_to_trajectory(
         self, events: list[dict[str, Any]]
     ) -> Trajectory | None:
-        # V2 can finish its final text without emitting step_finish. Retain the
-        # observed content, but do not manufacture tokens or a completion reason.
+        # Close unterminated turns without inventing usage. V1 receives empty
+        # finish parts; V2 attaches only independently validated native metrics.
         normalized: list[dict[str, Any]] = []
+        turn_metrics: list[Metrics | None] = []
         active = False
         for event in events:
+            if not isinstance(event, dict):
+                continue
             kind = event.get("type")
+            if kind in ("text", "reasoning", "tool_use") and not isinstance(
+                event.get("part"), dict
+            ):
+                continue
             if kind == "step_start":
                 if active:
                     normalized.append({"type": "step_finish", "part": {}})
+                    turn_metrics.append(None)
                 active = True
             elif kind in ("text", "reasoning", "tool_use") and not active:
                 normalized.append(
@@ -448,29 +579,60 @@ class OpenCodeV2(OpenCode):
                 )
                 active = True
             elif kind == "step_finish":
+                if active:
+                    turn_metrics.append(_finish_metrics(event.get("part")))
                 active = False
+                event = {**event, "part": {}}
             normalized.append(event)
         if active:
             normalized.append({"type": "step_finish", "part": {}})
+            turn_metrics.append(None)
         trajectory = super()._convert_events_to_trajectory(normalized)
-        if trajectory is not None:
-            trajectory.agent.name = self.name()
+        if trajectory is None:
+            return None
+        agent_steps = (step for step in trajectory.steps if step.source == "agent")
+        prompt = completion = cached = cost = None
+        for step, metrics in zip(agent_steps, turn_metrics, strict=True):
+            if metrics is None:
+                continue
+            step.metrics = metrics
+            prompt = _add_observed(prompt, metrics.prompt_tokens)
+            completion = _add_observed(completion, metrics.completion_tokens)
+            cached = _add_observed(cached, metrics.cached_tokens)
+            cost = _add_observed(cost, metrics.cost_usd)
+        trajectory.final_metrics = FinalMetrics(
+            total_steps=len(trajectory.steps),
+            total_prompt_tokens=prompt,
+            total_completion_tokens=completion,
+            total_cached_tokens=cached,
+            total_cost_usd=_cost(cost),
+        )
+        trajectory.agent.name = self.name()
         return trajectory
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
         try:
             trajectory = self._convert_events_to_trajectory(self._parse_stdout())
+            if trajectory is None:
+                return
+            content = format_trajectory_json(trajectory.to_json_dict())
         except Exception:
             self.logger.exception("Failed to convert opencode events to trajectory")
             return
-        if trajectory is None:
+        path = self.logs_dir / "trajectory.json"
+        try:
+            _atomic_write(path, content)
+        except (OSError, UnicodeError) as exc:
+            self.logger.debug(f"Failed to write trajectory file {path}: {exc}")
+
+        if (metrics := trajectory.final_metrics) is None:
             return
-        (self.logs_dir / "trajectory.json").write_text(
-            format_trajectory_json(trajectory.to_json_dict()), encoding="utf-8"
-        )
-        if metrics := trajectory.final_metrics:
-            context.n_input_tokens = metrics.total_prompt_tokens
-            context.n_output_tokens = metrics.total_completion_tokens
-            context.n_cache_tokens = metrics.total_cached_tokens
-            context.cost_usd = metrics.total_cost_usd
+        if (count := _token_count(metrics.total_prompt_tokens)) is not None:
+            context.n_input_tokens = count
+        if (count := _token_count(metrics.total_completion_tokens)) is not None:
+            context.n_output_tokens = count
+        if (count := _token_count(metrics.total_cached_tokens)) is not None:
+            context.n_cache_tokens = count
+        if (cost := _cost(metrics.total_cost_usd)) is not None:
+            context.cost_usd = cost
