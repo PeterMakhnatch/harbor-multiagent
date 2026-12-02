@@ -1,8 +1,17 @@
 import json
 from pathlib import Path
+from typing import Any
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from harbor.viewer.artifacts import (
+    interaction_sources,
+    json_lines,
+    json_object,
+    verifier_output,
+)
 from harbor.viewer.server import create_app
 
 
@@ -136,3 +145,91 @@ def test_interaction_rejects_malformed_bridge_trajectory(tmp_path: Path) -> None
 
     assert response.status_code == 500
     assert "Failed to parse bridge trajectory export" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "session_id",
+    [
+        None,
+        12,
+        [],
+        "",
+        ".",
+        "a..b",
+        "a/b",
+        "a\\b",
+        "a\0b",
+        "a\x1fb",
+        "a\x7fb",
+        "a\x85b",
+    ],
+)
+def test_interaction_rejects_invalid_session_id(session_id: Any) -> None:
+    bridge = {"session": {"state": {"acp_session_id": session_id}}}
+    paths = [f"agent/sessions/projects/example/{session_id}.jsonl"]
+
+    assert interaction_sources(paths, bridge)["target_runtime"] is None
+
+
+@pytest.mark.parametrize("session_id", ["session-01", "résearch.session_01"])
+def test_interaction_accepts_valid_session_id(session_id: str) -> None:
+    bridge = {"session": {"state": {"acp_session_id": session_id}}}
+    path = f"agent/sessions/projects/example/{session_id}.jsonl"
+
+    assert interaction_sources([path], bridge)["target_runtime"] == path
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "+Infinity",
+        "1e9999",
+        "-1E9999",
+        pytest.param("9" * 5000 + "!", id="malformed-large-integer"),
+        pytest.param("[" * 2000, id="malformed-deeply-nested"),
+    ],
+)
+def test_artifact_parsing_rejects_invalid_json(value: str) -> None:
+    text = '{"value":' + value + "}"
+    with pytest.raises(HTTPException) as exc:
+        json_object(text, "artifact")
+    assert exc.value.status_code == 500
+    assert exc.value.detail.startswith("Failed to parse artifact:")
+
+    events, errors = json_lines('{"before":true}\n' + text + '\n{"after":true}')
+    assert events == [{"before": True}, {"after": True}]
+    assert len(errors) == 1
+    assert errors[0]["line_number"] == 2
+    assert errors[0]["error"]
+    assert errors[0]["raw"] == text
+
+    result = verifier_output({"reward.json": text, "reward-details.json": text})
+    assert result["reward"] is None
+    assert result["reward_details"] is None
+
+
+@pytest.mark.parametrize("text", [0, [], {}, b'{"value": 1}'])
+def test_artifact_parsing_rejects_non_text(text: Any) -> None:
+    with pytest.raises(HTTPException) as exc:
+        json_object(text, "artifact")
+    assert exc.value.status_code == 500
+    assert "Expected JSON text" in exc.value.detail
+    assert json_lines(text) == (
+        [],
+        [{"line_number": 1, "error": "Expected JSON text", "raw": ""}],
+    )
+    assert verifier_output({"reward.json": text})["reward"] is None
+
+
+def test_artifact_parsing_preserves_valid_json() -> None:
+    text = '{"values":[1,1.25e2,-3.5,0.0,null,true]}'
+    expected = {"values": [1, 125.0, -3.5, 0.0, None, True]}
+
+    assert json_object(text, "artifact") == expected
+    assert json_object(None, "artifact") is None
+    assert json_lines(text + "\n\nnull\n[]\n") == ([expected, None, []], [])
+    assert json_lines(None) == ([], [])
+    assert verifier_output({"reward.json": text})["reward"] == expected
