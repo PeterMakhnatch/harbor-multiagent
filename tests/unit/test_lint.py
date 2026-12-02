@@ -1271,6 +1271,128 @@ def test_empty_step_instruction(task: Path, content: str):
     assert findings[0].path == str(path)
 
 
+@pytest.fixture
+def seat_task(task, monkeypatch):
+    configure(
+        task,
+        agent={},
+        verifier={},
+        agents={"solver": {}, "helper": {"under_test": False}},
+    )
+    (task / "instruction.md").unlink()
+    (task / "instructions").mkdir()
+    for name in ("solver", "helper"):
+        (task / f"instructions/{name}.md").write_text("Complete your role.\n")
+    model = {
+        "services": {
+            "solver": {
+                "image": IMAGE,
+                "user": "1000",
+                "command": ["sleep", "infinity"],
+            },
+            "helper": {"image": IMAGE, "command": ["sleep", "infinity"]},
+            "main": {"user": "root"},
+        }
+    }
+    (task / "environment/docker-compose.yaml").write_text(json.dumps(model))
+    (task / "tests/docker-compose.yaml").write_text(
+        json.dumps(
+            {
+                "services": {
+                    "solver": {"image": IMAGE, "user": "root"},
+                    "helper": {"image": IMAGE},
+                }
+            }
+        )
+    )
+    loader = Mock(side_effect=lambda path, **_: json.loads(path.read_text()))
+    monkeypatch.setattr("harbor.lint.compose._load_compose", loader)
+    return task, model, loader
+
+
+def test_clean_seat_task(seat_task):
+    task, _, _ = seat_task
+    assert lint_task(task) == []
+
+
+@pytest.mark.parametrize("content", [None, "", " \n\t", "# canary: secret\n\n"])
+def test_seat_instruction_required(seat_task, content):
+    task, _, _ = seat_task
+    (task / "instruction.md").write_text("Not a seat instruction.")
+    path = task / "instructions/helper.md"
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content)
+    assert [(f.rule, f.path) for f in lint_task(task)] == [
+        ("invalid-task-files", str(path))
+    ]
+
+
+def test_seat_instruction_containment(seat_task):
+    task, _, _ = seat_task
+    path = task / "instructions/helper.md"
+    path.unlink()
+    path.symlink_to(Path(__file__).resolve())
+    findings = lint_task(task)
+    assert {(f.rule, f.path) for f in findings} == {("invalid-task-files", str(path))}
+
+
+@pytest.mark.parametrize("missing_file", [True, False])
+def test_seat_service_required(seat_task, missing_file):
+    task, model, _ = seat_task
+    path = task / "environment/docker-compose.yaml"
+    if missing_file:
+        path.unlink()
+    else:
+        del model["services"]["helper"]
+        path.write_text(json.dumps(model))
+    rule = "invalid-task-files" if missing_file else "invalid-task-config"
+    assert [(f.rule, f.path) for f in lint_task(task)] == [(rule, str(path))]
+
+
+@pytest.mark.parametrize("user", ["root", "root:root", 0, "0:worker", "1000:0", None])
+def test_seat_user_rule(seat_task, user):
+    task, model, loader = seat_task
+    path = task / "environment/docker-compose.yaml"
+    if user is not None:
+        model["services"]["helper"]["user"] = user
+        path.write_text(json.dumps(model))
+    findings = lint_task(task, selected_rules={LintRule.ROOT_AGENT})
+    assert [(f.rule, f.path) for f in findings] == (
+        [("root-agent", str(path))]
+        if user in ("root", "root:root", 0, "0:worker")
+        else []
+    )
+    loader.assert_called_once_with(path, task_env={})
+
+
+def test_seat_task_rejects_separate_verifier(seat_task):
+    task, _, _ = seat_task
+    configure(task, agent={}, agents={"solver": {}, "helper": {}})
+    assert rules(task) == {"invalid-task-config"}
+
+
+def test_seat_task_still_requires_verifier_script(seat_task):
+    task, _, _ = seat_task
+    path = task / "tests/test.sh"
+    path.unlink()
+    assert [(f.rule, f.path) for f in lint_task(task)] == [
+        ("invalid-task-files", str(path))
+    ]
+
+
+def test_single_agent_root_selection_skips_compose(task, monkeypatch):
+    configure(task, agent={})
+    (task / "environment/docker-compose.yaml").write_text("services: {}")
+    loader = Mock(side_effect=AssertionError("Unexpected Compose load"))
+    monkeypatch.setattr("harbor.lint.compose._load_compose", loader)
+    assert [f.rule for f in lint_task(task, selected_rules={LintRule.ROOT_AGENT})] == [
+        "root-agent"
+    ]
+    loader.assert_not_called()
+
+
 def test_step_without_any_verifier_script(task: Path):
     configure(task, steps=[{"name": "one"}])
     (task / "tests/test.sh").unlink()

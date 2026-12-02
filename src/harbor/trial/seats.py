@@ -307,33 +307,66 @@ class SeatsTrial(SingleStepTrial):
         """Start every seat at once. Play ends when every agent under test has
         ended or the agent timeout ([agent] timeout_sec) runs out; the runs
         still going are then cancelled, as Trial cancels a single agent at its
-        timeout, and their processes in the seat are killed so nothing acts
-        during collection and verification. The containers stay up. A seat's
+        timeout. Every seat's processes are killed so nothing acts during
+        collection and verification. The containers stay up. A seat's
         error is recorded on the seat and does not stop the others; the trial
         then grades by its error policy, as a single-agent trial does."""
         timeout_sec = self._agent_timeout_sec
-        tasks = {
-            seat.name: asyncio.create_task(self._play_seat(seat)) for seat in self.seats
-        }
         try:
-            under_test = [tasks[seat.name] for seat in self.seats if seat.under_test]
-            _, pending = await asyncio.wait(under_test, timeout=timeout_sec)
-            for seat in self.seats:
-                if pending and seat.under_test and not tasks[seat.name].done():
-                    seat.result.exception_info = self._exception_info(
-                        AgentTimeoutError(
-                            f"Agent execution timed out after {timeout_sec} seconds"
-                        )
-                    )
+            async with _seat_tasks() as group:
+                tasks = {
+                    seat.name: group.create_task(self._play_seat(seat))
+                    for seat in self.seats
+                }
+                try:
+                    under_test = [
+                        tasks[seat.name] for seat in self.seats if seat.under_test
+                    ]
+                    _, pending = await asyncio.wait(under_test, timeout=timeout_sec)
+                    for seat in self.seats:
+                        if pending and seat.under_test and not tasks[seat.name].done():
+                            seat.result.exception_info = self._exception_info(
+                                AgentTimeoutError(
+                                    f"Agent execution timed out after {timeout_sec} seconds"
+                                )
+                            )
+                finally:
+                    for seat in self.seats:
+                        if not tasks[seat.name].done():
+                            seat.stopped = True
+                            tasks[seat.name].cancel()
         finally:
-            for seat in self.seats:
-                if not tasks[seat.name].done():
-                    seat.stopped = True
-                    tasks[seat.name].cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
-        for seat in self.seats:
-            if seat.stopped:
+            cleanup_error = await self._kill_seats()
+        if cleanup_error is not None:
+            raise cleanup_error
+
+    async def _kill_seats(self) -> Exception | None:
+        cleanup = asyncio.create_task(self._kill_all_seats())
+        cancellation: asyncio.CancelledError | None = None
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+        if cancellation is not None:
+            raise cancellation
+        return cleanup.result()
+
+    async def _kill_all_seats(self) -> Exception | None:
+        async def kill(seat: Seat) -> Exception | None:
+            try:
                 await seat.environment.kill_exec_processes()
+            except Exception as exc:
+                seat.logger.error("Seat process cleanup failed: %s", exc, exc_info=True)
+                return exc
+            return None
+
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(kill(seat)) for seat in self.seats]
+        for task in tasks:
+            if (error := task.result()) is not None:
+                return error
+        return None
 
     async def _play_seat(self, seat: Seat) -> None:
         """Mirrors Trial._run_agent_phase for one seat, without a timeout of

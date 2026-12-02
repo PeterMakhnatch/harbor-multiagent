@@ -159,6 +159,7 @@ def lint_compose(
     *,
     task_root: Path | None = None,
     task_env: dict[str, str] | None = None,
+    seat_names: tuple[str, ...] = (),
 ) -> list[LintFinding]:
     """Check Compose's normalized model without starting containers."""
     path = path.absolute()
@@ -181,6 +182,21 @@ def lint_compose(
         findings.append(
             LintFinding(rule=rule, path=str(path), message=f"{field}: {message}")
         )
+
+    services = data.get("services", {})
+    for name in seat_names:
+        if name not in services:
+            emit(
+                LintRule.INVALID_TASK_CONFIG,
+                f"services.{name}",
+                "Configured seat requires a service in the agent environment Compose file.",
+            )
+        elif str(services[name].get("user", "")).split(":")[0] in ("0", "root"):
+            emit(
+                LintRule.ROOT_AGENT,
+                f"services.{name}.user",
+                "Seat user is root; configure a non-root user.",
+            )
 
     def bind(source: str, field: str, read_only: bool = False) -> None:
         if read_only is False:
@@ -256,10 +272,10 @@ def lint_compose(
             local_binds[name] = (source, bool(access) and access[-1] == "ro")
     built_images = {
         service["image"]
-        for service in data.get("services", {}).values()
+        for service in services.values()
         if service.get("build") and service.get("image")
     }
-    for name, service in data.get("services", {}).items():
+    for name, service in services.items():
         field = f"services.{name}"
         image = service.get("image")
         if (

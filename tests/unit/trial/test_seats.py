@@ -154,6 +154,11 @@ async def compose(command: list[str], **_: Any) -> ExecResult:
         return ExecResult(stdout="", return_code=0)
     if command[-1] == "exec bash -c 'id -u'":
         return ExecResult(stdout="1000\n", return_code=0)
+    if "/proc/" in command[-1]:
+        service, _ = _service_and_user(command)
+        note("kill-start", service)
+        await asyncio.sleep(0)
+        note("kill-end", service)
     return ExecResult(stdout="", return_code=0)
 
 
@@ -179,6 +184,17 @@ def _verified(trial: SeatsTrial) -> bool:
 
 def _seat_results(result) -> dict[str, Any]:
     return {seat.seat: seat for seat in result.seat_results or []}
+
+
+def _assert_kill_barrier(trial: SeatsTrial) -> None:
+    first_download = min(
+        index("compose", "cp", f"{seat.name}:/logs/agent/.", str(seat.paths.agent_dir))
+        for seat in trial.seats
+    )
+    for seat in trial.seats:
+        assert EVENTS.count(("kill-end", seat.name)) == 1
+        assert index("kill-start", seat.name) < index("kill-end", seat.name)
+        assert index("kill-end", seat.name) < first_download
 
 
 async def test_trial_create_routes_seat_tasks(tmp_path: Path):
@@ -265,19 +281,15 @@ async def test_seat_trajectory_sync_wraps_play_and_finishes_before_collection(
         await run
 
     assert not active
+    _assert_kill_barrier(trial)
+    first_kill = min(index("kill-start", seat.name) for seat in trial.seats)
     for seat in trial.seats:
         assert (
             index("sync-start", seat.name)
             < index("run", seat.name, seat.instruction)
             < index("sync-stop", seat.name)
         )
-        download = (
-            "compose",
-            "cp",
-            f"{seat.name}:/logs/agent/.",
-            str(seat.paths.agent_dir),
-        )
-        assert index("sync-stop", seat.name) < index(*download)
+        assert index("sync-stop", seat.name) < first_kill
 
 
 async def test_regrade_refuses_seat_tasks(tmp_path: Path):
@@ -565,27 +577,89 @@ async def test_override_error_policy_reaches_every_seat_error(tmp_path: Path):
     assert not _verified(trial)
 
 
-async def test_stopped_seats_have_their_processes_killed_before_collection(
-    tmp_path: Path,
+@pytest.mark.parametrize("hold_lee", [False, True])
+async def test_all_seats_have_their_processes_killed_before_collection(
+    tmp_path: Path, hold_lee: bool
 ):
     trial = await _seats_trial(
         _config(
             _task_dir(tmp_path),
             _participant("maya"),
-            _participant("raj"),
-            _participant("lee", hold=True),
+            _participant("raj", hold=True),
+            _participant("lee", hold=hold_lee),
         )
     )
 
-    result = await trial.run()
+    run = asyncio.create_task(trial.run())
+    await seen("run", "lee", "You are lee.")
+    if not hold_lee:
+        await seen("ended", "lee")
+    RELEASE["raj"].set()
+    result = await run
 
     assert result.exception_info is None
     kills = [e for e in EVENTS if e[:2] == ("compose", "exec") and "/proc/" in e[-1]]
-    assert [_service_and_user(list(e[1:])) for e in kills] == [("lee", "root")]
-    lee = trial.seats[2]
-    download = ("compose", "cp", "lee:/logs/agent/.", str(lee.paths.agent_dir))
-    assert index("stopped", "lee") < index(*kills[0]) < index(*download)
-    assert index(*download) < index("verify")
+    assert sorted(_service_and_user(list(e[1:])) for e in kills) == [
+        ("lee", "root"),
+        ("maya", "root"),
+        ("raj", "root"),
+    ]
+    _assert_kill_barrier(trial)
+    ending = "stopped" if hold_lee else "ended"
+    assert index(ending, "lee") < min(index(*kill) for kill in kills)
+    assert max(index("kill-end", seat.name) for seat in trial.seats) < index("verify")
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_kill_error_joins_other_cleanups_and_preserves_agent_errors(
+    tmp_path: Path, cancel: bool
+):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya", fail="exit"),
+            _participant("raj"),
+            _participant("lee", hold=True),
+            override_error_policy={"RuntimeError": {"should_grade": True}},
+        )
+    )
+
+    async def failing_compose(command, **kwargs):
+        if command[0] == "exec" and "/proc/" in command[-1]:
+            service, _ = _service_and_user(command)
+            if service == "raj":
+                note("kill-start", service)
+                await RELEASE["kill"].wait()
+                note("kill-end", service)
+                return ExecResult(stdout="", return_code=0)
+            if service == "maya":
+                await compose(command, **kwargs)
+                return ExecResult(stdout="cleanup failed", return_code=1)
+        return await compose(command, **kwargs)
+
+    trial.agent_environment._run_docker_compose_command.side_effect = failing_compose
+    run = asyncio.create_task(trial.run())
+    await asyncio.wait_for(seen("kill-end", "maya"), timeout=2)
+    if cancel:
+        run.cancel()
+        await asyncio.sleep(0)
+    RELEASE["kill"].set()
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        await run
+
+    _assert_kill_barrier(trial)
+    info = trial.result.exception_info
+    assert info is not None
+    assert info.exception_type == ("CancelledError" if cancel else "RuntimeError")
+    if not cancel:
+        assert "cleanup failed" in info.exception_message
+    seats = _seat_results(trial.result)
+    assert seats["maya"].exception_info.exception_type == "NonZeroAgentExitCodeError"
+    assert seats["raj"].agent_result.cost_usd == 0.5
+    assert not _verified(trial)
 
 
 async def test_an_error_while_stopping_a_seat_does_not_fail_the_trial(
@@ -677,6 +751,7 @@ async def test_any_setup_failure_fails_the_trial_before_play(tmp_path: Path):
     assert raj is not None and raj.exception_type == "AgentSetupTimeoutError"
     assert not any(e[0] == "run" for e in EVENTS)
     assert {e[1] for e in EVENTS if e[0] == "setup"} == {"maya", "raj", "lee"}
+    assert not any(e[0] == "kill-start" for e in EVENTS)
 
 
 async def test_seats_are_set_up_once_compose_reports_them_ready(tmp_path: Path):
