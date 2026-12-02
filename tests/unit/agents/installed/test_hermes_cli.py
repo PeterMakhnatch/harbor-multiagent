@@ -408,6 +408,102 @@ class TestHermesAtifConversion:
         for i, step in enumerate(trajectory.steps):
             assert step.step_id == i + 1
 
+    def test_keeps_valid_messages_and_text_parts(self, temp_dir):
+        parts = [
+            None,
+            1,
+            {"type": "text", "text": None},
+            {"type": "image", "text": "skip"},
+        ]
+        parts.extend({"type": "text", "text": word} for word in ("two", "parts"))
+        records = [
+            None,
+            17,
+            [],
+            {"messages": None},
+            {"messages": {"role": "user"}},
+            {"messages": [None, "bad", {"role": "user", "content": parts}]},
+            {"role": "assistant", "content": parts, "tool_calls": {"id": "invalid"}},
+            {"role": "assistant", "tool_calls": [None, 2]},
+        ]
+        agent = Hermes(logs_dir=temp_dir, model_name="anthropic/claude-sonnet-4-6")
+        jsonl = "bad json\n" + "\n".join(map(json.dumps, records))
+        trajectory = agent._convert_hermes_session_to_atif(jsonl, "session")
+        assert [(step.source, step.message) for step in trajectory.steps] == [
+            ("user", "two parts"),
+            ("agent", "two parts"),
+        ]
+        assert trajectory.steps[-1].tool_calls is None
+
+    @pytest.mark.parametrize(
+        ("arguments", "expected"),
+        [
+            (None, {}),
+            ("", {}),
+            ("{bad", {"raw": "{bad"}),
+            ("null", {"value": None}),
+            ("[1]", {"value": [1]}),
+            (False, {"value": False}),
+            ([], {"value": []}),
+            ({"key": 3}, {"key": 3}),
+        ],
+    )
+    def test_normalizes_tool_arguments(self, temp_dir, arguments, expected):
+        agent = Hermes(logs_dir=temp_dir, model_name="anthropic/claude-sonnet-4-6")
+        call = {"id": "call", "function": {"name": "tool", "arguments": arguments}}
+        message = {"role": "assistant", "tool_calls": [call]}
+        trajectory = agent._convert_hermes_session_to_atif(json.dumps(message), "s")
+        assert trajectory.steps[0].tool_calls[0].arguments == expected
+
+    def test_normalizes_tool_calls_and_observations(self, temp_dir):
+        agent = Hermes(logs_dir=temp_dir, model_name="anthropic/claude-sonnet-4-6")
+        calls = [
+            None,
+            {"id": 3, "function": None},
+            {"function": []},
+            {"id": "known", "function": {"name": 4}},
+        ]
+        messages = [
+            {"role": "assistant", "tool_calls": calls},
+            None,
+            {"role": "tool", "tool_call_id": 3, "content": {"ok": False}},
+            {"role": "tool", "tool_call_id": "", "content": 0},
+            {
+                "role": "tool",
+                "tool_call_id": "known",
+                "content": [
+                    None,
+                    {"type": "text", "text": 3},
+                    {"type": "text", "text": "result"},
+                ],
+            },
+        ]
+        trajectory = agent._convert_hermes_session_to_atif(
+            json.dumps({"messages": messages}), "s"
+        )
+        step = trajectory.steps[0]
+        assert [call.function_name for call in step.tool_calls] == ["unknown"] * 3
+        first, second, known = step.tool_calls
+        assert first.tool_call_id and second.tool_call_id
+        assert first.tool_call_id != second.tool_call_id
+        assert known.tool_call_id == "known"
+        assert [(r.source_call_id, r.content) for r in step.observation.results] == [
+            (None, '{"ok": false}'),
+            (None, "0"),
+            ("known", "result"),
+        ]
+
+    @pytest.mark.parametrize("bad", [None, True, False, -1, 2.5, "3"])
+    def test_ignores_invalid_usage(self, temp_dir, bad):
+        agent = Hermes(logs_dir=temp_dir, model_name="anthropic/claude-sonnet-4-6")
+        usages = [None, ["bad"], {"prompt_tokens": bad, "completion_tokens": bad}]
+        messages = [{"role": "assistant", "content": "ok", "usage": u} for u in usages]
+        trajectory = agent._convert_hermes_session_to_atif(
+            json.dumps({"messages": messages}), "s"
+        )
+        assert trajectory.final_metrics.total_prompt_tokens is None
+        assert trajectory.final_metrics.total_completion_tokens is None
+
 
 class TestHermesPopulateContext:
     """Test populate_context_post_run."""
@@ -440,8 +536,109 @@ class TestHermesPopulateContext:
     def test_no_session_file_no_trajectory(self, temp_dir):
         agent = Hermes(logs_dir=temp_dir, model_name="anthropic/claude-sonnet-4-6")
         context = AgentContext()
+        (temp_dir / "trajectory.json").write_text("stale")
         agent.populate_context_post_run(context)
         assert not (temp_dir / "trajectory.json").exists()
+
+    @pytest.mark.parametrize("target", ["outside", "dangling", "directory"])
+    def test_rejects_unsafe_session_and_removes_stale_trajectory(
+        self, tmp_path, target
+    ):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        session = logs / "hermes-session.jsonl"
+        if target == "directory":
+            session.mkdir()
+        else:
+            other = tmp_path / target
+            if target == "outside":
+                other.write_text(TestHermesAtifConversion.SAMPLE_SESSION)
+            session.symlink_to(other)
+        trajectory = logs / "trajectory.json"
+        trajectory.write_text("stale")
+        context = AgentContext()
+        Hermes(logs_dir=logs, model_name="openai/gpt-4").populate_context_post_run(
+            context
+        )
+        assert not trajectory.exists()
+        assert context.n_input_tokens is context.n_output_tokens is None
+
+    def test_reads_contained_symlink_with_invalid_utf8(self, tmp_path):
+        export = tmp_path / "export.jsonl"
+        export.write_bytes(b'{"role":"user","content":"hi \xff"}')
+        (tmp_path / "hermes-session.jsonl").symlink_to(export)
+        agent = Hermes(logs_dir=tmp_path, model_name="openai/gpt-4")
+        agent.populate_context_post_run(AgentContext())
+        trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+        assert trajectory["steps"][0]["message"] == "hi \ufffd"
+
+    def test_does_not_overwrite_stale_trajectory_symlink_target(self, tmp_path):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        target = tmp_path / "previous.json"
+        target.write_text("previous trajectory")
+        trajectory = logs / "trajectory.json"
+        trajectory.symlink_to(target)
+        (logs / "hermes-session.jsonl").write_text(
+            TestHermesAtifConversion.SAMPLE_SESSION
+        )
+        Hermes(logs_dir=logs, model_name="openai/gpt-4").populate_context_post_run(
+            AgentContext()
+        )
+        assert target.read_text() == "previous trajectory"
+        assert (
+            json.loads(trajectory.read_text())["final_metrics"]["total_prompt_tokens"]
+            == 100
+        )
+
+    def test_stops_if_stale_trajectory_cannot_be_removed(self, tmp_path):
+        trajectory = tmp_path / "trajectory.json"
+        trajectory.mkdir()
+        (tmp_path / "hermes-session.jsonl").write_text(
+            TestHermesAtifConversion.SAMPLE_SESSION
+        )
+        context = AgentContext()
+        Hermes(logs_dir=tmp_path, model_name="openai/gpt-4").populate_context_post_run(
+            context
+        )
+        assert trajectory.is_dir()
+        assert context.n_input_tokens is context.n_output_tokens is None
+
+    def test_read_error_removes_stale_trajectory(self, tmp_path, monkeypatch):
+        from pathlib import Path
+
+        def denied(*args, **kwargs):
+            raise PermissionError
+
+        (tmp_path / "hermes-session.jsonl").write_text(
+            TestHermesAtifConversion.SAMPLE_SESSION
+        )
+        trajectory = tmp_path / "trajectory.json"
+        trajectory.write_text("stale")
+        agent = Hermes(logs_dir=tmp_path, model_name="openai/gpt-4")
+        monkeypatch.setattr(Path, "read_text", denied)
+        agent.populate_context_post_run(AgentContext())
+        assert not trajectory.exists()
+
+    def test_resume_keeps_last_known_count_for_each_direction(self, tmp_path):
+        agent = Hermes(logs_dir=tmp_path, model_name="openai/gpt-4")
+        session = tmp_path / "hermes-session.jsonl"
+
+        def report(usage, session_id="same"):
+            message = {"role": "assistant", "content": "ok", "usage": usage}
+            session.write_text(json.dumps({"id": session_id, "messages": [message]}))
+            context = AgentContext()
+            agent.populate_context_post_run(context)
+            return context.n_input_tokens, context.n_output_tokens
+
+        assert report({"completion_tokens": 0}) == (None, 0)
+        agent._last_run_was_resume = True
+        assert report({"prompt_tokens": 10, "completion_tokens": 5}) == (10, 5)
+        assert report({}) == (None, None)
+        assert report({"prompt_tokens": 10}) == (0, None)
+        assert report({"completion_tokens": 9}) == (None, 4)
+        assert report({"prompt_tokens": 12, "completion_tokens": 9}) == (2, 0)
+        assert report({"prompt_tokens": 20}, "new") == (20, None)
 
     def test_resumed_context_reports_only_incremental_tokens(self, temp_dir):
         first_turn = {
