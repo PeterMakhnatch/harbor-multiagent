@@ -6,10 +6,14 @@ Feature capabilities (``EnvironmentCapabilities``) are exposed via
 via ``resource_capabilities()`` and used for job preflight and trial validation.
 """
 
-from pydantic import BaseModel
+from typing import Self
+
+from pydantic import BaseModel, ConfigDict, model_validator
 
 
 class EnvironmentCapabilities(BaseModel):
+    model_config = ConfigDict(strict=True, hide_input_in_errors=True)
+
     stream: bool = False
     """Whether the environment supports SSH execution and TCP forwarding for stream mode."""
 
@@ -68,8 +72,32 @@ class EnvironmentCapabilities(BaseModel):
     collection and verifier collect hooks rely on.
     """
 
+    @model_validator(mode="after")
+    def validate_network_allowlist(self) -> Self:
+        if (
+            "network_allowlist" in self.model_fields_set
+            and not self.network_allowlist
+            and any(
+                (
+                    self.network_allowlist_hostnames,
+                    self.network_allowlist_wildcard_hostnames,
+                    self.network_allowlist_ipv4_addresses,
+                    self.network_allowlist_ipv6_addresses,
+                    self.network_allowlist_ipv4_cidrs,
+                    self.network_allowlist_ipv6_cidrs,
+                )
+            )
+        ):
+            raise ValueError(
+                "network_allowlist entry capabilities cannot be enabled when "
+                "network_allowlist is explicitly disabled"
+            )
+        return self
+
 
 class EnvironmentResourceCapabilities(BaseModel):
+    model_config = ConfigDict(strict=True, hide_input_in_errors=True)
+
     cpu_limit: bool = False
     """Whether CPU resources can be applied as a hard ceiling."""
 
