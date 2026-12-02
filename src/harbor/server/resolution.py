@@ -3,6 +3,8 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
+
 from harbor.agents.agent_auth_resolution import resolve_agent_model_connection
 from harbor.agents.factory import AgentFactory
 from harbor.environments.factory import EnvironmentFactory
@@ -15,8 +17,25 @@ from harbor.models.task.task import Task
 from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
 from harbor.server.models import APIError
 
+_RELAY_URL = TypeAdapter(AnyHttpUrl)
+
 
 def relay_agent_config(config: AgentConfig, base_url: str, token: str) -> AgentConfig:
+    if not isinstance(base_url, str) or any(
+        c.isspace() or ord(c) < 32 or ord(c) == 127 for c in base_url
+    ):
+        raise ValueError("Relay base_url must be a URL without whitespace or controls.")
+    try:
+        url = _RELAY_URL.validate_python(base_url, strict=True)
+    except ValidationError:
+        raise ValueError("Relay base_url must be a valid HTTP(S) URL.") from None
+    if not url.host or url.query is not None or url.fragment is not None:
+        raise ValueError("Relay base_url requires a hostname and no query or fragment.")
+    if not isinstance(token, str) or not token or any(c in token for c in "\r\n\0"):
+        raise ValueError(
+            "Relay token must be a non-empty string without CR, LF, or NUL."
+        )
+
     key_name = "HARBOR_MODEL_API_KEY"
     config = config.model_copy(
         update={
@@ -67,6 +86,12 @@ def locked_task(lock: TrialLock) -> TaskConfig:
     )
 
 
+def _validate_agent_concurrency(agent: AgentConfig) -> None:
+    limit = agent.n_concurrent
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise APIError("BadRequest", "Agent n_concurrent must be a positive integer.")
+
+
 async def validate_trials(
     configs: list[TrialConfig],
     locks: list[TrialLock],
@@ -74,6 +99,10 @@ async def validate_trials(
     skip_credential_checks: bool = False,
     relay_inference: bool = False,
 ) -> None:
+    for config in configs:
+        _validate_agent_concurrency(config.agent)
+        if config.user_agent is not None:
+            _validate_agent_concurrency(config.user_agent)
     downloads = await JobPlan.cache_tasks([config.task for config in configs])
     limits: dict[str, int] = {}
     for config, lock in zip(configs, locks, strict=True):
@@ -133,6 +162,37 @@ async def resolve_config(
             "BadRequest",
             "Source jobs and custom job metrics are outside this MVP.",
         )
+    if not config.agents or type(config.n_attempts) is not int or config.n_attempts < 1:
+        raise APIError(
+            "BadRequest", "A job requires agents and a positive integer n_attempts."
+        )
+    if type(config.n_concurrent_trials) is not int or config.n_concurrent_trials < 1:
+        raise APIError("BadRequest", "n_concurrent_trials must be a positive integer.")
+    retry = config.retry
+    waits = (retry.min_wait_sec, retry.max_wait_sec, retry.wait_multiplier)
+    if any(
+        type(value) is bool or not math.isfinite(value) or value < 0 for value in waits
+    ):
+        raise APIError(
+            "BadRequest",
+            "Retry delays and multiplier must be finite and nonnegative numbers.",
+        )
+    if retry.min_wait_sec > retry.max_wait_sec:
+        raise APIError("BadRequest", "min_wait_sec must not exceed max_wait_sec.")
+    if type(retry.max_retries) is not int or retry.max_retries < 0:
+        raise APIError("BadRequest", "max_retries must be a nonnegative integer.")
+    for agent in config.agents:
+        _validate_agent_concurrency(agent)
+        if (
+            agent.n_concurrent is not None
+            and agent.n_concurrent > config.n_concurrent_trials
+        ):
+            raise APIError(
+                "BadRequest",
+                "Agent concurrency must be positive and not exceed job concurrency.",
+            )
+    if config.user_agent is not None:
+        _validate_agent_concurrency(config.user_agent)
     # Files are owned by the runtime, never by a caller-supplied output path.
     plan_config = config.model_copy(deep=True)
     plan_config.jobs_dir = Path("jobs")
@@ -149,31 +209,8 @@ async def resolve_config(
         trial.task = locked_task(trial_lock)
     if lock.schema_version != 3:
         raise APIError("BadRequest", "JobLock schema_version must be 3.")
-    if lock.n_concurrent_trials < 1 or not trials:
-        raise APIError(
-            "BadRequest", "A job requires rollouts and positive concurrency."
-        )
-    waits = (
-        lock.retry.min_wait_sec,
-        lock.retry.max_wait_sec,
-        lock.retry.wait_multiplier,
-    )
-    if any(not math.isfinite(value) or value < 0 for value in waits):
-        raise APIError(
-            "BadRequest",
-            "Retry delays and multiplier must be finite and nonnegative.",
-        )
-    if lock.retry.max_retries < 0:
-        raise APIError("BadRequest", "max_retries must be nonnegative.")
-    if any(
-        trial.agent.n_concurrent is not None
-        and not 1 <= trial.agent.n_concurrent <= lock.n_concurrent_trials
-        for trial in trials
-    ):
-        raise APIError(
-            "BadRequest",
-            "Agent concurrency must be positive and not exceed job concurrency.",
-        )
+    if not trials:
+        raise APIError("BadRequest", "A job requires rollouts.")
     await validate_trials(
         trials,
         lock.trials,

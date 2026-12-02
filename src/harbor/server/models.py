@@ -15,7 +15,7 @@ from pydantic import (
 )
 
 from harbor.db.types import PublicJobVisibility
-from harbor.models.job.config import JobConfig
+from harbor.models.job.config import JobConfig, migrate_legacy_job_config
 from harbor.models.job.lock import TaskLock, TrialLock
 from harbor.models.trial.result import ExceptionInfo, TrialResult
 from harbor.server import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
@@ -197,9 +197,33 @@ class UploadJobResponse(ReadModel):
     job_id: UUID
 
 
+def _check_agent_concurrency_type(agent: Any) -> None:
+    if isinstance(agent, dict) and type(agent.get("n_concurrent")) is bool:
+        raise ValueError("n_concurrent must not be a boolean.")
+
+
 def supported_job(value: Any) -> Any:
-    if isinstance(value, dict) and "trials" in value:
+    if not isinstance(value, dict):
+        return value
+    if "trials" in value:
         raise ValueError("Explicit JobConfig.trials is not supported yet.")
+    if "orchestrator" in value:
+        value = migrate_legacy_job_config(value)
+    # Check the wire types before JobConfig coerces booleans to numbers.
+    if "n_attempts" in value and type(value["n_attempts"]) is not int:
+        raise ValueError("n_attempts must be an integer.")
+    if type(value.get("n_concurrent_trials")) is bool:
+        raise ValueError("n_concurrent_trials must not be a boolean.")
+    agents = value.get("agents")
+    if isinstance(agents, list):
+        for agent in agents:
+            _check_agent_concurrency_type(agent)
+    _check_agent_concurrency_type(value.get("user_agent"))
+    retry = value.get("retry")
+    if isinstance(retry, dict):
+        for name in ("max_retries", "min_wait_sec", "max_wait_sec", "wait_multiplier"):
+            if type(retry.get(name)) is bool:
+                raise ValueError(f"{name} must not be a boolean.")
     return value
 
 
