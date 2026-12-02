@@ -1,15 +1,24 @@
 import json
+from contextlib import suppress
 from dataclasses import replace
 import math
 import re
 import shlex
+import sys
 import uuid
 from pathlib import Path
-from collections.abc import Iterator
-from typing import Annotated, Any, Literal, override
+from collections.abc import Iterable, Iterator
+from typing import Annotated, Any, Literal, TypeGuard, override
 
 import toml
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    TypeAdapter,
+    ValidationError,
+)
 
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import (
@@ -115,7 +124,7 @@ GrokChatMessage = TypeAdapter(
 
 def _iter_lines(path: Path) -> Iterator[str]:
     """Yield a text file's lines without loading the whole file."""
-    with path.open(errors="replace") as f:
+    with path.open(encoding="utf-8", errors="replace") as f:
         yield from f
 
 
@@ -128,16 +137,24 @@ def _content_to_text(content: GrokContent | None) -> str:
     return "".join(block.text or "" for block in content)
 
 
+def _is_usd_amount(value: object) -> TypeGuard[int | float]:
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and 0 <= value <= sys.float_info.max
+    )
+
+
 class GrokUsage(BaseModel):
     """Token buckets from a grok CLI streaming-json usage payload."""
 
     model_config = ConfigDict(extra="ignore")
 
-    input_tokens: int = Field(default=0, ge=0)
-    output_tokens: int = Field(default=0, ge=0)
-    cache_read_input_tokens: int = Field(default=0, ge=0)
-    cache_creation_input_tokens: int = Field(default=0, ge=0)
-    reasoning_tokens: int = Field(default=0, ge=0)
+    input_tokens: Annotated[StrictInt, Field(ge=0)] = 0
+    output_tokens: Annotated[StrictInt, Field(ge=0)] = 0
+    cache_read_input_tokens: Annotated[StrictInt, Field(ge=0)] = 0
+    cache_creation_input_tokens: Annotated[StrictInt, Field(ge=0)] = 0
+    reasoning_tokens: Annotated[StrictInt, Field(ge=0)] = 0
 
     @property
     def prompt_tokens(self) -> int:
@@ -883,26 +900,44 @@ exit "${{STATUS:-1}}"
             except Exception:
                 self.logger.debug("Failed to copy grok session files", exc_info=True)
 
+    def _is_contained_log_path(self, path: Path, *, directory: bool = False) -> bool:
+        with suppress(OSError, RuntimeError, ValueError):
+            relative = path.relative_to(self.logs_dir)
+            if path.resolve(strict=True) == self.logs_dir.resolve() / relative:
+                return path.is_dir() if directory else path.is_file()
+        return False
+
     def _find_chat_history_path(self) -> Path | None:
         """Locate this run's chat_history.jsonl in the synced session files."""
         sessions_dir = self.logs_dir / "sessions"
-        if not sessions_dir.exists():
+        if not self._is_contained_log_path(sessions_dir, directory=True):
             return None
-        for path in sorted(sessions_dir.rglob("chat_history.jsonl")):
-            if path.parent.name == self._session_id:
-                return path
+        with suppress(OSError, RuntimeError):
+            return min(
+                (
+                    path
+                    for path in sessions_dir.rglob("chat_history.jsonl")
+                    if path.parent.name == self._session_id
+                    and self._is_contained_log_path(path)
+                ),
+                default=None,
+            )
         return None
 
     def _parse_chat_history(self, path: Path) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
-        for line in path.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                messages.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+        if not self._is_contained_log_path(path):
+            return messages
+        try:
+            for line in _iter_lines(path):
+                try:
+                    parsed = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    messages.append(parsed)
+        except (OSError, RuntimeError):
+            return []
         return messages
 
     @staticmethod
@@ -928,9 +963,7 @@ exit "${{STATUS:-1}}"
         reasoning.clear()
         return joined or None
 
-    def _convert_messages_to_trajectory(
-        self, messages: list[dict[str, Any]]
-    ) -> Trajectory:
+    def _convert_messages_to_trajectory(self, messages: Iterable[object]) -> Trajectory:
         """Convert grok chat_history.jsonl messages to an ATIF trajectory."""
         steps: list[Step] = []
         step_id = 1
@@ -938,6 +971,8 @@ exit "${{STATUS:-1}}"
         reasoning: list[str] = []
 
         for message_dict in messages:
+            if not isinstance(message_dict, dict):
+                continue
             try:
                 message = GrokChatMessage.validate_python(message_dict)
             except ValidationError as exc:
@@ -1055,26 +1090,33 @@ exit "${{STATUS:-1}}"
         from the visible per-call records.
         """
         output_path = self.logs_dir / self._OUTPUT_FILENAME
-        if not output_path.exists():
+        if not self._is_contained_log_path(output_path):
+            return [], None, None, True
+        try:
+            return self._parse_usage_lines(_iter_lines(output_path))
+        except (OSError, RuntimeError):
             return [], None, None, True
 
+    def _parse_usage_lines(
+        self, lines: Iterator[str]
+    ) -> tuple[list[GrokUsage], GrokUsage | None, float | None, bool]:
         calls: list[GrokUsage] = []
         total: GrokUsage | None = None
         total_cost_usd: float | None = None
         can_estimate_cost = True
-        for line in _iter_lines(output_path):
+        for line in lines:
             line = line.strip()
             if not line or not line.startswith("{"):
                 continue
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except ValueError:
                 continue
             if not isinstance(event, dict):
                 continue
 
             event_type = event.get("type")
-            if event_type not in {"usage", "end", "error"}:
+            if event_type not in ("usage", "end", "error"):
                 continue
             payload = event.get("usage")
             usage: GrokUsage | None = None
@@ -1108,13 +1150,11 @@ exit "${{STATUS:-1}}"
                     and not isinstance(raw_ticks, bool)
                     and raw_ticks >= 0
                 ):
-                    total_cost_usd = raw_ticks / self._USD_TICKS_PER_DOLLAR
-                elif (
-                    isinstance(raw_cost, int | float)
-                    and not isinstance(raw_cost, bool)
-                    and math.isfinite(raw_cost)
-                    and raw_cost >= 0
-                ):
+                    with suppress(OverflowError):
+                        cost = raw_ticks / self._USD_TICKS_PER_DOLLAR
+                        if math.isfinite(cost):
+                            total_cost_usd = cost
+                elif _is_usd_amount(raw_cost):
                     total_cost_usd = float(raw_cost)
 
         return calls, total, total_cost_usd, can_estimate_cost
@@ -1153,7 +1193,7 @@ exit "${{STATUS:-1}}"
         selected_threshold: int | None = None
         for rate_key, rate in pricing.items():
             match = re.fullmatch(r"input_cost_per_token_above_(\d+)k_tokens", rate_key)
-            if match is None or not isinstance(rate, int | float):
+            if match is None or not _is_usd_amount(rate):
                 continue
             threshold = int(match.group(1)) * 1_000
             if prompt_tokens >= threshold and (
@@ -1173,13 +1213,19 @@ exit "${{STATUS:-1}}"
         import litellm
 
         try:
+            pricing = litellm.model_cost[key]
+            if any(
+                not _is_usd_amount(rate)
+                for name, rate in pricing.items()
+                if rate is not None
+                and ("cost_per_token" in name or "input_token_cost" in name)
+            ):
+                return None
             total = 0.0
             for u in usages:
-                pricing = litellm.model_cost[key]
                 input_rate_key, tier_threshold = self._input_cost_tier(
                     pricing, u.prompt_tokens
                 )
-                boundary_rate = pricing.get(input_rate_key)
                 # LiteLLM switches ``above_*`` tiers after their encoded
                 # boundary, while xAI applies them at the boundary. Trigger the
                 # tier with one synthetic fresh token, then remove its cost.
@@ -1187,7 +1233,6 @@ exit "${{STATUS:-1}}"
                     tier_threshold is not None
                     and u.prompt_tokens == tier_threshold
                     and pricing.get("litellm_provider") == "xai"
-                    and isinstance(boundary_rate, int | float)
                 )
                 priced_prompt_tokens = u.prompt_tokens + int(at_xai_boundary)
                 input_cost, output_cost = litellm.cost_per_token(
@@ -1198,16 +1243,17 @@ exit "${{STATUS:-1}}"
                     cache_creation_input_tokens=u.cache_creation_input_tokens,
                 )
                 if at_xai_boundary:
-                    input_cost -= float(boundary_rate)
+                    input_cost -= pricing[input_rate_key]
                 if (
-                    pricing.get("litellm_provider") == "xai"
+                    u.cache_creation_input_tokens
+                    and pricing.get("litellm_provider") == "xai"
                     and pricing.get("cache_creation_input_token_cost") is None
                 ):
-                    input_cost += u.cache_creation_input_tokens * float(
-                        pricing.get(input_rate_key) or pricing["input_cost_per_token"]
+                    input_cost += (
+                        u.cache_creation_input_tokens * pricing[input_rate_key]
                     )
                 total += input_cost + output_cost
-            return total
+            return total if math.isfinite(total) and total >= 0 else None
         except Exception:
             self.logger.debug(
                 "Failed to calculate cost for model '%s'",
@@ -1218,6 +1264,10 @@ exit "${{STATUS:-1}}"
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        with suppress(OSError):
+            trajectory_path.unlink(missing_ok=True)
+
         # Token usage lives in the CLI's streaming output, not chat_history, so
         # it is available even when trajectory conversion below is skipped.
         usages, terminal_usage, reported_cost, can_estimate_cost = (
@@ -1281,11 +1331,9 @@ exit "${{STATUS:-1}}"
                 fm.extra = {**(fm.extra or {}), **usage_extra}
             fm.total_cost_usd = context.cost_usd
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            with trajectory_path.open("x", encoding="utf-8") as f:
+                f.write(format_trajectory_json(trajectory.to_json_dict()))
             self.logger.debug(f"Wrote grok-build trajectory to {trajectory_path}")
         except OSError as exc:
             self.logger.debug(
