@@ -398,7 +398,10 @@ async def test_remote_source_validation_never_downloads_or_clones(
         ),
     )
     git = Mock(
-        return_value=SimpleNamespace(returncode=0, stdout="abc\trefs/heads/main\n")
+        return_value=SimpleNamespace(
+            returncode=0,
+            stdout="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/main\n",
+        )
     )
     monkeypatch.setattr("harbor.cli.config_validation.subprocess.run", git)
     config = JobConfig(
@@ -443,7 +446,11 @@ async def test_git_metadata_missing_ref_fails(monkeypatch):
 async def test_git_pinned_commit_is_explicitly_unverified(monkeypatch):
     from harbor.cli.config_validation import _check_git_metadata
 
-    git = Mock(return_value=SimpleNamespace(returncode=0, stdout="abc\tHEAD\n"))
+    git = Mock(
+        return_value=SimpleNamespace(
+            returncode=0, stdout="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tHEAD\n"
+        )
+    )
     monkeypatch.setattr("harbor.cli.config_validation.subprocess.run", git)
     skipped = await _check_git_metadata("https://github.com/org/repo.git", "a" * 40)
     assert any("commit existence" in message for message in skipped)
@@ -513,7 +520,12 @@ async def test_git_metadata_rejects_suffix_matches(monkeypatch, refname):
 
     monkeypatch.setattr(
         "harbor.cli.config_validation.subprocess.run",
-        Mock(return_value=SimpleNamespace(returncode=0, stdout=f"abc\t{refname}\n")),
+        Mock(
+            return_value=SimpleNamespace(
+                returncode=0,
+                stdout=f"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t{refname}\n",
+            )
+        ),
     )
     with pytest.raises(ValueError, match="No exact matching Git ref"):
         await _check_git_metadata("https://github.com/org/repo.git", "release")
@@ -533,7 +545,12 @@ async def test_git_metadata_accepts_exact_refs(monkeypatch, ref, refname):
 
     monkeypatch.setattr(
         "harbor.cli.config_validation.subprocess.run",
-        Mock(return_value=SimpleNamespace(returncode=0, stdout=f"abc\t{refname}\n")),
+        Mock(
+            return_value=SimpleNamespace(
+                returncode=0,
+                stdout=f"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t{refname}\n",
+            )
+        ),
     )
     assert await _check_git_metadata("https://github.com/org/repo.git", ref)
 
