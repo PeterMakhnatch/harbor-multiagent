@@ -8,7 +8,7 @@ from harbor.models.bridge import BridgeKind
 class AgentCapabilities(BaseModel):
     """Features an agent implementation supports."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, validate_default=True)
 
     base_url: bool = Field(
         default=False,

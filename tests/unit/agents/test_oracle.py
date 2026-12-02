@@ -1,5 +1,7 @@
 import asyncio
 import contextlib
+import os
+import traceback
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -257,3 +259,267 @@ async def test_oracle_agent_raises_for_nonzero_solution_exit(tmp_path: Path) -> 
         await agent.run("step one", environment, AgentContext())
 
     assert (trial_paths.agent_dir / "exit-code.txt").read_text() == "7"
+
+
+@pytest.mark.parametrize(
+    "timeout", [float("nan"), float("inf"), float("-inf"), 0, -0.5, True, "1"]
+)
+def test_oracle_rejects_invalid_timeout(tmp_path: Path, timeout) -> None:
+    task_dir = _make_multi_step_oracle_task(tmp_path)
+    paths = TrialPaths(tmp_path / "trial")
+    with pytest.raises(ValueError, match="agent_timeout_sec"):
+        OracleAgent(
+            logs_dir=paths.agent_dir,
+            task_dir=task_dir,
+            trial_paths=paths,
+            agent_timeout_sec=timeout,
+        )
+
+
+@pytest.mark.parametrize(
+    "extra_env",
+    [
+        {"private\nkey": "private-value"},
+        {"KEY\x00": "private-value"},
+        {"KEY=invalid": "private-value"},
+        {"1KEY": "private-value"},
+        {"": "private-value"},
+        {"KEY": "private-value\x00"},
+        {1: "private-value"},
+        {"KEY": 1},
+    ],
+)
+def test_oracle_rejects_invalid_env_without_values(tmp_path, extra_env) -> None:
+    task_dir = _make_multi_step_oracle_task(tmp_path)
+    paths = TrialPaths(tmp_path / "trial")
+    with pytest.raises(ValueError, match="extra_env") as exc:
+        OracleAgent(
+            logs_dir=paths.agent_dir,
+            task_dir=task_dir,
+            trial_paths=paths,
+            extra_env=extra_env,
+        )
+    assert "private" not in str(exc.value)
+
+
+@pytest.mark.parametrize("field", ["logs_dir", "task_dir"])
+@pytest.mark.parametrize("kind", ["file", "file_parent", "nul", "none", "empty"])
+def test_oracle_rejects_invalid_directory(tmp_path, field, kind) -> None:
+    task_dir = _make_multi_step_oracle_task(tmp_path)
+    paths = TrialPaths(tmp_path / "trial")
+    file_path = tmp_path / "file"
+    file_path.touch()
+    invalid = {
+        "file": file_path,
+        "file_parent": file_path / "child",
+        "nul": tmp_path / "invalid\x00",
+        "none": None,
+        "empty": "",
+    }[kind]
+    kwargs = {"logs_dir": paths.agent_dir, "task_dir": task_dir, field: invalid}
+    with pytest.raises(ValueError, match=field):
+        OracleAgent(trial_paths=paths, **kwargs)
+
+
+def test_oracle_requires_existing_task_directory(tmp_path) -> None:
+    paths = TrialPaths(tmp_path / "trial")
+    with pytest.raises(ValueError, match="task_dir"):
+        OracleAgent(
+            logs_dir=paths.agent_dir,
+            task_dir=tmp_path / "missing",
+            trial_paths=paths,
+        )
+
+
+def _oracle_environment(task_os: TaskOS = TaskOS.LINUX) -> MagicMock:
+    environment = MagicMock(spec=BaseEnvironment)
+    environment.os = task_os
+    environment.is_path_mounted.return_value = True
+    environment.exec = AsyncMock(return_value=ExecResult(return_code=0))
+    environment.scoped_exec_env.return_value = contextlib.nullcontext()
+    environment.upload_dir = AsyncMock()
+    return environment
+
+
+@pytest.mark.parametrize("timeout, expected", [(None, None), (0.01, 1), (1.5, 2)])
+async def test_oracle_exec_timeout_and_missing_logs_dir(
+    tmp_path, timeout, expected
+) -> None:
+    task_dir = _make_multi_step_oracle_task(tmp_path)
+    paths = TrialPaths(tmp_path / "trial")
+    agent = OracleAgent(
+        logs_dir=paths.agent_dir,
+        task_dir=task_dir,
+        trial_paths=paths,
+        agent_timeout_sec=timeout,
+        extra_env={"TOKEN": "a valid\nmultiline value", "_EMPTY": ""},
+    )
+    assert not paths.agent_dir.exists()
+    environment = _oracle_environment()
+    await agent.run("Do the task.", environment, AgentContext())
+    actual = environment.exec.call_args.kwargs["timeout_sec"]
+    assert actual == expected
+    if expected is not None:
+        assert type(actual) is int
+
+
+async def test_oracle_does_not_fall_back_to_linux_script_for_windows(tmp_path) -> None:
+    task_dir = tmp_path / "task"
+    (task_dir / "solution").mkdir(parents=True)
+    (task_dir / "solution" / "solve.sh").write_text("exit 0\n")
+    (task_dir / "tests").mkdir()
+    (task_dir / "tests" / "test.bat").write_text("@echo off\r\nexit /b 0\r\n")
+    (task_dir / "task.toml").write_text('[environment]\nos = "windows"\n')
+    (task_dir / "instruction.md").write_text("Do the task.\n")
+    paths = TrialPaths(tmp_path / "trial")
+    agent = OracleAgent(logs_dir=paths.agent_dir, task_dir=task_dir, trial_paths=paths)
+    environment = _oracle_environment(TaskOS.WINDOWS)
+    with pytest.raises(FileNotFoundError, match=r"solve\.bat"):
+        await agent.run("Do the task.", environment, AgentContext())
+    environment.upload_dir.assert_not_awaited()
+    environment.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["directory", "fifo", "outside_solution", "absolute_link", "indirect_absolute"],
+)
+async def test_oracle_validates_actual_script_before_upload(tmp_path, kind) -> None:
+    task_dir = _make_multi_step_oracle_task(tmp_path)
+    paths = TrialPaths(tmp_path / "trial")
+    agent = OracleAgent(logs_dir=paths.agent_dir, task_dir=task_dir, trial_paths=paths)
+    script = task_dir / "steps" / "step-one" / "solution" / "solve.sh"
+    script.unlink()
+    if kind == "directory":
+        script.mkdir()
+    elif kind == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("FIFO unavailable")
+        os.mkfifo(script)
+    elif kind == "outside_solution":
+        script.symlink_to("../instruction.md")
+    else:
+        target = script.with_name("target.sh")
+        target.write_text("exit 0\n")
+        if kind == "indirect_absolute":
+            alias = script.with_name("alias")
+            alias.symlink_to(target)
+            script.symlink_to(alias.name)
+        else:
+            script.symlink_to(target)
+    environment = _oracle_environment()
+    with pytest.raises(ValueError, match="Solution script"):
+        await agent.run("Do the task.", environment, AgentContext())
+    environment.upload_dir.assert_not_awaited()
+    environment.exec.assert_not_awaited()
+
+    await agent.run("Next step.", environment, AgentContext())
+    assert environment.upload_dir.call_args.kwargs["source_dir"] == (
+        task_dir / "steps" / "step-two" / "solution"
+    )
+
+
+async def test_oracle_preserves_relative_script_links_in_staging(tmp_path) -> None:
+    task_dir = _make_multi_step_oracle_task(tmp_path)
+    source = task_dir / "steps" / "step-one" / "solution"
+    script = source / "solve.sh"
+    script.rename(source / "real.sh")
+    script.symlink_to("real.sh")
+    (source / ".harborignore").write_text("ignored.txt\n")
+    (source / "ignored.txt").write_text("unused")
+    paths = TrialPaths(tmp_path / "trial")
+    agent = OracleAgent(logs_dir=paths.agent_dir, task_dir=task_dir, trial_paths=paths)
+    environment = _oracle_environment()
+
+    async def upload(*, source_dir, target_dir):
+        assert (source_dir / "solve.sh").readlink() == Path("real.sh")
+        assert (source_dir / "solve.sh").is_file()
+
+    environment.upload_dir.side_effect = upload
+    await agent.run("Do the task.", environment, AgentContext())
+    assert not environment.upload_dir.call_args.kwargs["source_dir"].exists()
+
+
+async def test_oracle_rejects_invalid_container_path_before_upload(
+    tmp_path, monkeypatch
+) -> None:
+    task_dir = _make_windows_multi_step_oracle_task(tmp_path)
+    source = task_dir / "steps" / "step-one" / "solution"
+    script = source / "solve%.bat"
+    script.write_text("@echo off\r\nexit /b 0\r\n")
+    paths = TrialPaths(tmp_path / "trial")
+    agent = OracleAgent(logs_dir=paths.agent_dir, task_dir=task_dir, trial_paths=paths)
+    monkeypatch.setattr(agent, "_resolve_solution_paths", lambda: (source, script))
+    environment = _oracle_environment(TaskOS.WINDOWS)
+    with pytest.raises(ValueError):
+        await agent.run("Do the task.", environment, AgentContext())
+    environment.upload_dir.assert_not_awaited()
+    environment.exec.assert_not_awaited()
+
+
+async def test_oracle_rejects_invalid_solution_env_before_upload(tmp_path) -> None:
+    task_dir = _make_multi_step_oracle_task(tmp_path)
+    with (task_dir / "task.toml").open("a") as config:
+        config.write('\n[solution.env]\nTOKEN = "private-value\\u0000"\n')
+    paths = TrialPaths(tmp_path / "trial")
+    agent = OracleAgent(logs_dir=paths.agent_dir, task_dir=task_dir, trial_paths=paths)
+    environment = _oracle_environment()
+    with pytest.raises(ValueError, match=r"solution\.env") as exc:
+        await agent.run("Do the task.", environment, AgentContext())
+    assert "private-value" not in str(exc.value)
+    environment.upload_dir.assert_not_awaited()
+    environment.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("secret_in_error", [False, True])
+async def test_oracle_backend_error_identity_and_secret_safety(
+    tmp_path, secret_in_error
+) -> None:
+    secret = "private-value"
+    task_dir = _make_multi_step_oracle_task(tmp_path)
+    paths = TrialPaths(tmp_path / "trial")
+    agent = OracleAgent(
+        logs_dir=paths.agent_dir,
+        task_dir=task_dir,
+        trial_paths=paths,
+        extra_env={"CUSTOM": secret},
+    )
+    environment = _oracle_environment()
+    error = OSError("provider failed")
+
+    async def execute(**kwargs):
+        if secret_in_error:
+            try:
+                raise ValueError(secret)
+            except ValueError as cause:
+                raise error from cause
+        raise error
+
+    environment.exec.side_effect = execute
+    if secret_in_error:
+        with pytest.raises(RuntimeError, match="redacted") as exc:
+            await agent.run("Do the task.", environment, AgentContext())
+        assert secret not in "".join(traceback.format_exception(exc.value))
+    else:
+        with pytest.raises(OSError) as exc:
+            await agent.run("Do the task.", environment, AgentContext())
+        assert exc.value is error
+
+
+async def test_oracle_download_error_does_not_log_secret(tmp_path, caplog) -> None:
+    secret = "private-value"
+    task_dir = _make_multi_step_oracle_task(tmp_path)
+    paths = TrialPaths(tmp_path / "trial")
+    agent = OracleAgent(
+        logs_dir=paths.agent_dir,
+        task_dir=task_dir,
+        trial_paths=paths,
+        extra_env={"API_TOKEN": secret},
+    )
+    environment = _oracle_environment()
+    environment.is_path_mounted.return_value = False
+    environment.download_file.side_effect = RuntimeError(f"provider failed: {secret}")
+
+    await agent.run("Do the task.", environment, AgentContext())
+    assert "Failed to download oracle.txt" in caplog.text
+    assert secret not in caplog.text
