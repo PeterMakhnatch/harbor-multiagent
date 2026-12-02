@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationInfo, field_validator
 
 from harbor.api.client import HarborAPIError, api_error_message, create_client
-from harbor.auth.client import raise_rejected_credential
+from harbor.auth.client import raise_rejected_credential, require_auth_text
 from harbor.auth.credentials import resolve_api_key
 from harbor.auth.errors import ApiKeyRejectedError, AuthenticationError
 from harbor.db.types import PublicOrgRole
@@ -18,6 +18,11 @@ class Organization(BaseModel):
     display_name: str | None = None
     role: PublicOrgRole
     created_at: str | None = None
+
+    @field_validator("name", "role", mode="before")
+    @classmethod
+    def validate_auth_text(cls, value: str, info: ValidationInfo) -> str:
+        return require_auth_text(value, f"Organization {info.field_name}")
 
 
 async def list_organizations() -> list[Organization]:
