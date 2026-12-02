@@ -39,10 +39,23 @@ class PackageReference(BaseModel):
     @classmethod
     def validate_name_format(cls, v: str) -> str:
         """Validate that name follows org/name format."""
-        if not re.match(ORG_NAME_PATTERN, v) or ".." in v:
+        if not re.fullmatch(ORG_NAME_PATTERN, v) or ".." in v:
             raise ValueError(
                 f"Package name must be in 'org/name' format with alphanumeric characters, "
                 f"hyphens, underscores, and dots. Cannot start with a dot or contain '..'. Got: {v}"
+            )
+        return v
+
+    @field_validator("ref")
+    @classmethod
+    def validate_ref_characters(cls, v: str) -> str:
+        """Validate that ref is nonempty and contains no whitespace or controls."""
+        if not v or any(
+            char.isspace() or ord(char) < 32 or ord(char) == 127 for char in v
+        ):
+            raise ValueError(
+                "Version reference must be nonempty and cannot contain whitespace "
+                "or ASCII control characters"
             )
         return v
 
