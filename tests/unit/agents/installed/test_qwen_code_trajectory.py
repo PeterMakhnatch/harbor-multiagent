@@ -3,7 +3,10 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from harbor.agents.installed.qwen_code import QwenCode
+from harbor.models.agent.context import AgentContext
 
 
 def _write_jsonl(path: Path, events: list[dict]) -> None:
@@ -589,3 +592,296 @@ def test_corrupt_subagent_metadata_falls_back_to_event_agent_id(temp_dir):
         "subagent_name": "Explore",
         "parent_agent_id": None,
     }
+
+
+@pytest.fixture
+def recording(tmp_path):
+    logs = tmp_path / "logs"
+    chat = logs / "qwen-sessions" / "project" / "chats" / "session-1.jsonl"
+    _write_jsonl(chat, [_user_event("Main session")])
+    return QwenCode(logs_dir=logs, model_name="qwen3-coder-plus"), chat
+
+
+@pytest.mark.parametrize("link_sessions", [True, False], ids=["sessions", "chat"])
+def test_session_discovery_ignores_external_targets(recording, tmp_path, link_sessions):
+    agent, chat = recording
+    link = agent.logs_dir / "qwen-sessions" if link_sessions else chat
+    outside = link.rename(tmp_path / "outside")
+    link.symlink_to(outside, target_is_directory=link_sessions)
+    local = None
+    if not link_sessions:
+        local = chat.with_name("local.jsonl")
+        _write_jsonl(local, [_user_event("Older", timestamp="2020-01-01T00:00:00Z")])
+    assert agent._find_session_jsonl() == local
+
+
+@pytest.mark.parametrize("kind", ["directory", "transcript", "metadata"])
+def test_subagent_discovery_ignores_external_targets(recording, tmp_path, kind):
+    agent, chat = recording
+    project = chat.parent.parent
+    transcript = _write_subagent(
+        project,
+        session_id=chat.stem,
+        agent_id="sidecar-id",
+        agent_name="Explore",
+        parent_agent_id=None,
+        events=[_user_event("Local child", agentId="event-id")],
+    )
+    link = {
+        "directory": project / "subagents",
+        "transcript": transcript,
+        "metadata": transcript.with_suffix(".meta.json"),
+    }[kind]
+    outside = link.rename(tmp_path / "outside")
+    link.symlink_to(outside, target_is_directory=kind == "directory")
+    children = agent._load_subagent_trajectories(chat)
+    assert [t.trajectory_id for t in children] == (
+        ["event-id"] if kind == "metadata" else []
+    )
+
+
+@pytest.mark.parametrize("late_link", [False, True], ids=["existing", "after-cleanup"])
+def test_trajectory_output_does_not_follow_symlinks(
+    recording, tmp_path, monkeypatch, late_link
+):
+    agent, chat = recording
+    outside = tmp_path / "outside"
+    outside.write_text("untouched")
+    output = agent.logs_dir / "trajectory.json"
+    if late_link:
+
+        def find_session():
+            output.symlink_to(outside)
+            return chat
+
+        monkeypatch.setattr(agent, "_find_session_jsonl", find_session)
+    else:
+        output.symlink_to(outside)
+    agent.populate_context_post_run(AgentContext())
+    assert outside.read_text() == "untouched"
+    assert output.is_symlink() == late_link
+    if not late_link:
+        assert json.loads(output.read_text())["steps"][0]["message"] == "Main session"
+
+
+@pytest.mark.parametrize(
+    "missing", [True, False], ids=["missing-session", "invalid-session"]
+)
+def test_unsuccessful_conversion_removes_stale_output(recording, missing):
+    agent, chat = recording
+    output = agent.logs_dir / "trajectory.json"
+    output.write_text("stale")
+    if missing:
+        chat.unlink()
+    else:
+        _write_jsonl(chat, [_user_event("Bad timestamp", timestamp="invalid")])
+    agent.populate_context_post_run(AgentContext())
+    assert not output.exists()
+
+
+def test_session_selection_survives_file_disappearing_before_stat(
+    recording, monkeypatch
+):
+    agent, chat = recording
+    other = chat.with_name("other.jsonl")
+    other.write_bytes(chat.read_bytes())
+    parse = agent._parse_jsonl_file
+
+    def parse_then_remove(path):
+        events = parse(path)
+        if path == other:
+            other.unlink()
+        return events
+
+    monkeypatch.setattr(agent, "_parse_jsonl_file", parse_then_remove)
+    assert agent._find_session_jsonl() == chat
+
+
+def test_jsonl_skips_invalid_and_over_nested_records(recording):
+    agent, chat = recording
+    valid = _user_event("Keep this record")
+    chat.write_text("{\n" + "[" * 3000 + "]" * 3000 + "\n" + json.dumps(valid))
+    assert agent._parse_jsonl_file(chat) == [valid]
+    chat.unlink()
+    assert agent._parse_jsonl_file(chat) == []
+
+
+@pytest.mark.parametrize("bad", [True, -5, 3.5, "4", [1], {"count": 2}])
+def test_usage_counts_accept_only_nonnegative_ints(recording, bad):
+    agent, _ = recording
+    usage = dict.fromkeys(
+        (
+            "promptTokenCount",
+            "candidatesTokenCount",
+            "cachedContentTokenCount",
+            "thoughtsTokenCount",
+        ),
+        bad,
+    )
+    events = [
+        _assistant_event([{"text": "Bad counts"}], usageMetadata=usage),
+        _assistant_event([{"text": "Bad container"}], usageMetadata=["not a mapping"]),
+        _assistant_event(
+            [{"text": "Mixed counts"}], usageMetadata={**usage, "promptTokenCount": 7}
+        ),
+    ]
+    trajectory = agent._convert_events_to_trajectory(events)
+    bad_counts, bad_container, mixed = trajectory.steps
+    assert bad_counts.metrics is bad_container.metrics is None
+    assert mixed.metrics.prompt_tokens == 7
+    assert mixed.metrics.completion_tokens == 0
+    assert mixed.metrics.cached_tokens is mixed.metrics.extra is None
+    assert trajectory.final_metrics.total_prompt_tokens == 7
+    assert trajectory.final_metrics.total_completion_tokens is None
+    assert trajectory.final_metrics.total_cached_tokens is None
+
+
+def test_invalid_event_fields_preserve_valid_parts_and_identity(recording):
+    agent, _ = recording
+    events = [
+        {"type": kind, "message": {"parts": {"text": "not a list"}}}
+        for kind in ("user", "assistant", "tool_result")
+    ]
+    events.extend(
+        [
+            _user_event(
+                "unused", message={"parts": [None, {"text": 123}, {"text": "hello"}]}
+            ),
+            _assistant_event(
+                [
+                    False,
+                    {"text": ["not text"]},
+                    {"text": "reply"},
+                    {"functionCall": {"id": 9, "name": ["bad"]}},
+                    {"functionCall": {"id": "ok", "name": "read"}},
+                ]
+            ),
+            _tool_result_event(
+                "unused",
+                "",
+                message={
+                    "parts": [
+                        3,
+                        {"functionResponse": ["bad"]},
+                        {
+                            "functionResponse": {
+                                "id": 9,
+                                "response": {"output": "wrong call"},
+                            }
+                        },
+                        {"functionResponse": {"id": "ok", "response": "not a mapping"}},
+                    ]
+                },
+            ),
+            _tool_result_event("ok", "done"),
+            {"sessionId": [1], "version": True, "model": 42},
+            {"sessionId": "", "version": "", "model": ""},
+        ]
+    )
+    trajectory = agent._convert_events_to_trajectory(events)
+    assert trajectory.session_id == "session-1"
+    assert trajectory.agent.version == "0.19.11"
+    assert trajectory.agent.model_name == "qwen3-coder-plus"
+    user, assistant = trajectory.steps
+    assert (user.message, assistant.message) == ("hello", "reply")
+    assert [(tc.tool_call_id, tc.function_name) for tc in assistant.tool_calls] == [
+        ("", ""),
+        ("ok", "read"),
+    ]
+    assert [(r.source_call_id, r.content) for r in assistant.observation.results] == [
+        ("ok", ""),
+        ("ok", "done"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({"x": 1}, {"x": 1}),
+        ('{"x": 2}', {"x": 2}),
+        ("[1]", {"raw": "[1]"}),
+        ("bad", {"raw": "bad"}),
+        ([1], {}),
+        (7, {}),
+    ],
+)
+def test_function_call_arguments_are_objects(recording, args, expected):
+    agent, _ = recording
+    event = _assistant_event(
+        [{"functionCall": {"id": "c", "name": "read", "args": args}}]
+    )
+    trajectory = agent._convert_events_to_trajectory([event])
+    assert trajectory.steps[0].tool_calls[0].arguments == expected
+
+
+def test_parent_id_cycle_does_not_discard_independent_root(recording):
+    agent, chat = recording
+    for child, parent in [("a", "b"), ("b", "a"), ("independent", None)]:
+        _write_subagent(
+            chat.parent.parent,
+            session_id=chat.stem,
+            agent_id=child,
+            agent_name="Explore",
+            parent_agent_id=parent,
+            events=[_user_event(child)],
+        )
+    roots = agent._load_subagent_trajectories(chat)
+    assert [node.trajectory_id for node in roots] == ["independent"]
+    assert not roots[0].subagent_trajectories
+
+
+def test_deep_subagent_chain_writes_bounded_trajectory_and_matching_usage(recording):
+    agent, chat = recording
+    event = _assistant_event([{"text": "Work"}], usageMetadata={"promptTokenCount": 1})
+    for i in range(205):
+        _write_subagent(
+            chat.parent.parent,
+            session_id=chat.stem,
+            agent_id=str(i),
+            agent_name="Explore",
+            parent_agent_id=str(i - 1) if i else None,
+            events=[event],
+        )
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    node = json.loads((agent.logs_dir / "trajectory.json").read_text())
+    for i in range(32):
+        (node,) = node["subagent_trajectories"]
+        assert node["trajectory_id"] == str(i)
+    assert "subagent_trajectories" not in node
+    assert context.n_input_tokens == 32
+
+
+def test_usage_walk_sums_deep_tree_once_and_respects_node_cap(recording, monkeypatch):
+    agent, _ = recording
+    usage = {
+        "promptTokenCount": 3,
+        "candidatesTokenCount": 2,
+        "cachedContentTokenCount": 1,
+    }
+    leaf = agent._convert_events_to_trajectory(
+        [_assistant_event([], usageMetadata=usage)]
+    )
+    leaf.final_metrics.total_cost_usd = 0.25
+    root = leaf
+    for _ in range(1499):
+        root = leaf.model_copy(update={"subagent_trajectories": [root]})
+    leaf.subagent_trajectories = [root]
+    assert agent._sum_subagent_usage([root, root]) == (4500, 3000, 1500, 375)
+    monkeypatch.setattr("harbor.agents.installed.qwen_code._MAX_SUBAGENT_NODES", 2)
+    assert agent._sum_subagent_usage([root]) == (6, 4, 2, 0.5)
+
+
+@pytest.mark.parametrize("cost", [-2.0, True, float("nan"), float("inf"), "5"])
+def test_usage_walk_ignores_invalid_metrics(recording, cost):
+    agent, _ = recording
+    node = agent._convert_events_to_trajectory([_user_event("work")])
+    node.final_metrics = node.final_metrics.model_copy(
+        update={
+            "total_prompt_tokens": -4,
+            "total_completion_tokens": True,
+            "total_cached_tokens": 1.25,
+            "total_cost_usd": cost,
+        }
+    )
+    assert agent._sum_subagent_usage([node]) == (0, 0, 0, 0)
