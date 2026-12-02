@@ -6,7 +6,7 @@ import logging
 import json
 import tarfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -25,13 +25,14 @@ from harbor.db.types import PublicJobVisibility
 from harbor.models.job.config import JobConfig
 from harbor.models.job.lock import TrialLock
 from harbor.models.job.result import JobResult
-from harbor.models.trial.result import TrialResult
+from harbor.models.trial.result import SeatResult, TrialResult
 from harbor.api.client import create_client, require_api_credential
 from harbor.auth.organization_selection import (
     OrganizationSelectionError,
     resolve_owner_organization,
 )
 from harbor.storage.api import upload_request_id
+from harbor.utils.path_safety import validated_download_path
 
 logger = logging.getLogger(__name__)
 _DIGEST_PREFIX = "sha256:"
@@ -581,8 +582,15 @@ class Uploader:
 
             models: list[ResultModelUsage] = []
             model_info = trial_result.agent_info.model_info
+            if model_info is None:
+                for seat in _preferred_seats(trial_result):
+                    if seat.agent_info and seat.agent_info.model_info is not None:
+                        model_info = seat.agent_info.model_info
+                        break
             if model_info is not None:
-                agent_result = trial_result.agent_result
+                n_input, n_cache, n_output, cost = (
+                    trial_result.compute_token_cost_totals()
+                )
                 models.append(
                     ResultModelUsage(
                         name=model_info.name,
@@ -592,16 +600,10 @@ class Uploader:
                             if model_info.provider is not None
                             else {}
                         ),
-                        n_input_tokens=agent_result.n_input_tokens
-                        if agent_result
-                        else None,
-                        n_cache_tokens=agent_result.n_cache_tokens
-                        if agent_result
-                        else None,
-                        n_output_tokens=agent_result.n_output_tokens
-                        if agent_result
-                        else None,
-                        cost_usd=agent_result.cost_usd if agent_result else None,
+                        n_input_tokens=n_input,
+                        n_cache_tokens=n_cache,
+                        n_output_tokens=n_output,
+                        cost_usd=cost,
                     )
                 )
 
@@ -663,8 +665,8 @@ class Uploader:
             )
             await self._api.trials.create(**metadata)
             files = [UploadFile("trial.tar.gz", local_archive_path, "archive")]
-            traj_file = trial_dir / "agent" / "trajectory.json"
-            if traj_file.exists():
+            traj_file = _find_trajectory_file(trial_dir, trial_result)
+            if traj_file is not None:
                 files.append(
                     UploadFile(
                         "trajectory.json", traj_file, "trajectory", optional=True
@@ -723,6 +725,29 @@ def _load_job_from_disk(
             trial_dirs[result.id] = child
             trial_results.append(result)
     return job_result, job_config, trial_results, trial_dirs
+
+
+def _preferred_seats(trial_result: TrialResult) -> Iterator[SeatResult]:
+    seats = trial_result.seat_results or []
+    for under_test in (True, False):
+        yield from (seat for seat in seats if seat.under_test == under_test)
+
+
+def _find_trajectory_file(trial_dir: Path, trial_result: TrialResult) -> Path | None:
+    root_trajectory = trial_dir / "agent" / "trajectory.json"
+    if root_trajectory.is_file():
+        return root_trajectory
+
+    for seat in _preferred_seats(trial_result):
+        try:
+            candidate = validated_download_path(
+                trial_dir, "seats", seat.seat, "agent", "trajectory.json"
+            )
+        except RuntimeError:
+            continue
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _timing_field(timing: object | None, field: str) -> datetime | None:
