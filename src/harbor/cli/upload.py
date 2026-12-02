@@ -3,15 +3,62 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated
 
+from rich.markup import escape
 from typer import Argument, Option, echo
 
 
 def _humanize_bytes(n: int) -> str:
+    if isinstance(n, bool) or n < 0:
+        raise ValueError("Byte count must be a non-negative integer")
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024:
             return f"{n:.1f} {unit}" if unit != "B" else f"{n} {unit}"
         n /= 1024  # ty: ignore[invalid-assignment]
     return f"{n:.1f} TB"
+
+
+def _is_safe_regular_file(path: Path, job_dir: Path) -> bool:
+    try:
+        resolved = path.resolve(strict=True)
+        return resolved.is_relative_to(job_dir) and resolved.is_file()
+    except FileNotFoundError:
+        if path.is_symlink():
+            return False
+        raise
+    except (OSError, RuntimeError):
+        return False
+
+
+def _validate_job_metadata(job_dir: Path) -> int:
+    for name in ("result.json", "config.json"):
+        try:
+            safe = _is_safe_regular_file(job_dir / name, job_dir)
+        except FileNotFoundError:
+            safe = False
+        if not safe:
+            echo(f"Error: {job_dir} does not contain {name}")
+            raise SystemExit(1)
+
+    n_trials = 0
+    for child in job_dir.iterdir():
+        if not child.is_dir():
+            continue
+        result_path = child / "result.json"
+        try:
+            safe = _is_safe_regular_file(result_path, job_dir)
+        except FileNotFoundError:
+            continue
+        if not safe:
+            echo(f"Error: {result_path} is not a regular file within {job_dir}")
+            raise SystemExit(1)
+        n_trials += 1
+    return n_trials
+
+
+def _validate_identifier(value: str, option: str) -> None:
+    if not value or any(char.isspace() or not char.isprintable() for char in value):
+        echo(f"Error: {option} must be non-empty and contain no whitespace or controls")
+        raise SystemExit(1)
 
 
 def upload_command(
@@ -73,13 +120,23 @@ def upload_command(
 
     console = Console()
 
+    if isinstance(concurrency, bool) or concurrency <= 0:
+        echo("Error: --concurrency must be a positive integer")
+        raise SystemExit(1)
+    for option, values in (
+        ("--org", (org,) if org is not None else ()),
+        ("--share", share_org or ()),
+        ("--share-user", share_user or ()),
+    ):
+        for value in values:
+            _validate_identifier(value, option)
+
     job_dir = job_dir.resolve()
-    if not (job_dir / "result.json").exists():
-        echo(f"Error: {job_dir} does not contain result.json")
-        raise SystemExit(1)
-    if not (job_dir / "config.json").exists():
-        echo(f"Error: {job_dir} does not contain config.json")
-        raise SystemExit(1)
+    try:
+        n_trials = _validate_job_metadata(job_dir)
+    except OSError as exc:
+        echo(f"Error: could not inspect job metadata in {job_dir}: {exc}")
+        raise SystemExit(1) from None
 
     async def _upload() -> None:
         from rich.console import Group
@@ -115,13 +172,6 @@ def upload_command(
             echo(str(exc))
             raise SystemExit(1)
 
-        # Count trial subdirectories for progress
-        n_trials = sum(
-            1
-            for child in job_dir.iterdir()
-            if child.is_dir() and (child / "result.json").exists()
-        )
-
         overall_progress = Progress(
             SpinnerColumn(),
             MofNCompleteColumn(),
@@ -140,7 +190,7 @@ def upload_command(
 
         def on_start(trial_result: TrialResult) -> None:
             running_tasks[trial_result.trial_name] = running_progress.add_task(
-                f"{trial_result.trial_name}: uploading...", total=None
+                f"{escape(trial_result.trial_name)}: uploading...", total=None
             )
 
         def on_complete(
@@ -210,7 +260,12 @@ def upload_command(
                 status = "[green]uploaded[/green]"
 
             table.add_row(
-                r.trial_name, r.task_name, reward_str, size_str, time_str, status
+                escape(r.trial_name),
+                escape(r.task_name),
+                escape(reward_str),
+                size_str,
+                time_str,
+                status,
             )
 
         console.print(table)
