@@ -3,6 +3,7 @@ import base64
 import contextlib
 import json
 import logging
+import os
 import shutil
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -10,10 +11,11 @@ from unittest.mock import PropertyMock, patch
 
 import pytest
 
+import harbor.trial.sync_trajectory as streaming
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.agents.installed.codex import Codex
 from harbor.environments.factory import EnvironmentFactory
-from harbor.environments.ssh import StreamHandle
+from harbor.environments.ssh import StreamHandle, stop_process
 from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories import (
     Agent,
@@ -25,6 +27,7 @@ from harbor.models.trajectories import (
 from harbor.trial.sync_trajectory import (
     _copy_referenced_media,
     _mirror_session_logs,
+    _referenced_media_paths,
     _write_trajectory,
     sync_trajectory,
 )
@@ -53,8 +56,44 @@ def native_message(agent_type, text):
     }
 
 
+@pytest.fixture
+def local_access():
+    received = []
+    synced = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def process(command):
+        # Execute the real mirror commands against a local session directory.
+        child = await asyncio.create_subprocess_exec(
+            "sh",
+            "-c",
+            command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        assert child.stdout is not None
+        chunks = []
+        original_read = child.stdout.read
+
+        async def read(size=-1):
+            assert size > 0, "The mirror must bound reads locally"
+            data = await original_read(size)
+            chunks.append(data)
+            return data
+
+        try:
+            with patch.object(child.stdout, "read", read):
+                yield child
+        finally:
+            await stop_process(child)
+            received.append(b"".join(chunks))
+            synced.set()
+
+    return SimpleNamespace(process=process, received=received, synced=synced)
+
+
 @pytest.fixture(params=[ClaudeCode, Codex])
-def sync(request, tmp_path, monkeypatch):
+def sync(request, tmp_path, monkeypatch, local_access):
     agent_type = request.param
     agent = agent_type(logs_dir=tmp_path / "agent", model_name="test/model")
     remote = tmp_path / "remote" / "sessions"
@@ -63,26 +102,7 @@ def sync(request, tmp_path, monkeypatch):
     source = session / "session.jsonl"
     source.touch()
     closed = []
-    synced = asyncio.Event()
-    received = []
-
-    async def run(command, *, timeout=15):
-        # Execute the actual archive command against a local fixture;
-        # SSH transport itself is covered by environments/test_ssh.py.
-        process = await asyncio.create_subprocess_exec(
-            "sh",
-            "-c",
-            command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await process.communicate()
-        assert process.returncode == 0, stderr.decode()
-        synced.set()
-        received.append((stdout, timeout))
-        return stdout
-
-    access = SimpleNamespace(run=run)
+    access = local_access
 
     @contextlib.asynccontextmanager
     async def open_access(handle):
@@ -114,8 +134,8 @@ def sync(request, tmp_path, monkeypatch):
             agent=agent,
             access=access,
             closed=closed,
-            synced=synced,
-            received=received,
+            synced=access.synced,
+            received=access.received,
             logs_dir=tmp_path / "mirror",
         )
 
@@ -173,7 +193,7 @@ async def test_mirror_reads_only_what_the_logs_gained(sync):
     sync.received.clear()
     await download(sync)
     _, appended = sync.received
-    assert appended == (second, None)
+    assert appended == second
 
     sync.received.clear()
     assert not await _mirror_session_logs(
@@ -182,6 +202,76 @@ async def test_mirror_reads_only_what_the_logs_gained(sync):
         sync.logs_dir / "sessions",
     )
     assert len(sync.received) == 1
+
+
+@pytest.mark.parametrize(
+    ("file_count", "file_bytes", "total_bytes", "accepted"),
+    [
+        (2, 3, 6, True),
+        (1, 3, 6, False),
+        (2, 2, 6, False),
+        (2, 3, 5, False),
+    ],
+    ids=["at-limit", "file-count", "file-size", "total-size"],
+)
+async def test_session_mirror_limits(
+    tmp_path, monkeypatch, local_access, file_count, file_bytes, total_bytes, accepted
+):
+    monkeypatch.setattr(streaming, "MAX_SESSION_FILES", file_count)
+    monkeypatch.setattr(streaming, "MAX_SESSION_FILE_BYTES", file_bytes)
+    monkeypatch.setattr(streaming, "MAX_SESSION_TOTAL_BYTES", total_bytes)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "one.jsonl").write_bytes(b"{}\n")
+    (remote / "two.jsonl").write_bytes(b"[]\n")
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    (mirror / "old.jsonl").write_bytes(b"0\n")
+
+    def snapshot():
+        return {path.name: path.read_bytes() for path in mirror.iterdir()}
+
+    if accepted:
+        assert await _mirror_session_logs(local_access, PurePosixPath(remote), mirror)
+        assert snapshot() == {"one.jsonl": b"{}\n", "two.jsonl": b"[]\n"}
+    else:
+        with pytest.raises(ValueError):
+            await _mirror_session_logs(local_access, PurePosixPath(remote), mirror)
+        assert snapshot() == {"old.jsonl": b"0\n"}
+
+
+async def test_session_growth_after_listing_cannot_exceed_limit(
+    tmp_path, monkeypatch, local_access
+):
+    monkeypatch.setattr(streaming, "MAX_SESSION_FILES", 1)
+    monkeypatch.setattr(streaming, "MAX_SESSION_FILE_BYTES", 6)
+    monkeypatch.setattr(streaming, "MAX_SESSION_TOTAL_BYTES", 6)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    source = remote / "session.jsonl"
+    source.write_bytes(b"{}\n[]\n")
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    target = mirror / source.name
+    target.write_bytes(b"{}\n")
+    original_process = local_access.process
+    first_command = True
+
+    @contextlib.asynccontextmanager
+    async def process(command):
+        nonlocal first_command
+        async with original_process(command) as child:
+            yield child
+        if first_command:
+            first_command = False
+            with source.open("ab") as file:
+                file.write(b"0\n")
+
+    local_access.process = process
+    with pytest.raises(ValueError):
+        await _mirror_session_logs(local_access, PurePosixPath(remote), mirror)
+    assert target.read_bytes() == b"{}\n"
+    assert list(mirror.iterdir()) == [target]
 
 
 async def test_download_includes_new_transcripts_and_excludes_secrets(
@@ -306,11 +396,59 @@ def test_streamed_trajectory_copies_embedded_subagent_media(tmp_path):
     assert (target / "images" / "child.png").read_bytes() == b"child"
 
 
+def test_referenced_media_walks_deep_trajectory_graph():
+    root = _media_trajectory("images/root.png")
+    current = root
+    for index in range(1_100):
+        child = _media_trajectory(f"images/{index}.png")
+        child.trajectory_id = str(index)
+        current.subagent_trajectories = [child]
+        current = child
+
+    assert _referenced_media_paths(root) == {
+        "images/root.png",
+        *(f"images/{index}.png" for index in range(1_100)),
+    }
+
+
+def test_referenced_media_walk_bounds_unique_nodes_in_a_cyclic_graph(
+    tmp_path, monkeypatch
+):
+    root, left, right, shared = (
+        _media_trajectory(f"images/{name}.png")
+        for name in ("root", "left", "right", "shared")
+    )
+    root.subagent_trajectories = [left, right]
+    left.subagent_trajectories = [shared]
+    right.subagent_trajectories = [shared]
+    shared.subagent_trajectories = [root]
+    monkeypatch.setattr(streaming, "MAX_TRAJECTORY_NODES", 4)
+    assert _referenced_media_paths(root) == {
+        f"images/{name}.png" for name in ("root", "left", "right", "shared")
+    }
+
+    source = tmp_path / "agent"
+    (source / "images").mkdir(parents=True)
+    (source / "images/root.png").write_bytes(b"root")
+    target = tmp_path / "preview"
+    monkeypatch.setattr(streaming, "MAX_TRAJECTORY_NODES", 3)
+    with pytest.raises(ValueError):
+        _copy_referenced_media(source, root, target)
+    assert not target.exists()
+
+
 @pytest.mark.parametrize(
     "reference",
     [
         "images/link.png",
         "images/linkdir/secret.png",
+        "images/internal-link.png",
+        pytest.param(
+            "images/fifo.png",
+            marks=pytest.mark.skipif(
+                not hasattr(os, "mkfifo"), reason="FIFO creation unavailable"
+            ),
+        ),
         "images/../../secret.png",
         "images/../images/real.png",
         "/secret.png",
@@ -326,12 +464,16 @@ def test_streamed_media_copy_stays_inside_the_agent_dir(tmp_path, reference):
     (agent_dir / "images" / "real.png").write_bytes(b"real")
     (agent_dir / "images" / "link.png").symlink_to(secret)
     (agent_dir / "images" / "linkdir").symlink_to(tmp_path)
+    (agent_dir / "images" / "internal-link.png").symlink_to("real.png")
+    if reference == "images/fifo.png":
+        os.mkfifo(agent_dir / "images" / "fifo.png")
     step_dir = tmp_path / "steps" / "run" / "agent"
 
     _copy_referenced_media(agent_dir, _media_trajectory(reference), step_dir)
 
     assert not step_dir.exists() or not any(step_dir.rglob("*"))
     assert secret.read_bytes() == b"outside"
+    assert (agent_dir / "images" / "real.png").read_bytes() == b"real"
 
 
 def test_streamed_media_copy_never_writes_through_a_target_symlink(tmp_path):
@@ -351,9 +493,39 @@ def test_streamed_media_copy_never_writes_through_a_target_symlink(tmp_path):
     assert (outside / "other.png").read_bytes() == b"untouched"
 
 
+@pytest.mark.parametrize("size", [4, 5])
+def test_streamed_media_copy_respects_size_limit(tmp_path, monkeypatch, size):
+    monkeypatch.setattr(streaming, "MAX_MEDIA_BYTES", 4)
+    source = tmp_path / "agent"
+    source.mkdir()
+    content = b"x" * size
+    (source / "image.png").write_bytes(content)
+    target = tmp_path / "preview"
+
+    _copy_referenced_media(source, _media_trajectory("image.png"), target)
+
+    if size == 4:
+        assert (target / "image.png").read_bytes() == content
+    else:
+        assert not target.exists()
+
+
+def _record_replacements(monkeypatch, target):
+    temporary_paths = []
+    original_replace = os.replace
+
+    def replace(source, destination):
+        if Path(destination) == target:
+            temporary_paths.append(Path(source))
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace)
+    return temporary_paths
+
+
 @pytest.mark.parametrize("victim_exists", [True, False])
 def test_streamed_media_copy_never_writes_through_a_temporary_symlink(
-    tmp_path, victim_exists
+    tmp_path, monkeypatch, victim_exists
 ):
     victim = tmp_path / "outside.png"
     if victim_exists:
@@ -366,13 +538,85 @@ def test_streamed_media_copy_never_writes_through_a_temporary_symlink(
     temporary_path = step_dir / "images" / "real.png.tmp"
     temporary_path.symlink_to(victim)
 
-    _copy_referenced_media(agent_dir, _media_trajectory("images/real.png"), step_dir)
+    target = step_dir / "images" / "real.png"
+    replacements = _record_replacements(monkeypatch, target)
+    for _ in range(2):
+        _copy_referenced_media(
+            agent_dir, _media_trajectory("images/real.png"), step_dir
+        )
+        assert target.read_bytes() == b"real"
+        target.unlink()
 
     assert victim.exists() == victim_exists
     if victim_exists:
         assert victim.read_bytes() == b"untouched"
     assert temporary_path.is_symlink()
-    assert not (step_dir / "images" / "real.png").exists()
+    assert len(set(replacements)) == 2
+    assert list(target.parent.iterdir()) == [temporary_path]
+
+
+def test_trajectory_write_uses_unique_temporary_paths(tmp_path, monkeypatch):
+    agent = Codex(logs_dir=tmp_path / "agent", model_name="test/model")
+    step_dir = tmp_path / "preview"
+    step_dir.mkdir()
+    victim = tmp_path / "outside.json"
+    victim.write_text("untouched")
+    temporary_path = step_dir / "trajectory.tmp"
+    temporary_path.symlink_to(victim)
+    target = step_dir / "trajectory.json"
+    replacements = _record_replacements(monkeypatch, target)
+
+    for message in ("First", "Second"):
+        logs_dir = _session_logs(tmp_path, [native_message(Codex, message)])
+        assert _write_trajectory(agent, step_dir, logs_dir)
+        assert json.loads(target.read_text())["steps"][-1]["message"] == message
+
+    assert victim.read_text() == "untouched"
+    assert temporary_path.is_symlink()
+    assert len(set(replacements)) == 2
+    assert set(step_dir.iterdir()) == {temporary_path, target}
+
+
+@pytest.mark.parametrize("internal", [True, False])
+def test_trajectory_write_rejects_destination_symlink(tmp_path, internal):
+    agent = Codex(logs_dir=tmp_path / "agent", model_name="test/model")
+    step_dir = tmp_path / "preview"
+    step_dir.mkdir()
+    victim = (step_dir if internal else tmp_path) / "previous.json"
+    victim.write_text("untouched")
+    target = step_dir / "trajectory.json"
+    target.symlink_to(victim)
+
+    assert not _write_trajectory(
+        agent, step_dir, _session_logs(tmp_path, [native_message(Codex, "New")])
+    )
+    assert target.is_symlink()
+    assert target.readlink() == victim
+    assert victim.read_text() == "untouched"
+    assert not list(step_dir.glob("*.tmp"))
+
+
+def test_trajectory_write_cleans_up_after_failed_replace(tmp_path, monkeypatch):
+    agent = Codex(logs_dir=tmp_path / "agent", model_name="test/model")
+    step_dir = tmp_path / "preview"
+    target = step_dir / "trajectory.json"
+    assert _write_trajectory(
+        agent, step_dir, _session_logs(tmp_path, [native_message(Codex, "First")])
+    )
+    published = target.read_bytes()
+    original_replace = os.replace
+
+    def replace(source, destination):
+        if Path(destination) == target:
+            raise OSError("disk full")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace)
+    assert not _write_trajectory(
+        agent, step_dir, _session_logs(tmp_path, [native_message(Codex, "Second")])
+    )
+    assert target.read_bytes() == published
+    assert list(step_dir.iterdir()) == [target]
 
 
 def test_failed_media_copy_keeps_the_last_complete_trajectory(tmp_path, monkeypatch):
@@ -398,10 +642,14 @@ def test_failed_media_copy_keeps_the_last_complete_trajectory(tmp_path, monkeypa
     published = (step_dir / "trajectory.json").read_text()
     assert len(image_parts()) == 1
 
-    def fail(source, destination):
-        raise OSError("disk full")
+    original_replace = os.replace
 
-    monkeypatch.setattr(shutil, "copyfile", fail)
+    def fail(source, destination):
+        if Path(destination).parent == step_dir / "images":
+            raise OSError("disk full")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail)
     assert not _write_trajectory(
         agent, step_dir, _session_logs(tmp_path, [meta, *first, *second])
     )
@@ -417,19 +665,40 @@ def test_failed_media_copy_keeps_the_last_complete_trajectory(tmp_path, monkeypa
         assert (step_dir / part["source"]["path"]).is_file()
 
 
-async def test_mirror_ignores_paths_outside_the_session_dir(tmp_path):
-    commands = []
+@pytest.mark.parametrize(
+    "listing",
+    [
+        b"5 ../outside.jsonl\n",
+        b"5 /outside.jsonl\n",
+        b"\x1f\x8b\x08\x00 not a session listing",
+        b"session.jsonl\x00ustar\x00",
+    ],
+    ids=["relative-path", "absolute-path", "gzip-shaped", "tar-shaped"],
+)
+async def test_invalid_listing_keeps_existing_mirror(tmp_path, listing):
+    @contextlib.asynccontextmanager
+    async def process(command):
+        reader = asyncio.StreamReader()
+        reader.feed_data(listing)
+        reader.feed_eof()
 
-    async def run(command, *, timeout=15):
-        commands.append(command)
-        return b"5 ../escape.jsonl\n5 /etc/escape.jsonl\n10 total\n"
+        async def wait():
+            return 0
+
+        yield SimpleNamespace(
+            stdout=reader, stdin=None, wait=wait, returncode=0, kill=lambda: None
+        )
 
     mirror = tmp_path / "mirror" / "sessions"
-    assert not await _mirror_session_logs(
-        SimpleNamespace(run=run), PurePosixPath("/sessions"), mirror
-    )
-    assert len(commands) == 1
-    assert not list(tmp_path.rglob("*.jsonl"))
+    mirror.mkdir(parents=True)
+    existing = mirror / "previous.jsonl"
+    existing.write_bytes(b"{}\n")
+    with pytest.raises(ValueError):
+        await _mirror_session_logs(
+            SimpleNamespace(process=process), PurePosixPath("/sessions"), mirror
+        )
+    assert list(mirror.iterdir()) == [existing]
+    assert existing.read_bytes() == b"{}\n"
 
 
 @pytest.mark.parametrize("error", [TimeoutError, asyncio.CancelledError])
@@ -450,12 +719,14 @@ async def test_sync_preserves_agent_error_and_finalizes(sync, error):
 
 @pytest.mark.parametrize("failure", ["ssh", "disk"])
 async def test_sync_failure_does_not_fail_agent(sync, monkeypatch, failure):
-    async def unavailable(command, *, timeout=15):
+    @contextlib.asynccontextmanager
+    async def unavailable(command):
         sync.synced.set()
         raise OSError("Unavailable")
+        yield
 
     if failure == "ssh":
-        monkeypatch.setattr(sync.access, "run", unavailable)
+        monkeypatch.setattr(sync.access, "process", unavailable)
     else:
         sync.directory.touch()
         sync.source.write_text(
