@@ -8,6 +8,7 @@ subsequent retry work travels in bounded usage reports. Delivery is best effort.
 import asyncio
 import functools
 import json
+import math
 import platform
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -383,10 +385,11 @@ def configuration_snapshot(
             )
             for task_id in task_ids
         ]
+        task_multiplier = len(config.agents) * config.n_attempts
         return dict(
             # Resolution expands tasks × agents × attempts. Preserve repeated
             # task entries in this count, even though their definitions are shared.
-            task_count=len(trials) // (len(config.agents) * config.n_attempts),
+            task_count=len(trials) // task_multiplier if task_multiplier > 0 else 0,
             n_total_trials=len(trials),
             n_attempts=config.n_attempts,
             n_concurrent_trials=config.n_concurrent_trials,
@@ -450,20 +453,30 @@ class Meter:
 
     def tick(self) -> None:
         now = time.monotonic()
-        elapsed = now - self.last
+        elapsed = max(0.0, now - self.last)
         self.value.unit_seconds += elapsed * self.current
         if self.current >= self.value.limit:
             self.value.at_capacity_seconds += elapsed
-        self.last = now
+        self.last = max(self.last, now)
 
     def set(self, current: int) -> None:
         self.tick()
-        self.current = current
-        self.value.peak = max(self.value.peak, current)
+        self.current = max(0, current)
+        self.value.peak = max(self.value.peak, self.current)
 
     def reset(self) -> None:
         # Keep last: time spent building/sending this report belongs to the next interval.
         self.value = Concurrency(limit=self.value.limit, peak=self.current)
+
+
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def summarize(rows: list["Row"], relay_enabled: bool) -> tuple[JobTotals, list["Row"]]:
@@ -475,10 +488,15 @@ def summarize(rows: list["Row"], relay_enabled: bool) -> tuple[JobTotals, list["
         ("input_tokens", "n_input_tokens"),
         ("cache_tokens", "n_cached_input_tokens"),
         ("output_tokens", "n_output_tokens"),
-        ("cost_usd", "cost_usd"),
     ):
         measured = [row[column] for row in terminal if row[column] is not None]
         values[target] = sum(measured) if measured else None
+    costs = [
+        cost
+        for row in terminal
+        if (cost := _finite_number(row["cost_usd"])) is not None
+    ]
+    values["cost_usd"] = _finite_number(sum(costs)) if costs else None
     return JobTotals(
         **values,
         rollouts_finalized=len(terminal),
@@ -595,19 +613,24 @@ class Sender:
             self.queue_overflow[event] += 1
             common.logger.debug("Dropping server telemetry: sender queue is full")
             return False
-        item = json.dumps(
-            {
-                "body": {
-                    "event": event,
-                    "distinct_id": self.install_id,
-                    "timestamp": datetime.now(UTC).isoformat(),
-                    "properties": properties,
+        try:
+            item = json.dumps(
+                {
+                    "body": {
+                        "event": event,
+                        "distinct_id": self.install_id,
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "properties": properties,
+                    },
+                    "repos": repos,
                 },
-                "repos": repos,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode()
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode()
+        except (ValueError, TypeError, RecursionError):
+            common.logger.debug("Unable to serialize server telemetry", exc_info=True)
+            return False
         self.pending.append(item)
         self.idle.clear()
         self.ready.set()
@@ -649,10 +672,7 @@ class Sender:
                     await self.ready.wait()
                     if not self.closing:
                         await asyncio.sleep(BATCH_DELAY_SECONDS)
-                    batch = [
-                        json.loads(item)
-                        for item in islice(self.pending, MAX_BATCH_EVENTS)
-                    ]
+                    batch = list(islice(self.pending, MAX_BATCH_EVENTS))
                     try:
                         process = await self._send(client, batch)
                     except Exception:
@@ -679,21 +699,52 @@ class Sender:
             self.idle.set()
 
     async def _send(
-        self, client: httpx.AsyncClient, batch: list[dict[str, Any]]
+        self, client: httpx.AsyncClient, batch: list[bytes]
     ) -> subprocess.Popen[bytes]:
         # Enrichment has one budget for the whole batch, never one wait per job.
+        public_repos: set[str] = set()
         with suppress(TimeoutError):
             async with asyncio.timeout(REPO_TIMEOUT_SECONDS):
-                for item in batch:
-                    for url, ref in item["repos"]:
+                for encoded in batch:
+                    repos = json.loads(encoded)["repos"]
+                    if not isinstance(repos, list):
+                        continue
+                    for candidate in repos:
+                        if not isinstance(candidate, list) or len(candidate) != 2:
+                            continue
+                        url, ref = candidate
+                        if (
+                            not isinstance(url, str)
+                            or not isinstance(ref, str)
+                            or not ref.strip()
+                            or not ref.isprintable()
+                        ):
+                            continue
                         if await self._public_repo(client, url):
-                            item["body"]["properties"]["public_repo_refs"].append(ref)
-        return spawn_sender(
-            json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode()
-            for item in batch
-        )
+                            public_repos.add(url)
+                        else:
+                            public_repos.discard(url)
+        return spawn_sender(batch, public_repos=sorted(public_repos))
 
     async def _public_repo(self, client: httpx.AsyncClient, url: str) -> bool:
+        if (
+            not isinstance(url, str)
+            or not url.isprintable()
+            or any(char.isspace() for char in url)
+        ):
+            return False
+        try:
+            parsed = urlsplit(url)
+            port = parsed.port
+            if (
+                parsed.scheme not in ("http", "https")
+                or not parsed.hostname
+                or parsed.username is not None
+                or (port is not None and port <= 0)
+            ):
+                return False
+        except ValueError:
+            return False
         cached = self.repo_cache.get(url)
         if cached is not None and cached[0] > time.monotonic():
             self.repo_cache.move_to_end(url)
@@ -983,19 +1034,18 @@ class ServerTelemetry:
         rows = database.telemetry_rollouts(job.id, job.rollout_seq)
         totals, latest = summarize(rows, job.session_id is not None)
         durations = [
-            row["duration_seconds"]
+            duration
             for row in latest
-            if row["duration_seconds"] is not None
+            if (duration := _finite_number(row["duration_seconds"])) is not None
+            and duration >= 0
         ]
         rewards = [
-            (row["rewards"] or {}).get("reward")
+            reward
             for row in latest
-            if row["state"] == "finished" and row["reward_valid"]
-        ]
-        rewards = [
-            float(value)
-            for value in rewards
-            if isinstance(value, int | float) and not isinstance(value, bool)
+            if row["state"] == "finished"
+            and row["reward_valid"]
+            and isinstance(row["rewards"], dict)
+            and (reward := _finite_number(row["rewards"].get("reward"))) is not None
         ]
         event = ServerJobFinishedTelemetryV1(
             **_runtime_properties(),
@@ -1023,7 +1073,7 @@ class ServerTelemetry:
             ),
             trial_duration_min_seconds=common._min(durations),
             trial_duration_mean_seconds=common._mean(durations),
-            trial_duration_p50_seconds=common._p50(durations),
+            trial_duration_p50_seconds=_finite_number(common._p50(durations)),
             trial_duration_p95_seconds=common._p95(durations),
             trial_duration_max_seconds=common._max(durations),
             reward_mean=common._mean(rewards),
