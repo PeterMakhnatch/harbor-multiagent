@@ -93,6 +93,24 @@ def _hermes_provider(
     return provider
 
 
+def _nonneg_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _nonempty_str(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _text_parts(parts: list[Any]) -> str:
+    return " ".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict)
+        and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
+    )
+
+
 class HermesOptions(InstalledAgentOptions):
     toolsets: Annotated[str | None, Cli("--toolsets")] = Field(
         default=None, description="Comma-separated Hermes toolsets."
@@ -255,7 +273,8 @@ class Hermes(BaseInstalledAgent):
         # alone cannot tell us whether the user selected an older Hermes release.
         self._version_was_pinned = version is not None
         self._last_run_was_resume = False
-        self._reported_session_metrics: tuple[str | None, int, int] | None = None
+        self._reported_session_metrics: tuple[str | None, int | None, int | None] | None
+        self._reported_session_metrics = None
         super().__init__(
             logs_dir,
             prompt_template_path,
@@ -431,8 +450,11 @@ class Hermes(BaseInstalledAgent):
             except json.JSONDecodeError:
                 continue
             # Session export format: single object with a messages array
-            if isinstance(parsed, dict) and "messages" in parsed:
-                messages.extend(parsed["messages"])
+            if not isinstance(parsed, dict):
+                continue
+            if "messages" in parsed:
+                if isinstance(batch := parsed["messages"], list):
+                    messages.extend(msg for msg in batch if isinstance(msg, dict))
             else:
                 messages.append(parsed)
 
@@ -452,9 +474,7 @@ class Hermes(BaseInstalledAgent):
             if role == "user":
                 content = msg.get("content", "")
                 if isinstance(content, list):
-                    content = " ".join(
-                        p.get("text", "") for p in content if p.get("type") == "text"
-                    )
+                    content = _text_parts(content)
                 if content:
                     steps.append(
                         Step(step_id=step_id, source="user", message=str(content))
@@ -464,48 +484,57 @@ class Hermes(BaseInstalledAgent):
             elif role == "assistant":
                 content = msg.get("content", "")
                 if isinstance(content, list):
-                    content = " ".join(
-                        p.get("text", "") for p in content if p.get("type") == "text"
-                    )
+                    content = _text_parts(content)
                 content = str(content) if content else ""
 
                 raw_tool_calls = msg.get("tool_calls")
-                if raw_tool_calls:
-                    tool_calls: list[ToolCall] = []
+                tool_calls: list[ToolCall] = []
+                if isinstance(raw_tool_calls, list):
                     for tc in raw_tool_calls:
-                        func = tc.get("function", {})
-                        args = func.get("arguments", "")
+                        if not isinstance(tc, dict):
+                            continue
+                        func = tc.get("function")
+                        if not isinstance(func, dict):
+                            func = {}
+                        args = func.get("arguments")
+                        if args is None or args == "":
+                            args = {}
                         if isinstance(args, str):
                             try:
                                 args = json.loads(args)
                             except json.JSONDecodeError:
                                 args = {"raw": args}
+                        if not isinstance(args, dict):
+                            args = {"value": args}
                         tool_calls.append(
                             ToolCall(
-                                tool_call_id=tc.get("id", str(uuid.uuid4())[:8]),
-                                function_name=func.get("name", "unknown"),
+                                tool_call_id=_nonempty_str(tc.get("id"))
+                                or uuid.uuid4().hex[:8],
+                                function_name=_nonempty_str(func.get("name"))
+                                or "unknown",
                                 arguments=args,
                             )
                         )
 
+                if tool_calls:
                     # Collect subsequent tool response messages
                     obs_results: list[ObservationResult] = []
                     while (
-                        i + 1 < len(messages) and messages[i + 1].get("role") == "tool"
+                        i + 1 < len(messages)
+                        and isinstance(tool_msg := messages[i + 1], dict)
+                        and tool_msg.get("role") == "tool"
                     ):
                         i += 1
-                        tool_msg = messages[i]
                         tool_content = tool_msg.get("content", "")
                         if isinstance(tool_content, list):
-                            tool_content = " ".join(
-                                p.get("text", "")
-                                for p in tool_content
-                                if p.get("type") == "text"
-                            )
+                            tool_content = _text_parts(tool_content)
+                        elif not isinstance(tool_content, (str, type(None))):
+                            tool_content = json.dumps(tool_content)
+                        call_id = _nonempty_str(tool_msg.get("tool_call_id"))
                         obs_results.append(
                             ObservationResult(
-                                source_call_id=tool_msg.get("tool_call_id"),
-                                content=str(tool_content) if tool_content else None,
+                                source_call_id=call_id,
+                                content=tool_content or None,
                             )
                         )
 
@@ -526,9 +555,11 @@ class Hermes(BaseInstalledAgent):
 
                 # Extract token usage if present
                 usage = msg.get("usage", {})
-                if usage:
-                    prompt_token_values.append(usage.get("prompt_tokens", 0))
-                    completion_token_values.append(usage.get("completion_tokens", 0))
+                if isinstance(usage, dict):
+                    if (prompt := _nonneg_int(usage.get("prompt_tokens"))) is not None:
+                        prompt_token_values.append(prompt)
+                    if (out := _nonneg_int(usage.get("completion_tokens"))) is not None:
+                        completion_token_values.append(out)
 
             i += 1
 
@@ -574,11 +605,18 @@ class Hermes(BaseInstalledAgent):
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
         session_path = self.logs_dir / "hermes-session.jsonl"
-        if not session_path.exists():
+        atif_path = self.logs_dir / "trajectory.json"
+        try:
+            atif_path.unlink(missing_ok=True)
+            session_path = session_path.resolve(strict=True)
+            root = self.logs_dir.resolve()
+            if root not in session_path.parents or not session_path.is_file():
+                return
+            jsonl_text = session_path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
             return
 
         session_id = str(uuid.uuid4())
-        jsonl_text = session_path.read_text()
         native_session_id = self._extract_native_session_id(jsonl_text)
 
         try:
@@ -589,13 +627,10 @@ class Hermes(BaseInstalledAgent):
 
         if trajectory:
             try:
-                atif_path = self.logs_dir / "trajectory.json"
                 atif_path.write_text(json.dumps(trajectory.to_json_dict(), indent=2))
                 if trajectory.final_metrics:
-                    prompt_tokens = trajectory.final_metrics.total_prompt_tokens or 0
-                    completion_tokens = (
-                        trajectory.final_metrics.total_completion_tokens or 0
-                    )
+                    prompt = trajectory.final_metrics.total_prompt_tokens
+                    completion = trajectory.final_metrics.total_completion_tokens
                     previous = self._reported_session_metrics
                     if (
                         self._last_run_was_resume
@@ -605,14 +640,19 @@ class Hermes(BaseInstalledAgent):
                             or previous[0] is None
                             or native_session_id == previous[0]
                         )
-                        and prompt_tokens >= previous[1]
-                        and completion_tokens >= previous[2]
+                        and (prompt is None or prompt >= (previous[1] or 0))
+                        and (completion is None or completion >= (previous[2] or 0))
                     ):
-                        context.n_input_tokens = prompt_tokens - previous[1]
-                        context.n_output_tokens = completion_tokens - previous[2]
+                        native_session_id = native_session_id or previous[0]
+                        _, prompt_tokens, completion_tokens = previous
                     else:
-                        context.n_input_tokens = prompt_tokens
-                        context.n_output_tokens = completion_tokens
+                        prompt_tokens = completion_tokens = None
+                    if prompt is not None:
+                        context.n_input_tokens = prompt - (prompt_tokens or 0)
+                        prompt_tokens = prompt
+                    if completion is not None:
+                        context.n_output_tokens = completion - (completion_tokens or 0)
+                        completion_tokens = completion
                     self._reported_session_metrics = (
                         native_session_id,
                         prompt_tokens,
