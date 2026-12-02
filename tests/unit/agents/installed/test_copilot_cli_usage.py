@@ -254,6 +254,220 @@ class TestCopilotCliUsageFile:
         assert (temp_dir / "trajectory.json").exists()
 
 
+@pytest.mark.parametrize(
+    "filename", ["copilot-usage.json", "copilot-usage-baseline.json"]
+)
+def test_usage_ignores_escaping_symlinks(tmp_path, filename):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    outside = tmp_path / "snapshot.json"
+    outside.write_text(json.dumps(_REAL_SNAPSHOT))
+    (logs / filename).symlink_to(outside)
+
+    if filename == "copilot-usage.json":
+        context = _populate(logs, None)
+        assert context.n_input_tokens is None
+        assert context.n_output_tokens == 0
+        assert context.cost_usd is None
+    else:
+        context = _populate(logs, _REAL_SNAPSHOT)
+        assert context.n_input_tokens == 16198
+        assert context.cost_usd == pytest.approx(0.0405435)
+
+
+def test_escaping_jsonl_cannot_produce_or_leave_a_stale_trajectory(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    outside = tmp_path / "events"
+    outside.write_text(json.dumps(_STDOUT_EVENTS[0]))
+    (logs / "copilot-cli.jsonl").symlink_to(outside)
+    atif = logs / "trajectory.json"
+    atif.write_text("stale trajectory")
+
+    context = AgentContext()
+    CopilotCli(logs_dir=logs).populate_context_post_run(context)
+    assert not atif.exists()
+    assert context.n_output_tokens is None
+
+
+def test_reads_contained_logs_with_utf8_replacement(tmp_path):
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "events").write_bytes(
+        b'{"type":"user.message","data":{"content":"\xff"}}'
+    )
+    (tmp_path / "copilot-cli.jsonl").symlink_to(nested / "events")
+    (tmp_path / "copilot-usage.json").write_bytes(
+        json.dumps(_REAL_SNAPSHOT).encode().replace(b"gpt-6.1-sol", b"model-\xff")
+    )
+
+    context = AgentContext()
+    CopilotCli(logs_dir=tmp_path).populate_context_post_run(context)
+    assert context.model_usage["model-\ufffd"].n_input_tokens == 16198
+    assert (
+        json.loads((tmp_path / "trajectory.json").read_text())["steps"][0]["message"]
+        == "\ufffd"
+    )
+
+
+def test_nonregular_logs_do_not_mask_valid_usage(tmp_path):
+    (tmp_path / "copilot-cli.jsonl").mkdir()
+    (tmp_path / "copilot-usage-baseline.json").mkdir()
+    (tmp_path / "copilot-usage.json").write_text(json.dumps(_REAL_SNAPSHOT))
+    context = AgentContext()
+    CopilotCli(logs_dir=tmp_path).populate_context_post_run(context)
+    assert context.n_input_tokens == 16198
+    assert not (tmp_path / "trajectory.json").exists()
+
+
+def test_trajectory_write_refuses_new_symlink_and_keeps_context(tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    atif = logs / "trajectory.json"
+    outside = tmp_path / "keep.txt"
+    outside.write_text("keep")
+    original_unlink = Path.unlink
+
+    def replace_after_unlink(path, *, missing_ok=False):
+        original_unlink(path, missing_ok=missing_ok)
+        if path == atif:
+            path.symlink_to(outside)
+
+    monkeypatch.setattr(Path, "unlink", replace_after_unlink)
+    context = _populate(logs, _REAL_SNAPSHOT)
+    assert atif.is_symlink()
+    assert outside.read_text() == "keep"
+    assert context.n_output_tokens == 5
+    assert context.cost_usd == pytest.approx(0.0405435)
+
+
+@pytest.mark.parametrize(
+    "counter",
+    [
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "cacheWriteTokens",
+        "reasoningTokens",
+    ],
+)
+@pytest.mark.parametrize("invalid", [True, -1, 1.0, "1"])
+def test_invalid_snapshot_token_rejects_usage(tmp_path, counter, invalid):
+    metrics = _model_metrics(input_tokens=7, output_tokens=3)
+    metrics["usage"][counter] = invalid
+    context = _populate(tmp_path, _snapshot({"model": metrics}))
+    assert context.model_usage is None
+    assert context.n_input_tokens is None
+    assert context.n_output_tokens == 0
+
+
+@pytest.mark.parametrize("field", ["totalNanoAiu", "totalPremiumRequestCost"])
+@pytest.mark.parametrize("invalid", [True, -1, float("nan"), float("inf"), "1"])
+def test_invalid_snapshot_amount_rejects_usage(tmp_path, field, invalid):
+    metrics = _model_metrics(input_tokens=7, output_tokens=3)
+    snapshot = _snapshot({"model": metrics})
+    (metrics if field == "totalNanoAiu" else snapshot)[field] = invalid
+    context = _populate(tmp_path, snapshot)
+    assert context.model_usage is None
+    assert context.n_output_tokens == 0
+
+
+def test_regressed_baseline_clamps_counters_without_losing_valid_delta(tmp_path):
+    before = _model_metrics(
+        input_tokens=8,
+        output_tokens=3,
+        cache_read=4,
+        cache_write=2,
+        reasoning=1,
+        nano_aiu=50,
+    )
+    after = _model_metrics(input_tokens=2, output_tokens=5, nano_aiu=40)
+    context = _populate(
+        tmp_path,
+        _snapshot({"model": after}),
+        baseline=_snapshot({"model": before}, premium_requests=2),
+    )
+    assert (
+        context.n_input_tokens,
+        context.n_output_tokens,
+        context.n_cache_tokens,
+    ) == (0, 2, 0)
+    assert context.cost_usd is None
+    usage = context.metadata["copilot_usage"]
+    assert usage["nano_aiu"] is None
+    assert (
+        usage["premium_requests"]
+        == usage["reasoning_tokens"]
+        == usage["cache_write_tokens"]
+        == 0
+    )
+
+
+def test_nonfinite_usage_totals_are_not_reported(tmp_path, monkeypatch):
+    metrics = _model_metrics(input_tokens=7, output_tokens=3, nano_aiu=1e308)
+    snapshot = _snapshot({"model1": metrics, "model2": metrics})
+    context = _populate(tmp_path, snapshot)
+    assert context.metadata["copilot_usage"]["nano_aiu"] is None
+    assert context.cost_usd == pytest.approx(2e297)
+    # Exercise USD overflow with two models instead of billions of models.
+    monkeypatch.setattr("harbor.agents.installed.copilot_cli._USD_PER_NANO_AIU", 1.0)
+    context = _populate(tmp_path, snapshot)
+    assert context.cost_usd is None
+    assert context.n_output_tokens == 6
+
+
+@pytest.mark.parametrize("invalid", [True, -2, 2.5, "2"])
+@pytest.mark.parametrize("field", ["input_tokens", "output_tokens"])
+def test_malformed_stream_usage_is_salvaged_without_partial_totals(
+    tmp_path, field, invalid
+):
+    malformed = {
+        "type": "usage",
+        "input_tokens": 30,
+        "output_tokens": 20,
+        field: invalid,
+    }
+    events = [
+        {
+            "type": "assistant.message",
+            "data": {"content": "first", "outputTokens": invalid},
+        },
+        malformed,
+        {"type": "assistant.message", "data": {"content": "next", "outputTokens": 5}},
+        {"type": "usage", "input_tokens": 7, "output_tokens": 3},
+    ]
+    (tmp_path / "copilot-cli.jsonl").write_text("\n".join(map(json.dumps, events)))
+    context = AgentContext()
+    CopilotCli(logs_dir=tmp_path).populate_context_post_run(context)
+    assert (context.n_input_tokens, context.n_output_tokens) == (7, 8)
+    first, salvaged, last = json.loads((tmp_path / "trajectory.json").read_text())[
+        "steps"
+    ]
+    assert first["message"] == "first" and not first.get("metrics")
+    assert salvaged["extra"]["raw_event"] == malformed
+    assert last["message"] == "next"
+
+
+def test_missing_or_null_stream_counts_mean_zero(tmp_path):
+    events = [
+        {"type": "assistant.message", "data": {"content": "one", "outputTokens": None}},
+        {"type": "usage", "input_tokens": None},
+        {"type": "assistant.message", "data": {"content": "two"}},
+        {"type": "usage", "output_tokens": None},
+    ]
+    (tmp_path / "copilot-cli.jsonl").write_text("\n".join(map(json.dumps, events)))
+    context = AgentContext()
+    CopilotCli(logs_dir=tmp_path).populate_context_post_run(context)
+    assert context.n_output_tokens == 0
+    assert context.n_input_tokens is None
+    steps = json.loads((tmp_path / "trajectory.json").read_text())["steps"]
+    assert [s["message"] for s in steps] == ["one", "two"]
+    assert all(
+        s["metrics"]["prompt_tokens"] == s["metrics"]["completion_tokens"] == 0
+        for s in steps
+    )
+
+
 class TestCopilotCliUsageCommand:
     @staticmethod
     def _environment() -> AsyncMock:
