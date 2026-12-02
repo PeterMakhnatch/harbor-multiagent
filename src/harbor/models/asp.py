@@ -4,9 +4,17 @@ Schema: https://github.com/kobe0938/harbor/blob/8ee7f0188b4c55aeca47d90b430da24b
 Harbor uses the connection object directly; no .asp.json file is required.
 """
 
+import unicodedata
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 
 class _ASPModel(BaseModel):
@@ -17,6 +25,19 @@ class _ASPModel(BaseModel):
     def reject_explicit_null(cls, value: Any) -> Any:
         if isinstance(value, dict) and any(item is None for item in value.values()):
             raise ValueError("ASP optional fields must be omitted rather than null")
+        return value
+
+    @field_validator("*")
+    @classmethod
+    def reject_invalid_text(cls, value: Any, info: ValidationInfo) -> Any:
+        if not isinstance(value, str):
+            return value
+        if not value.strip():
+            raise ValueError("text fields must not be blank")
+        if info.field_name != "host" and any(
+            unicodedata.category(character) == "Cc" for character in value
+        ):
+            raise ValueError("text fields must not contain control characters")
         return value
 
 
