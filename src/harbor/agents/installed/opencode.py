@@ -1,5 +1,6 @@
 import copy
 import json
+import math
 import shlex
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -515,7 +516,7 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
             return datetime.fromtimestamp(
                 timestamp_ms / 1000, tz=timezone.utc
             ).isoformat()
-        except (OSError, ValueError, OverflowError):
+        except (OSError, ValueError, OverflowError, TypeError):
             return None
 
     @staticmethod
@@ -529,7 +530,7 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
             for part in parts
             if isinstance(part, dict) and part.get("type") == "text"
         ]
-        joined = "\n".join(text for text in texts if text)
+        joined = "\n".join(text for text in texts if isinstance(text, str) and text)
         return joined or None
 
     def _parse_stdout(self) -> list[dict[str, Any]]:
@@ -544,7 +545,9 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
             if not line:
                 continue
             try:
-                events.append(json.loads(line))
+                event = json.loads(line)
+                if isinstance(event, dict):
+                    events.append(event)
             except json.JSONDecodeError:
                 continue
         return events
@@ -563,6 +566,30 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
             else:
                 messages.append(str(error))
         return messages
+
+    @staticmethod
+    def _dict_or_empty(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _parse_cost(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            cost = float(value)
+        except OverflowError:
+            return None
+        return cost if math.isfinite(cost) else None
+
+    @staticmethod
+    def _parse_token_count(value: Any) -> int:
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return 0
 
     def _convert_events_to_trajectory(
         self, events: list[dict[str, Any]]
@@ -587,7 +614,7 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
         session_id: str | None = None
         for event in events:
             sid = event.get("sessionID")
-            if sid:
+            if isinstance(sid, str) and sid:
                 session_id = sid
                 break
 
@@ -598,6 +625,7 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
         current_turn: dict[str, Any] | None = None
         user_message: str | None = None
         user_timestamp: int | None = None
+        missing_cost = False
 
         for event in events:
             etype = event.get("type")
@@ -609,22 +637,31 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
                 continue
 
             if etype == "step_start":
+                if current_turn is not None and current_turn["parts"]:
+                    turns.append(current_turn)
+                    missing_cost = True
                 current_turn = {
                     "parts": [],
-                    "finish": None,
+                    "finish": {},
                     "timestamp": event.get("timestamp"),
                 }
                 continue
 
             if etype == "step_finish":
                 if current_turn is not None:
-                    current_turn["finish"] = event.get("part", {})
+                    current_turn["finish"] = self._dict_or_empty(event.get("part"))
                     turns.append(current_turn)
                     current_turn = None
                 continue
 
             if current_turn is not None and etype in ("text", "reasoning", "tool_use"):
-                current_turn["parts"].append(event.get("part", {}))
+                part = event.get("part")
+                if isinstance(part, dict) and part:
+                    current_turn["parts"].append(part)
+
+        if current_turn is not None and current_turn["parts"]:
+            turns.append(current_turn)
+            missing_cost = True
 
         steps: list[Step] = []
         step_id = 1
@@ -645,21 +682,25 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
 
                 if ptype == "text":
                     text = part.get("text", "")
-                    if text:
+                    if isinstance(text, str) and text:
                         text_parts.append(text)
 
                 elif ptype == "reasoning":
                     reasoning = part.get("text", "")
-                    if reasoning:
+                    if isinstance(reasoning, str) and reasoning:
                         reasoning_parts.append(reasoning)
 
                 elif ptype == "tool":
-                    state = part.get("state", {})
-                    tool_name = part.get("tool", "")
+                    state = self._dict_or_empty(part.get("state"))
+                    tool_name = part.get("tool")
+                    if not isinstance(tool_name, str) or not tool_name:
+                        continue
                     tool_input = state.get("input", {})
                     tool_output = state.get("output")
                     tool_error = state.get("error")
                     call_id = part.get("callID", part.get("id", ""))
+                    if not isinstance(call_id, str):
+                        call_id = ""
 
                     if not isinstance(tool_input, dict):
                         tool_input = {"value": tool_input} if tool_input else {}
@@ -687,18 +728,20 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
                             )
                         )
 
-            # Extract metrics from step_finish
-            finish = turn.get("finish", {})
-            tokens = finish.get("tokens", {})
-            cost = finish.get("cost", 0) or 0
-            input_tok = tokens.get("input", 0) or 0
-            output_tok = tokens.get("output", 0) or 0
-            reasoning_tok = tokens.get("reasoning", 0) or 0
-            cache = tokens.get("cache", {})
-            cache_read = cache.get("read", 0) or 0
-            cache_write = cache.get("write", 0) or 0
+            # Extract metrics from step_finish, if present.
+            finish = turn["finish"]
+            tokens = self._dict_or_empty(finish.get("tokens"))
+            cost = self._parse_cost(finish.get("cost"))
+            input_tok = self._parse_token_count(tokens.get("input"))
+            output_tok = self._parse_token_count(tokens.get("output"))
+            reasoning_tok = self._parse_token_count(tokens.get("reasoning"))
+            cache = self._dict_or_empty(tokens.get("cache"))
+            cache_read = self._parse_token_count(cache.get("read"))
+            cache_write = self._parse_token_count(cache.get("write"))
 
-            total_cost += cost
+            if cost is None and (input_tok or output_tok or cache_read):
+                missing_cost = True
+            total_cost += cost or 0
             total_input_tokens += input_tok + cache_read
             total_output_tokens += output_tok
             total_cache_read += cache_read
@@ -773,7 +816,9 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
             total_prompt_tokens=total_input_tokens or None,
             total_completion_tokens=total_output_tokens or None,
             total_cached_tokens=total_cache_read or None,
-            total_cost_usd=total_cost if total_cost else None,
+            total_cost_usd=total_cost
+            if total_cost and not missing_cost and math.isfinite(total_cost)
+            else None,
             total_steps=len(steps),
         )
 
