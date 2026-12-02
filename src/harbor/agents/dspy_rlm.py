@@ -11,28 +11,137 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import math
+import re
 import shlex
 from collections.abc import Callable
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, override
+from urllib.parse import urlsplit
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
-from harbor.agents.agent_auth_resolution import require_api_key_for_default_endpoint
-from harbor.agents.capabilities import AgentCapabilities
+from harbor.agents.agent_auth_resolution import (
+    ModelConnectionSpec,
+    ProviderAccess,
+    require_api_key_for_default_endpoint,
+)
 from harbor.agents.base import BaseAgent
-from harbor.agents.agent_auth_resolution import ModelConnectionSpec, ProviderAccess
+from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.options import AgentOptions
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.llms.litellm_config import (
     LITELLM_BASE_URL_OVERRIDES,
-    litellm_credential_kwargs,
     litellm_api_base,
+    litellm_credential_kwargs,
     litellm_model_name,
 )
-from harbor.models.model_api_format import ModelApiFormat
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
+from harbor.models.model_api_format import ModelApiFormat
+from harbor.utils.env import (
+    is_sensitive_env_key,
+    resolve_env_vars,
+    sensitive_header_secrets,
+)
+
+_CREDENTIAL_ASSIGNMENT_RE = re.compile(
+    r"(?i)(\b(?:api[_-]?key|(?:access|auth)[_-]?token|token|password)\b"
+    r"\s*[\"']?\s*[=:]\s*)(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}&]+)"
+)
+_AUTHORIZATION_BEARER_RE = re.compile(
+    r"(?i)(\bAuthorization\s*:\s*Bearer\s+)([^\s,;]+)"
+)
+
+
+def _validate_text(value: Any, name: str, *, allow_controls: bool = True) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")  # noqa: TRY004
+    if "\0" in value:
+        raise ValueError(f"{name} must not contain NUL")
+    if not allow_controls and any(
+        ord(character) < 32 or 127 <= ord(character) <= 159 for character in value
+    ):
+        raise ValueError(f"{name} must not contain control characters")
+    return value
+
+
+def _validate_model_name(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    value = _validate_text(value, name, allow_controls=False)
+    if not value or value != value.strip():
+        raise ValueError(f"{name} must be non-empty and have no surrounding whitespace")
+    return value
+
+
+def _validate_base_url(value: Any) -> str | None:
+    if value is None:
+        return None
+    value = _validate_text(value, "base_url", allow_controls=False)
+    error = ValueError(
+        "base_url must be an absolute HTTP(S) URL with a valid host and port"
+    )
+    if any(character.isspace() for character in value):
+        raise ValueError("base_url must not contain whitespace")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        raise error from None
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or (port is not None and port <= 0)
+    ):
+        raise error
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("base_url must not contain embedded credentials")
+    return value
+
+
+def _positive_integer(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        value = None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"{name} must be a positive finite integer") from None
+    if not number.is_finite() or number <= 0 or number != number.to_integral_value():
+        raise ValueError(f"{name} must be a positive finite integer")
+    return int(number)
+
+
+def _result_text(result: Any, field: str) -> str | None:
+    value = getattr(result, field, None)
+    if value is None or isinstance(value, str):
+        return value
+    return str(value)
+
+
+def _usage_number(value: Any, *, integer: bool = False) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        if not math.isfinite(value) or value < 0:
+            return None
+        if integer:
+            return int(value) if int(value) == value else None
+    except (OverflowError, ValueError):
+        return None
+    return value
+
+
+def _json_safe(value: Any, ancestors: tuple[int, ...] = ()) -> Any:
+    if id(value) in ancestors:
+        return "<circular reference>"
+    if isinstance(value, dict):
+        nested = (*ancestors, id(value))
+        return {str(key): _json_safe(item, nested) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item, (*ancestors, id(value))) for item in value]
+    return json.loads(json.dumps(value, default=str))
 
 
 class DspyImportError(ImportError):
@@ -59,12 +168,15 @@ def _require_dspy():
 def _format_exec_result(result: ExecResult, empty_msg: str = "(no output)") -> str:
     """Format an ExecResult into a human-readable string for RLM tools."""
     parts = []
-    if result.stdout:
-        parts.append(result.stdout)
-    if result.stderr:
-        parts.append(f"[stderr] {result.stderr}")
-    if result.return_code != 0:
-        parts.append(f"[exit code {result.return_code}]")
+    stdout = _result_text(result, "stdout")
+    stderr = _result_text(result, "stderr")
+    return_code = getattr(result, "return_code", None)
+    if stdout:
+        parts.append(stdout)
+    if stderr:
+        parts.append(f"[stderr] {stderr}")
+    if return_code != 0:
+        parts.append(f"[exit code {return_code}]")
     return "\n".join(parts) if parts else empty_msg
 
 
@@ -87,8 +199,8 @@ class EnvironmentToolBridge:
     ) -> None:
         self._env = environment
         self._loop = loop
-        self._cwd = cwd
-        self._timeout_sec = timeout_sec
+        self._cwd = _validate_text(cwd, "cwd", allow_controls=False)
+        self._timeout_sec = _positive_integer(timeout_sec, "timeout_sec")
 
     def _run_async(self, coro) -> Any:
         """Schedule an async coroutine on the captured loop and block for result.
@@ -114,17 +226,23 @@ class EnvironmentToolBridge:
 
     def exec_command(self, command: str, cwd: str | None = None) -> str:
         """Execute a shell command in the environment. Returns stdout+stderr."""
+        _validate_text(command, "command")
+        if cwd is not None:
+            _validate_text(cwd, "cwd", allow_controls=False)
         return _format_exec_result(self._exec(command, cwd))
 
     def read_file(self, path: str) -> str:
         """Read a file from the environment. Returns file contents."""
+        _validate_text(path, "path", allow_controls=False)
         result = self._exec(f"cat {shlex.quote(path)}")
-        if result.return_code != 0:
-            return f"[error] {result.stderr or 'file not found'}"
-        return result.stdout or ""
+        if getattr(result, "return_code", None) != 0:
+            return f"[error] {_result_text(result, 'stderr') or 'file not found'}"
+        return _result_text(result, "stdout") or ""
 
     def write_file(self, path: str, content: str) -> str:
         """Write content to a file in the environment."""
+        _validate_text(path, "path", allow_controls=False)
+        _validate_text(content, "content")
         # Only single quotes need escaping for single-quoted shell strings.
         # Backslashes are literal inside single quotes, so no doubling needed.
         escaped = content.replace("'", "'\\''")
@@ -134,38 +252,45 @@ class EnvironmentToolBridge:
             f'mkdir -p "$(dirname {shlex.quote(path)})" && '
             f"printf '%s' '{escaped}' > {shlex.quote(path)}"
         )
-        if result.return_code != 0:
-            return f"[error] {result.stderr or 'write failed'}"
+        if getattr(result, "return_code", None) != 0:
+            return f"[error] {_result_text(result, 'stderr') or 'write failed'}"
         return "ok"
 
     def list_directory(self, path: str = ".") -> str:
         """List files and directories. Returns ls -la output."""
+        _validate_text(path, "path", allow_controls=False)
         result = self._exec(f"ls -la {shlex.quote(path)}")
-        if result.return_code != 0:
-            return f"[error] {result.stderr or 'directory not found'}"
-        return result.stdout or ""
+        if getattr(result, "return_code", None) != 0:
+            return f"[error] {_result_text(result, 'stderr') or 'directory not found'}"
+        return _result_text(result, "stdout") or ""
 
     def find_files(self, pattern: str, path: str = ".") -> str:
         """Find files matching a glob pattern."""
+        _validate_text(pattern, "pattern")
+        _validate_text(path, "path", allow_controls=False)
         result = self._exec(
             f"find {shlex.quote(path)} -name {shlex.quote(pattern)} -type f 2>/dev/null | head -50"
         )
-        if result.return_code != 0:
-            return f"[error] {result.stderr or 'find failed'}"
-        return result.stdout or "(no matches)"
+        if getattr(result, "return_code", None) != 0:
+            return f"[error] {_result_text(result, 'stderr') or 'find failed'}"
+        return _result_text(result, "stdout") or "(no matches)"
 
     def search_content(self, pattern: str, path: str = ".", file_glob: str = "") -> str:
         """Search file contents with grep. Returns matching lines."""
+        _validate_text(pattern, "pattern")
+        _validate_text(path, "path", allow_controls=False)
+        _validate_text(file_glob, "file_glob")
         glob_flag = f"--include={shlex.quote(file_glob)}" if file_glob else ""
         result = self._exec(
             f"grep -rn {glob_flag} {shlex.quote(pattern)} {shlex.quote(path)} 2>/dev/null | head -100"
         )
-        if result.return_code != 0:
+        if getattr(result, "return_code", None) != 0:
             return "(no matches)"
-        return result.stdout or "(no matches)"
+        return _result_text(result, "stdout") or "(no matches)"
 
     def apply_patch(self, patch: str) -> str:
         """Apply a unified diff patch. The patch should be in unified diff format."""
+        _validate_text(patch, "patch")
         escaped = patch.replace("'", "'\\''")
         return _format_exec_result(
             self._exec(f"printf '%s' '{escaped}' | patch -p1 --no-backup-if-mismatch"),
@@ -222,6 +347,27 @@ class DspyRlmOptions(AgentOptions):
         default=None,
         description="Model name for the RLM sub-LM.",
     )
+
+    @field_validator(
+        "max_iterations",
+        "max_llm_calls",
+        "max_output_chars",
+        "tool_timeout_sec",
+        mode="before",
+    )
+    @classmethod
+    def validate_positive_integer(cls, value: Any) -> int:
+        return _positive_integer(value, "option")
+
+    @field_validator("sub_model_name", mode="before")
+    @classmethod
+    def validate_sub_model_name(cls, value: Any) -> str | None:
+        return _validate_model_name(value, "sub_model_name")
+
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def validate_base_url(cls, value: Any) -> str | None:
+        return _validate_base_url(value)
 
 
 class DspyRlmAgent(BaseAgent):
@@ -280,6 +426,9 @@ class DspyRlmAgent(BaseAgent):
         sub_model_name: str | None = None,
         **kwargs,
     ):
+        _validate_model_name(model_name, "model_name")
+        _validate_text(working_dir, "working_dir", allow_controls=False)
+        _validate_text(signature, "signature", allow_controls=False)
         super().__init__(
             logs_dir=logs_dir,
             model_name=model_name,
@@ -311,7 +460,6 @@ class DspyRlmAgent(BaseAgent):
     @override
     async def setup(self, environment: BaseEnvironment) -> None:
         """No container-side setup needed — RLM runs host-side."""
-        pass
 
     def _augment_instruction(self, instruction: str) -> str:
         """Append MCP server info to the instruction, matching terminus_2 pattern."""
@@ -375,9 +523,10 @@ class DspyRlmAgent(BaseAgent):
             cwd=self.options.working_dir,
             timeout_sec=15,
         )
-        file_tree = tree_result.stdout or "(empty)"
+        file_tree = _result_text(tree_result, "stdout") or "(empty)"
 
-        lm = dspy.LM(
+        lm = self._create_lm(
+            dspy,
             litellm_model_name(
                 self.model_name,
                 model_api_format=self._model_api_format,
@@ -394,7 +543,7 @@ class DspyRlmAgent(BaseAgent):
             max_tokens=16_000,
         )
         sub_lm = (
-            dspy.LM(self.options.sub_model_name, max_tokens=8_000)
+            self._create_lm(dspy, self.options.sub_model_name, max_tokens=8_000)
             if self.options.sub_model_name
             else None
         )
@@ -428,6 +577,36 @@ class DspyRlmAgent(BaseAgent):
         finally:
             self._populate_context(context, prediction, lm)
 
+    def _create_lm(self, dspy_module, *args, **kwargs):
+        try:
+            return dspy_module.LM(*args, **kwargs)
+        except Exception as error:
+            self._redact_exception(error)
+            raise
+
+    def _redact_exception(self, error: Exception) -> None:
+        error.args = tuple(
+            self._redact_text(argument) if isinstance(argument, str) else argument
+            for argument in error.args
+        )
+
+    def _redact_text(self, text: str) -> str:
+        secrets: set[str] = set()
+        for name, value in self._extra_env.items():
+            if not (is_sensitive_env_key(name) or name == self._model_api_key_name):
+                continue
+            try:
+                resolved = resolve_env_vars({name: value})[name]
+            except (TypeError, ValueError):
+                continue
+            if isinstance(resolved, str) and resolved:
+                secrets.add(resolved)
+                secrets.update(sensitive_header_secrets(resolved))
+        for secret in sorted(secrets, key=len, reverse=True):
+            text = text.replace(secret, "[REDACTED]")
+        text = _AUTHORIZATION_BEARER_RE.sub(r"\1[REDACTED]", text)
+        return _CREDENTIAL_ASSIGNMENT_RE.sub(r"\1[REDACTED]", text)
+
     def _execute_rlm(
         self,
         dspy_module,
@@ -436,8 +615,12 @@ class DspyRlmAgent(BaseAgent):
         input_kwargs: dict[str, str],
     ):
         """Run the RLM forward pass (called from executor thread)."""
-        dspy_module.configure(lm=lm, track_usage=True)
-        return rlm(**input_kwargs)
+        try:
+            dspy_module.configure(lm=lm, track_usage=True)
+            return rlm(**input_kwargs)
+        except Exception as error:
+            self._redact_exception(error)
+            raise
 
     def _save_logs(self, prediction) -> None:
         """Save RLM trajectory and solution to the logs directory."""
@@ -445,24 +628,31 @@ class DspyRlmAgent(BaseAgent):
         logs_dir.mkdir(parents=True, exist_ok=True)
 
         solution = self._extract_solution(prediction)
-        (logs_dir / "solution.txt").write_text(solution)
+        (logs_dir / "solution.txt").write_text(solution, encoding="utf-8")
 
         trajectory = getattr(prediction, "trajectory", None)
         if trajectory:
-            (logs_dir / "trajectory.json").write_text(
-                json.dumps(trajectory, indent=2, default=str)
-            )
+            try:
+                serialized = json.dumps(trajectory, indent=2, default=str)
+            except (TypeError, ValueError):
+                serialized = json.dumps(_json_safe(trajectory), indent=2)
+            (logs_dir / "trajectory.json").write_text(serialized, encoding="utf-8")
 
         final_reasoning = getattr(prediction, "final_reasoning", None)
         if final_reasoning:
-            (logs_dir / "final_reasoning.txt").write_text(str(final_reasoning))
+            (logs_dir / "final_reasoning.txt").write_text(
+                str(final_reasoning), encoding="utf-8"
+            )
 
     def _extract_solution(self, prediction) -> str:
         """Extract the solution string from the prediction."""
-        output_fields = list(prediction.keys())
-        if not output_fields:
+        try:
+            output_fields = list(prediction.keys())
+            return (
+                str(prediction[output_fields[0]]) if output_fields else str(prediction)
+            )
+        except (AttributeError, IndexError, KeyError, TypeError):
             return str(prediction)
-        return str(prediction[output_fields[0]])
 
     def _populate_context(
         self,
@@ -483,21 +673,37 @@ class DspyRlmAgent(BaseAgent):
                 total_input = 0
                 total_output = 0
                 for lm_usage in usage.values():
-                    total_input += lm_usage.get("input_tokens", 0)
-                    total_output += lm_usage.get("output_tokens", 0)
-                context.n_input_tokens = total_input
-                context.n_output_tokens = total_output
+                    if not isinstance(lm_usage, dict):
+                        continue
+                    input_tokens = _usage_number(
+                        lm_usage.get("input_tokens", 0), integer=True
+                    )
+                    output_tokens = _usage_number(
+                        lm_usage.get("output_tokens", 0), integer=True
+                    )
+                    total_input += input_tokens or 0
+                    total_output += output_tokens or 0
+                context.n_input_tokens = int(total_input)
+                context.n_output_tokens = int(total_output)
         except (AttributeError, TypeError):
             pass
 
         try:
-            cost = sum(x.get("cost", 0) or 0 for x in lm.history if isinstance(x, dict))
-            if cost > 0:
+            costs = [
+                _usage_number(entry.get("cost", 0))
+                for entry in lm.history
+                if isinstance(entry, dict)
+            ]
+            cost = sum(value for value in costs if value is not None)
+            if cost > 0 and math.isfinite(cost):
                 context.cost_usd = cost
         except (AttributeError, TypeError):
             pass
 
-        trajectory = getattr(prediction, "trajectory", None)
-        if trajectory:
-            context.metadata = context.metadata or {}
-            context.metadata["rlm_trajectory_steps"] = len(trajectory)
+        try:
+            trajectory = getattr(prediction, "trajectory", None)
+            if trajectory:
+                context.metadata = context.metadata or {}
+                context.metadata["rlm_trajectory_steps"] = len(trajectory)
+        except (AttributeError, TypeError, ValueError):
+            pass
