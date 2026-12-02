@@ -2,9 +2,10 @@
 
 import copy
 import json
+import os
 import re
 import shutil
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -288,6 +289,89 @@ class DockerComposeProcessor:
         target_path.write_text(content)
 
 
+def _ignored_name(name: str) -> bool:
+    return name in (".git", "__pycache__") or name.endswith(".pyc")
+
+
+def _ignore_copy(_directory: str, names: list[str]) -> set[str]:
+    return {name for name in names if _ignored_name(name)}
+
+
+def _ignored_path(path: Path) -> bool:
+    return any(_ignored_name(part) for part in path.parts)
+
+
+def _validate_build_context(source_dir: Path, context: str) -> Path:
+    if not isinstance(context, str) or not context or "\0" in context:
+        raise ValueError(f"Invalid build.context: {context!r}")
+    relative = Path(context)
+    windows = PureWindowsPath(context)
+    if (
+        relative.anchor
+        or windows.anchor
+        or ".." in relative.parts
+        or ".." in windows.parts
+    ):
+        raise ValueError(f"Invalid build.context: {context!r}")
+    path = source_dir / relative
+    root = source_dir.resolve()
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Invalid build.context: {context!r}") from exc
+    if (
+        not resolved.is_relative_to(root)
+        or _ignored_path(relative)
+        or _ignored_path(resolved.relative_to(root))
+    ):
+        raise ValueError(f"Invalid build.context: {context!r}")
+    return path
+
+
+def _validate_source_tree(
+    source_dir: Path, *, max_depth: int = 64, max_entries: int = 100_000
+) -> None:
+    root = source_dir.resolve(strict=True)
+    pending: list[tuple[Path, frozenset[Path]]] = [(root, frozenset())]
+    entries = 0
+    while pending:
+        path, ancestors = pending.pop()
+        if len(ancestors) > max_depth:
+            raise ValueError(f"Source tree exceeds depth limit {max_depth}: {path}")
+        descendants = ancestors | {path}
+        depth = len(descendants)
+        with os.scandir(path) as children:
+            for child in children:
+                if child.name in (".git", "__pycache__"):
+                    continue
+                entries += 1
+                if entries > max_entries:
+                    raise ValueError(f"Source tree exceeds entry limit {max_entries}")
+                if depth > max_depth:
+                    raise ValueError(
+                        f"Source tree exceeds depth limit {max_depth}: {child.path}"
+                    )
+                if child.is_symlink() or child.is_junction():
+                    link = Path(child.path)
+                    try:
+                        resolved = link.resolve(strict=True)
+                    except (OSError, RuntimeError) as exc:
+                        raise ValueError(f"Invalid symlink: {link}") from exc
+                    if not resolved.is_relative_to(root):
+                        raise ValueError(f"Symlink escapes source directory: {link}")
+                    if _ignored_path(resolved.relative_to(root)):
+                        raise ValueError(f"Symlink points to ignored path: {link}")
+                    if not resolved.is_dir():
+                        continue
+                    if resolved in descendants:
+                        raise ValueError(f"Directory symlink cycle: {link}")
+                elif child.is_dir(follow_symlinks=False):
+                    resolved = Path(child.path)
+                else:
+                    continue
+                pending.append((resolved, descendants))
+
+
 def copy_build_context(
     source_dir: Path,
     context: str,
@@ -295,13 +379,15 @@ def copy_build_context(
 ) -> Path | None:
     """Copy build context files and return Dockerfile path if found."""
     dockerfile_path = None
+    context_path = _validate_build_context(source_dir, context)
 
     if context != ".":
-        context_path = source_dir / context
         if context_path.exists() and context_path.is_dir():
-            for item in context_path.rglob("*"):
+            for item in sorted(context_path.rglob("*")):
+                relative = item.relative_to(context_path)
+                if _ignored_path(relative):
+                    continue
                 if item.is_file():
-                    relative = item.relative_to(context_path)
                     target = task_paths.environment_dir / relative
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy(item, target)
@@ -329,7 +415,7 @@ def copy_tests_if_referenced(
         if tests_path.exists() and tests_path.is_dir():
             target = task_paths.environment_dir / "tests"
             if not target.exists():
-                shutil.copytree(tests_path, target)
+                shutil.copytree(tests_path, target, ignore=_ignore_copy)
 
 
 def copy_solution_if_referenced(
@@ -390,13 +476,12 @@ class TerminalBenchMapper:
         processor = DockerComposeProcessor(task_name)
         _, main_service = processor.get_main_service(compose_data)
         context = processor.get_build_context(main_service)
+        dockerfile_path = copy_build_context(source_dir, context, task_paths)
 
         if context != ".":
             handled_paths.add(context)
         else:
             handled_paths.add("Dockerfile")
-
-        dockerfile_path = copy_build_context(source_dir, context, task_paths)
 
         if dockerfile_path:
             copy_tests_if_referenced(dockerfile_path, source_dir, task_paths)
@@ -412,11 +497,13 @@ class TerminalBenchMapper:
                     continue
                 svc_context = processor.get_build_context(svc)
                 if svc_context != ".":
-                    src_context = source_dir / svc_context
+                    src_context = _validate_build_context(source_dir, svc_context)
                     if src_context.exists() and src_context.is_dir():
                         dst_context = task_paths.environment_dir / svc_context
                         if not dst_context.exists():
-                            shutil.copytree(src_context, dst_context)
+                            shutil.copytree(
+                                src_context, dst_context, ignore=_ignore_copy
+                            )
                         handled_paths.add(svc_context)
 
             target = task_paths.environment_dir / "docker-compose.yaml"
@@ -427,9 +514,9 @@ class TerminalBenchMapper:
     def _copy_remaining_files(
         self, source_dir: Path, task_paths: TaskPaths, handled_paths: set[str]
     ) -> None:
-        for item in source_dir.rglob("*"):
+        for item in sorted(source_dir.rglob("*")):
             relative_path = item.relative_to(source_dir)
-            if relative_path.parts[0] in handled_paths:
+            if relative_path.parts[0] in handled_paths or _ignored_path(relative_path):
                 continue
             if item.is_dir():
                 continue
@@ -449,9 +536,15 @@ class TerminalBenchMapper:
             )
 
     def _map_task(self, source_dir: Path, target_dir: Path) -> Path:
-        if target_dir.exists():
-            raise FileExistsError(f"Task directory already exists: {target_dir}")
+        target_dir.mkdir(parents=True, exist_ok=False)
+        try:
+            return self._map_task_contents(source_dir, target_dir)
+        except BaseException:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise
 
+    def _map_task_contents(self, source_dir: Path, target_dir: Path) -> Path:
+        _validate_source_tree(source_dir)
         self._validate_task(source_dir)
         task_name = source_dir.name
 
@@ -459,7 +552,6 @@ class TerminalBenchMapper:
             yaml.safe_load((source_dir / "task.yaml").read_text())
         )
 
-        target_dir.mkdir(parents=True, exist_ok=True)
         task_paths = TaskPaths(task_dir=target_dir)
         task_paths.environment_dir.mkdir(parents=True, exist_ok=True)
         task_paths.tests_dir.mkdir(parents=True, exist_ok=True)
@@ -474,7 +566,12 @@ class TerminalBenchMapper:
 
         source_tests = source_dir / "tests"
         if source_tests.exists() and source_tests.is_dir():
-            shutil.copytree(source_tests, task_paths.tests_dir, dirs_exist_ok=True)
+            shutil.copytree(
+                source_tests,
+                task_paths.tests_dir,
+                dirs_exist_ok=True,
+                ignore=_ignore_copy,
+            )
 
         test_sh_target = task_paths.tests_dir / "test.sh"
         copy_test_script_with_reward_logging(
@@ -510,7 +607,7 @@ class TerminalBenchMapper:
         mapped_tasks: list[Path] = []
         failed_tasks: list[tuple[str, str]] = []
 
-        for task_dir in source_tasks_dir.iterdir():
+        for task_dir in sorted(source_tasks_dir.iterdir(), key=lambda p: p.name):
             if not task_dir.is_dir() or not (task_dir / "task.yaml").exists():
                 continue
 
