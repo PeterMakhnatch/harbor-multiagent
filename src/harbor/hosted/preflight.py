@@ -8,8 +8,11 @@ design, so callers warn and confirm rather than block.
 
 from __future__ import annotations
 
+import math
 import os
+import stat
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from harbor.hosted.config import HostedJobConfig
@@ -17,6 +20,38 @@ from harbor.models.task.config import TaskConfig
 from harbor.models.task.id import LocalTaskId
 from harbor.models.task.paths import TaskPaths
 from harbor.utils.env import get_required_host_vars
+
+_MAX_LOCAL_TASK_CONFIG_BYTES = 4 * 1024 * 1024
+_DEFAULT_PREFLIGHT_TIMEOUT_SEC = 8.0
+
+
+def _read_local_task_config(path: Path) -> str:
+    def open_nonblocking(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, "rb", opener=open_nonblocking) as config_file:
+        info = os.fstat(config_file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Local task config is not a regular file: {path}")
+        if info.st_size <= _MAX_LOCAL_TASK_CONFIG_BYTES:
+            contents = config_file.read(_MAX_LOCAL_TASK_CONFIG_BYTES + 1)
+            if len(contents) <= _MAX_LOCAL_TASK_CONFIG_BYTES:
+                return contents.decode("utf-8")
+        raise ValueError(f"Local task config exceeds the 4 MiB limit: {path}")
+
+
+def _preflight_timeout() -> float:
+    try:
+        timeout = float(
+            os.environ.get(
+                "HARBOR_HOSTED_PREFLIGHT_TIMEOUT_SEC", _DEFAULT_PREFLIGHT_TIMEOUT_SEC
+            )
+        )
+    except ValueError:
+        return _DEFAULT_PREFLIGHT_TIMEOUT_SEC
+    if math.isfinite(timeout) and timeout > 0:
+        return timeout
+    return _DEFAULT_PREFLIGHT_TIMEOUT_SEC
 
 
 async def run_hosted_preflight(
@@ -49,7 +84,7 @@ async def run_hosted_preflight(
             remote_tasks.append(task)
             continue
         definition = TaskConfig.model_validate_toml(
-            TaskPaths(task_id.path).config_path.read_text(encoding="utf-8")
+            _read_local_task_config(TaskPaths(task_id.path).config_path)
         )
         sections = [
             ("environment", definition.environment),
@@ -93,11 +128,7 @@ async def run_hosted_preflight(
                 body["organization_id"] = owner_id
             response = await client.secrets.preflight(
                 **body,
-                request_options={
-                    "timeout_in_seconds": float(
-                        os.environ.get("HARBOR_HOSTED_PREFLIGHT_TIMEOUT_SEC", 8)
-                    )
-                },
+                request_options={"timeout_in_seconds": _preflight_timeout()},
             )
     except (HarborAPIError, httpx.RequestError) as exc:
         raise hosted_api_failure("Hosted preflight", exc) from exc
@@ -175,8 +206,10 @@ def format_preflight_warnings(report: dict[str, Any]) -> PreflightWarnings:
         env_var = requirement.get("env_var")
         phase = requirement.get("phase")
         count = requirement.get("task_count") or 0
-        samples = requirement.get("sample_tasks") or []
-        example = f" (e.g. {samples[0]})" if samples else ""
+        samples = requirement.get("sample_tasks")
+        example = (
+            f" (e.g. {samples[0]})" if isinstance(samples, list) and samples else ""
+        )
         line = f"  - {count} task(s){example} require {env_var} in their {phase} phase"
         if not supplyable:
             line += ", but hosted cannot supply that reserved name"
