@@ -3,6 +3,7 @@ import re
 import shlex
 import uuid
 from dataclasses import replace
+from sys import float_info
 from typing import Annotated, Any, Literal, NamedTuple, override
 
 import yaml
@@ -70,6 +71,39 @@ def _goose_provider(
             else "openai"
         )
     return provider or "openai"
+
+
+def _nonempty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _tool_value(item: dict[str, Any], key: str) -> dict[str, Any]:
+    wrapper = item.get(key)
+    value = wrapper.get("value") if isinstance(wrapper, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def _tool_arguments(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return {"raw": value}
+    if isinstance(value, dict):
+        return value
+    return {} if value is None else {"value": value}
+
+
+def _nonneg_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _nonneg_finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if 0 <= value <= float_info.max else None
 
 
 class _GooseUsage(NamedTuple):
@@ -554,7 +588,8 @@ class Goose(BaseInstalledAgent):
             if not line:
                 continue
             try:
-                events.append(json.loads(line))
+                if isinstance(event := json.loads(line), dict):
+                    events.append(event)
             except json.JSONDecodeError:
                 continue
         return events
@@ -589,9 +624,13 @@ class Goose(BaseInstalledAgent):
             event_type = event.get("type")
 
             if event_type == "message":
-                msg = event.get("message", {})
-                msg_id = msg.get("id", str(uuid.uuid4()))
-                role = msg.get("role", "")
+                msg = event.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                role, content = msg.get("role"), msg.get("content")
+                if not isinstance(role, str) or not isinstance(content, list):
+                    continue
+                msg_id = _nonempty_str(msg.get("id")) or str(uuid.uuid4())
 
                 if msg_id not in messages:
                     ordered_ids.append(msg_id)
@@ -604,39 +643,44 @@ class Goose(BaseInstalledAgent):
                     }
 
                 entry = messages[msg_id]
-                for item in msg.get("content", []):
+                for item in content:
+                    if not isinstance(item, dict):
+                        continue
                     item_type = item.get("type")
-                    if item_type == "text":
-                        entry["text_parts"].append(item["text"])
+                    text = item.get("text")
+                    if item_type == "text" and isinstance(text, str):
+                        entry["text_parts"].append(text)
                     elif item_type == "thinking":
                         # goose's ThinkingContentBlock is {thinking, signature} —
                         # there is no `text` field. Tolerate both, as claude_code does.
-                        entry["reasoning_parts"].append(
-                            item.get("thinking") or item.get("text", "")
-                        )
+                        thinking = _nonempty_str(item.get("thinking")) or text
+                        if isinstance(thinking, str):
+                            entry["reasoning_parts"].append(thinking)
                     elif item_type == "toolRequest":
-                        tc_data = item.get("toolCall", {})
-                        tc_value = tc_data.get("value", {})
+                        tc_value = _tool_value(item, "toolCall")
+                        call_id = _nonempty_str(item.get("id")) or str(uuid.uuid4())
+                        name = _nonempty_str(tc_value.get("name")) or "unknown"
                         entry["tool_calls"].append(
                             ToolCall(
-                                tool_call_id=item.get("id", str(uuid.uuid4())[:8]),
-                                function_name=tc_value.get("name", "unknown"),
-                                arguments=tc_value.get("arguments", {}),
+                                tool_call_id=call_id,
+                                function_name=name,
+                                arguments=_tool_arguments(tc_value.get("arguments")),
                             )
                         )
                     elif item_type == "toolResponse":
-                        tr_data = item.get("toolResult", {})
-                        tr_value = tr_data.get("value", {})
+                        blocks = _tool_value(item, "toolResult").get("content")
                         obs_text = ""
-                        if "content" in tr_value:
+                        if isinstance(blocks, list):
                             obs_text = "\n".join(
                                 c["text"]
-                                for c in tr_value["content"]
-                                if c.get("type") == "text"
+                                for c in blocks
+                                if isinstance(c, dict)
+                                and c.get("type") == "text"
+                                and isinstance(c.get("text"), str)
                             )
                         entry["tool_responses"].append(
                             ObservationResult(
-                                source_call_id=item.get("id"),
+                                source_call_id=_nonempty_str(item.get("id")),
                                 content=obs_text or None,
                             )
                         )
@@ -762,24 +806,34 @@ class Goose(BaseInstalledAgent):
         includes cache reads and writes - do not sum them on top. Missing
         fields come back as ``None``.
         """
+        get = complete_event.get
         return _GooseUsage(
-            input_tokens=complete_event.get("input_tokens"),
-            output_tokens=complete_event.get("output_tokens"),
-            total_tokens=complete_event.get("total_tokens"),
-            cache_read_tokens=complete_event.get("cache_read_input_tokens"),
-            cache_write_tokens=complete_event.get("cache_write_input_tokens"),
-            cost_usd=complete_event.get("cost_usd"),
+            input_tokens=_nonneg_int(get("input_tokens")),
+            output_tokens=_nonneg_int(get("output_tokens")),
+            total_tokens=_nonneg_int(get("total_tokens")),
+            cache_read_tokens=_nonneg_int(get("cache_read_input_tokens")),
+            cache_write_tokens=_nonneg_int(get("cache_write_input_tokens")),
+            cost_usd=_nonneg_finite_float(get("cost_usd")),
         )
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        txt_path = self.logs_dir / "goose.txt"
-        if not txt_path.exists():
+        atif_path = self.logs_dir / "trajectory.json"
+        try:
+            atif_path.unlink(missing_ok=True)
+        except OSError as e:
+            self.logger.debug(f"Error removing stale ATIF trajectory: {e}")
+        try:
+            logs_dir = self.logs_dir.resolve()
+            txt_path = (logs_dir / "goose.txt").resolve(strict=True)
+            if not txt_path.is_relative_to(logs_dir) or not txt_path.is_file():
+                return
+            log_text = txt_path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
             return
 
         trajectory: Trajectory | None = None
         session_id = str(uuid.uuid4())
-        log_text = txt_path.read_text()
 
         # Try stream-json parsing first (current default), fall back to
         # plain-text parser for older goose versions without --output-format.
@@ -804,8 +858,8 @@ class Goose(BaseInstalledAgent):
             # Keep the write and the token extraction in separate try blocks so
             # the latter runs regardless, mirroring codex.py / opencode.py (#1709).
             try:
-                atif_path = self.logs_dir / "trajectory.json"
-                atif_path.write_text(json.dumps(trajectory.to_json_dict(), indent=2))
+                with atif_path.open("x", encoding="utf-8") as output:
+                    json.dump(trajectory.to_json_dict(), output, indent=2)
             except Exception as e:
                 self.logger.debug(f"Error writing ATIF trajectory: {e}")
 
@@ -813,8 +867,10 @@ class Goose(BaseInstalledAgent):
             # of the write, matching codex.py / opencode.py.
             if trajectory.final_metrics:
                 fm = trajectory.final_metrics
-                context.n_input_tokens = fm.total_prompt_tokens or 0
-                context.n_output_tokens = fm.total_completion_tokens or 0
+                if fm.total_prompt_tokens is not None:
+                    context.n_input_tokens = fm.total_prompt_tokens
+                if fm.total_completion_tokens is not None:
+                    context.n_output_tokens = fm.total_completion_tokens
                 # Unreported (pre-#10430 goose) stays None so downstream shows
                 # "-" instead of a misleading 0.
                 if fm.total_cached_tokens is not None:
