@@ -1,13 +1,16 @@
 import asyncio
 import json
 import tarfile
-from unittest.mock import AsyncMock
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
 
 from harbor.auth.errors import NotAuthenticatedError
+from harbor.auth.organization_selection import OrganizationSelectionError
 from harbor.server.models import APIError, UploadJobRequest
+from harbor.server.uploads import upload_job
 from tests.unit.test_server import (
     job_input as _job_input,
     server as _server,
@@ -29,6 +32,14 @@ async def finish(service, executor, job_id):
         return job.state in {"finished", "cancelled"} and not service.tasks
 
     await until(done)
+
+
+@pytest.fixture
+async def upload_records(server, job_input):
+    service, executor, client = server
+    job_id = UUID(await submit(client, job_input))
+    await finish(service, executor, job_id)
+    return service.database.get_job(job_id), service.database.job_rollouts(job_id)
 
 
 async def test_upload_preserves_attempts_and_redacts_secrets(
@@ -123,6 +134,85 @@ async def test_upload_rejects_job_names_with_paths(
     response = await client.post(f"/hub/jobs/{job_id}/upload")
     assert response.status_code == 400
     mock_uploader._api.jobs.import_results.assert_not_awaited()
+    assert response.json()["_tag"] == "invalid_input"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("name", ""),
+        ("name", "   "),
+        ("name", "job\x00"),
+        ("name", "job\x1f"),
+        ("name", "job\x7f"),
+        ("name", "job\x80"),
+        ("name", "job\x9f"),
+        ("id", ""),
+        ("id", "not-a-uuid"),
+        ("id", "id\x1f"),
+        ("id", "id\x7f"),
+        ("id", "id\x80"),
+    ],
+)
+async def test_upload_rejects_invalid_staging_identifiers(
+    upload_records, monkeypatch, field, value
+):
+    job, rollouts = upload_records
+    if field == "name":
+        job = job.model_copy(update={"name": value})
+    else:
+        rollouts[-1] = rollouts[-1].model_copy(update={"id": value})
+    storage = Mock(download=AsyncMock())
+    uploader = Mock()
+    monkeypatch.setattr("harbor.server.uploads.Uploader", uploader)
+
+    with pytest.raises(APIError) as caught:
+        await upload_job(job, rollouts, storage, UploadJobRequest())
+    assert caught.value.status_code == 400
+    assert caught.value.code == "invalid_input"
+    storage.download.assert_not_awaited()
+    uploader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("stage", "downloads"),
+    [("job", 0), ("job", 1), ("trial", 1), ("trial", 2)],
+)
+async def test_upload_checks_staging_resolution_at_download_boundaries(
+    upload_records, monkeypatch, stage, downloads
+):
+    job, rollouts = upload_records
+    storage = Mock(download=AsyncMock())
+    uploader = Mock()
+    monkeypatch.setattr("harbor.server.uploads.Uploader", uploader)
+    name = job.name if stage == "job" else str(rollouts[0].id)
+    original_resolve = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        if path.name == name and storage.download.await_count >= downloads:
+            return path.parent
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    with pytest.raises(APIError) as caught:
+        await upload_job(job, rollouts, storage, UploadJobRequest())
+    assert caught.value.status_code == 400
+    assert caught.value.code == "invalid_input"
+    assert storage.download.await_count == downloads
+    uploader.assert_not_called()
+
+
+async def test_upload_missing_rollout_result_is_conflict(upload_records, monkeypatch):
+    job, rollouts = upload_records
+    rollouts[0] = rollouts[0].model_copy(update={"result": None})
+    uploader = Mock()
+    monkeypatch.setattr("harbor.server.uploads.Uploader", uploader)
+
+    with pytest.raises(APIError) as caught:
+        await upload_job(job, rollouts, Mock(download=AsyncMock()), UploadJobRequest())
+    assert caught.value.status_code == 409
+    assert caught.value.code == "conflict"
+    uploader.assert_not_called()
 
 
 async def test_upload_checks_owner_and_completion(
@@ -184,9 +274,19 @@ async def test_upload_blocks_retries_and_other_uploads(server, job_input, monkey
     assert (await client.post(f"/rollouts/{original.id}/retry")).status_code == 200
 
 
-@pytest.mark.parametrize("failure", ["credentials", "trial", "storage"])
+@pytest.mark.parametrize(
+    ("failure", "status", "code"),
+    [
+        ("credentials", 502, "hub_authentication_required"),
+        ("trial", 502, "upload_failed"),
+        ("storage", 502, "upload_failed"),
+        ("organization", 400, "invalid_input"),
+        ("storage_api_error", 502, "upload_failed"),
+        ("uploader_api_error", 502, "upload_failed"),
+    ],
+)
 async def test_upload_failures_are_not_success(
-    server, job_input, mock_uploader, monkeypatch, failure
+    server, job_input, mock_uploader, monkeypatch, failure, status, code
 ):
     service, executor, client = server
     monkeypatch.setattr("harbor.server.uploads.Uploader", lambda: mock_uploader)
@@ -196,15 +296,38 @@ async def test_upload_failures_are_not_success(
         mock_uploader._credential_check.side_effect = NotAuthenticatedError()
     elif failure == "trial":
         mock_uploader._upload_artifacts.side_effect = RuntimeError("secret-message")
-    else:
+    elif failure == "storage":
         monkeypatch.setattr(
             service.storage,
             "download",
             AsyncMock(side_effect=OSError("secret-message")),
         )
+    elif failure == "organization":
+        monkeypatch.setattr(
+            mock_uploader,
+            "upload_job",
+            AsyncMock(side_effect=OrganizationSelectionError("secret-message")),
+        )
+    else:
+        target, method = (
+            (service.storage, "download")
+            if failure == "storage_api_error"
+            else (mock_uploader, "upload_job")
+        )
+        monkeypatch.setattr(
+            target,
+            method,
+            AsyncMock(
+                side_effect=APIError(
+                    "conflict", "secret-message", 409, path="/private/server-path"
+                )
+            ),
+        )
     response = await client.post(f"/hub/jobs/{job_id}/upload")
-    assert response.status_code == 502, response.text
+    assert response.status_code == status, response.text
+    assert response.json()["_tag"] == code
     assert "secret-message" not in response.text
+    assert "/private/server-path" not in response.text
     assert all(
         call.kwargs["kind"] != "job"
         for call in mock_uploader._upload_artifacts.await_args_list
