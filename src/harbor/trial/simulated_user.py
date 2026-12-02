@@ -1,5 +1,7 @@
 """Protocol-neutral simulated-user prompt helpers."""
 
+import os
+import stat
 from pathlib import Path
 
 from jinja2 import TemplateSyntaxError, meta
@@ -10,6 +12,7 @@ from harbor.utils.templating import create_prompt_environment
 REQUIRED_TEMPLATE_VARIABLES = frozenset({"bridge_instructions", "instruction"})
 OPTIONAL_TEMPLATE_VARIABLES = frozenset({"persona"})
 ALLOWED_TEMPLATE_VARIABLES = REQUIRED_TEMPLATE_VARIABLES | OPTIONAL_TEMPLATE_VARIABLES
+MAX_USER_PROMPT_FILE_BYTES = 1 * 1024 * 1024
 
 DEFAULT_USER_PERSONA = """\
 You are playing the role of a human user who wants an agent to complete a
@@ -98,6 +101,25 @@ def validate_user_prompt_template(
         )
 
 
+def _read_user_prompt_file(path: Path, *, description: str) -> str:
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError(f"{description} must be a regular file: {path}")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise FileNotFoundError(f"{description} not found: {path}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{description} must be a regular file: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            data = file.read(MAX_USER_PROMPT_FILE_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_USER_PROMPT_FILE_BYTES:
+        raise ValueError(f"{description} exceeds {MAX_USER_PROMPT_FILE_BYTES} bytes")
+    return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def load_user_prompt_template(
     template_path: Path | None, *, persona_path: Path | None = None
 ) -> str:
@@ -107,9 +129,9 @@ def load_user_prompt_template(
         template_content = DEFAULT_USER_PROMPT_TEMPLATE
         source = "built-in default"
     else:
-        if not template_path.exists():
-            raise FileNotFoundError(f"User prompt template not found: {template_path}")
-        template_content = template_path.read_text()
+        template_content = _read_user_prompt_file(
+            template_path, description="User prompt template"
+        )
         source = str(template_path)
 
     validate_user_prompt_template(
@@ -123,9 +145,7 @@ def load_user_persona(persona_path: Path | None) -> str:
     ``persona_path`` is None)."""
     if persona_path is None:
         return DEFAULT_USER_PERSONA
-    if not persona_path.exists():
-        raise FileNotFoundError(f"User persona not found: {persona_path}")
-    return persona_path.read_text()
+    return _read_user_prompt_file(persona_path, description="User persona")
 
 
 def render_user_prompt(
