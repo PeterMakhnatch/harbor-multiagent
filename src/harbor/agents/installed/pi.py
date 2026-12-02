@@ -1,9 +1,13 @@
 import base64
 import binascii
 import json
+import math
+import os
 import shlex
+import stat
 import uuid
 from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from itertools import count
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, override
@@ -12,23 +16,23 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 from pydantic import AliasChoices, Field
 
+from harbor.agents.agent_auth_resolution import (
+    MissingModelCredentialError,
+    ModelConnectionSpec,
+    ProviderAccess,
+    ResolvedModelConnection,
+)
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import (
     BaseInstalledAgent,
     with_prompt_template,
 )
 from harbor.agents.installed.node_install import nvm_node_install_snippet
-from harbor.agents.agent_auth_resolution import (
-    MissingModelCredentialError,
-    ModelConnectionSpec,
-    ResolvedModelConnection,
-    ProviderAccess,
-)
 from harbor.agents.options import Cli, InstalledAgentOptions
 from harbor.environments.base import BaseEnvironment
-from harbor.models.model_api_format import ModelApiFormat
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
+from harbor.models.model_api_format import ModelApiFormat
 from harbor.models.trajectories import (
     Agent,
     ContentPart,
@@ -559,22 +563,69 @@ class Pi(BaseInstalledAgent):
             env=env,
         )
 
+    @contextmanager
+    def _contained_dir(
+        self, path: Path, *, create: bool = False
+    ) -> Iterator[int | None]:
+        with ExitStack() as stack:
+            fd = None
+            try:
+                relative = path.relative_to(self.logs_dir)
+                if path.resolve() != self.logs_dir.resolve(strict=False) / relative:
+                    raise OSError("Invalid Pi artifact directory")
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                for part in (self.logs_dir, *relative.parts):
+                    if create and fd is not None:
+                        with suppress(FileExistsError):
+                            os.mkdir(part, dir_fd=fd)
+                    fd = os.open(part, flags, dir_fd=fd)
+                    stack.callback(os.close, fd)
+            except (OSError, RuntimeError, ValueError):
+                fd = None
+            yield fd
+
+    @staticmethod
+    def _contained_file(directory: int, name: str) -> os.stat_result | None:
+        if os.path.basename(name) != name:
+            return None
+        try:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            return info if stat.S_ISREG(info.st_mode) else None
+        except OSError:
+            return None
+
+    def _replace_artifact(self, path: Path, data: bytes | None) -> None:
+        with self._contained_dir(path.parent, create=data is not None) as parent:
+            if parent is None:
+                raise OSError(f"Invalid Pi artifact directory: {path.parent}")
+            with suppress(FileNotFoundError):
+                mode = os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode
+                if stat.S_ISLNK(mode) or stat.S_ISREG(mode):
+                    os.unlink(path.name, dir_fd=parent)
+            if data is not None:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                fd = os.open(path.name, flags, 0o644, dir_fd=parent)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
         trajectory_path = self.logs_dir / self._TRAJECTORY_FILENAME
+        loaded = self._load_trajectory()
         try:
-            trajectory_path.unlink(missing_ok=True)
+            if loaded is None:
+                self._replace_artifact(trajectory_path, None)
         except OSError as exc:
             self.logger.debug(
                 f"Failed to remove stale Pi trajectory file {trajectory_path}: {exc}"
             )
 
-        loaded = self._load_trajectory()
         if loaded is not None:
             trajectory, accounting_metrics = loaded
             try:
-                trajectory_path.write_text(
-                    format_trajectory_json(trajectory.to_json_dict())
+                self._replace_artifact(
+                    trajectory_path,
+                    format_trajectory_json(trajectory.to_json_dict()).encode(),
                 )
                 self.logger.debug(f"Wrote Pi trajectory to {trajectory_path}")
             except OSError as exc:
@@ -596,22 +647,34 @@ class Pi(BaseInstalledAgent):
                 for metrics in accounting_metrics
                 if metrics.cost_usd is not None
             ]
-            context.cost_usd = sum(costs) if costs else None
+            context.cost_usd = self._non_negative_finite_float(sum(costs)) or None
             return
 
         self._populate_context_from_output(context)
 
+    @staticmethod
+    def _read_lines(directory: int, name: str) -> list[str]:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(name, flags, dir_fd=directory)
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as lines:
+            return lines.readlines() if stat.S_ISREG(os.fstat(fd).st_mode) else []
+
     def _load_trajectory(self) -> tuple[Trajectory, list[Metrics]] | None:
         session_dir = self.logs_dir / self._SESSIONS_DIRECTORY
         try:
-            session_files = list(session_dir.glob("*.jsonl"))
-            if not session_files:
-                return None
-            session_path = max(
-                session_files,
-                key=lambda path: (path.stat().st_mtime_ns, path.name),
-            )
-            lines = session_path.read_text().splitlines()
+            with self._contained_dir(session_dir) as directory:
+                if directory is None:
+                    return None
+                candidates = (
+                    (info.st_mtime_ns, name)
+                    for name in os.listdir(directory)
+                    if name.endswith(".jsonl")
+                    and (info := self._contained_file(directory, name)) is not None
+                )
+                latest = max(candidates, default=None)
+                if latest is None:
+                    return None
+                lines = self._read_lines(directory, latest[1])
         except (OSError, UnicodeError) as exc:
             self.logger.debug(f"Failed to read Pi session logs: {exc}")
             return None
@@ -620,13 +683,13 @@ class Pi(BaseInstalledAgent):
         for position, line in enumerate(lines, start=1):
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
-            if isinstance(event, dict):
+            if isinstance(event, dict) and isinstance(event.get("type"), str):
                 events.append((position, event))
 
         try:
-            copied_until = self._session_usage_start.get(session_path.name, 0)
+            copied_until = self._session_usage_start.get(latest[1], 0)
             trajectory = self._convert_session_events_to_trajectory(
                 self._active_session_events(events),
                 copied_until=copied_until,
@@ -655,10 +718,10 @@ class Pi(BaseInstalledAgent):
                 usage = event.get("usage")
             elif event_type == "message":
                 message = event.get("message")
-                if isinstance(message, dict) and message.get("role") in {
+                if isinstance(message, dict) and message.get("role") in (
                     "assistant",
                     "toolResult",
-                }:
+                ):
                     usage = message.get("usage")
 
             if (event_metrics := self._metrics_from_usage(usage)) is not None:
@@ -714,8 +777,8 @@ class Pi(BaseInstalledAgent):
 
         image_path = self.logs_dir / "images" / f"pi_image_{image_index}.{extension}"
         try:
-            image_path.parent.mkdir(parents=True, exist_ok=True)
-            image_path.write_bytes(base64.b64decode(image_data, validate=True))
+            data = base64.b64decode(image_data, validate=True)
+            self._replace_artifact(image_path, data)
         except (binascii.Error, OSError, ValueError):
             self.logger.debug("Failed to save Pi image", exc_info=True)
             return None, None
@@ -765,7 +828,14 @@ class Pi(BaseInstalledAgent):
 
     @staticmethod
     def _integer(value: Any) -> int:
-        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+        return value if type(value) is int and value >= 0 else 0
+
+    @staticmethod
+    def _non_negative_finite_float(value: Any) -> float | None:
+        if isinstance(value, int | float) and type(value) is not bool and value >= 0:
+            with suppress(OverflowError):
+                return float(value) if math.isfinite(value) else None
+        return None
 
     @classmethod
     def _metrics_from_usage(cls, usage: Any) -> Metrics | None:
@@ -792,11 +862,7 @@ class Pi(BaseInstalledAgent):
         total_tokens = cls._integer(usage.get("totalTokens"))
         cost = usage.get("cost")
         cost_total = cost.get("total") if isinstance(cost, dict) else None
-        cost_usd = (
-            float(cost_total)
-            if isinstance(cost_total, int | float) and cost_total > 0
-            else None
-        )
+        cost_usd = cls._non_negative_finite_float(cost_total) or None
 
         extra = {
             "cache_write_tokens": cache_write_tokens,
@@ -815,13 +881,15 @@ class Pi(BaseInstalledAgent):
     def _sum_metrics(cls, first: Metrics, second: Metrics) -> Metrics:
         first_extra = first.extra or {}
         second_extra = second.extra or {}
-        costs = [cost for cost in (first.cost_usd, second.cost_usd) if cost is not None]
+        tokens = cls._integer
+        cost = cls._non_negative_finite_float
+        total_cost = (cost(first.cost_usd) or 0.0) + (cost(second.cost_usd) or 0.0)
         return Metrics(
-            prompt_tokens=(first.prompt_tokens or 0) + (second.prompt_tokens or 0),
-            completion_tokens=(first.completion_tokens or 0)
-            + (second.completion_tokens or 0),
-            cached_tokens=(first.cached_tokens or 0) + (second.cached_tokens or 0),
-            cost_usd=sum(costs) if costs else None,
+            prompt_tokens=tokens(first.prompt_tokens) + tokens(second.prompt_tokens),
+            completion_tokens=tokens(first.completion_tokens)
+            + tokens(second.completion_tokens),
+            cached_tokens=tokens(first.cached_tokens) + tokens(second.cached_tokens),
+            cost_usd=cost(total_cost) or None,
             extra={
                 key: cls._integer(first_extra.get(key))
                 + cls._integer(second_extra.get(key))
@@ -1108,7 +1176,7 @@ class Pi(BaseInstalledAgent):
                 total_prompt_tokens=total_prompt_tokens,
                 total_completion_tokens=total_completion_tokens,
                 total_cached_tokens=total_cached_tokens,
-                total_cost_usd=total_cost if total_cost > 0 else None,
+                total_cost_usd=self._non_negative_finite_float(total_cost) or None,
                 total_steps=sum(step.is_copied_context is not True for step in steps),
                 extra={
                     "cache_write_tokens": total_cache_write_tokens,
@@ -1131,8 +1199,13 @@ class Pi(BaseInstalledAgent):
         }
 
     def _populate_context_from_output(self, context: AgentContext) -> None:
-        output_file = self.logs_dir / self._OUTPUT_FILENAME
-        if not output_file.exists():
+        name = self._OUTPUT_FILENAME
+        try:
+            with self._contained_dir(self.logs_dir) as directory:
+                if directory is None or self._contained_file(directory, name) is None:
+                    return
+                lines = self._read_lines(directory, name)
+        except (OSError, UnicodeError):
             return
 
         total_input_tokens = 0
@@ -1140,24 +1213,31 @@ class Pi(BaseInstalledAgent):
         total_cache_read_tokens = 0
         total_cache_write_tokens = 0
         total_cost = 0.0
+        tokens = self._integer
 
-        for line in output_file.read_text().splitlines():
+        for line in lines:
             line = line.strip()
             if not line:
                 continue
             try:
                 event = json.loads(line)
-                if event.get("type") == "message_end":
+                if isinstance(event, dict) and event.get("type") == "message_end":
                     message = event.get("message") or {}
-                    if message.get("role") in {"assistant", "toolResult"}:
+                    if not isinstance(message, dict):
+                        continue
+                    if message.get("role") in ("assistant", "toolResult"):
                         usage = message.get("usage") or {}
-                        total_input_tokens += usage.get("input", 0)
-                        total_output_tokens += usage.get("output", 0)
-                        total_cache_read_tokens += usage.get("cacheRead", 0)
-                        total_cache_write_tokens += usage.get("cacheWrite", 0)
+                        if not isinstance(usage, dict):
+                            continue
+                        total_input_tokens += tokens(usage.get("input"))
+                        total_output_tokens += tokens(usage.get("output"))
+                        total_cache_read_tokens += tokens(usage.get("cacheRead"))
+                        total_cache_write_tokens += tokens(usage.get("cacheWrite"))
                         cost = usage.get("cost") or {}
-                        total_cost += cost.get("total", 0.0)
-            except (json.JSONDecodeError, AttributeError, TypeError):
+                        if isinstance(cost, dict):
+                            value = cost.get("total")
+                            total_cost += self._non_negative_finite_float(value) or 0.0
+            except (ValueError, RecursionError):
                 continue
 
         context.n_input_tokens = (
@@ -1165,4 +1245,4 @@ class Pi(BaseInstalledAgent):
         )
         context.n_output_tokens = total_output_tokens
         context.n_cache_tokens = total_cache_read_tokens
-        context.cost_usd = total_cost if total_cost > 0 else None
+        context.cost_usd = self._non_negative_finite_float(total_cost) or None
