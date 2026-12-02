@@ -5,6 +5,9 @@ Harbor-managed containers for benchmarking and evaluation.
 """
 
 import json
+import math
+import os
+import stat
 from pathlib import Path, PurePosixPath
 from typing import Any, override
 
@@ -29,6 +32,20 @@ from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
 from harbor.models.model_api_format import ModelApiFormat
 from harbor.models.trial.paths import EnvironmentPaths
+
+
+def _token_count(value: object) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _cost_usd(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        cost = float(value)
+    except OverflowError:
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
 
 
 def _load_llm_config(
@@ -296,29 +313,63 @@ class OpenHandsSDK(BaseInstalledAgent):
             user="root",
         )
 
+    def _contained_file(self, path: Path) -> Path | None:
+        try:
+            if self.logs_dir.is_symlink():
+                return None
+            root = self.logs_dir.resolve(strict=False)
+            resolved = path.resolve(strict=True)
+            if resolved.is_relative_to(root) and resolved.is_file():
+                return resolved
+        except (OSError, RuntimeError):
+            return None
+        return None
+
+    def _contained_parent(self, path: Path) -> bool:
+        try:
+            if not stat.S_ISDIR(self.logs_dir.lstat().st_mode):
+                return False
+            parent = path.parent
+            return parent == self.logs_dir or (
+                stat.S_ISDIR(parent.lstat().st_mode)
+                and parent.resolve(strict=True).is_relative_to(
+                    self.logs_dir.resolve(strict=False)
+                )
+            )
+        except (OSError, RuntimeError):
+            return False
+
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
         """
         Populate context with results from agent trajectory.
         """
-        trajectory_file = self.logs_dir / self._TRAJECTORY_FILENAME
-        if not trajectory_file.exists():
-            self.logger.debug(f"No trajectory file found at {trajectory_file}")
+        trajectory_file = self._contained_file(
+            self.logs_dir / self._TRAJECTORY_FILENAME
+        )
+        if trajectory_file is None:
+            self.logger.debug("No contained trajectory file found in %s", self.logs_dir)
             return
 
         try:
-            with open(trajectory_file) as f:
+            with trajectory_file.open(encoding="utf-8", errors="replace") as f:
                 trajectory_data = json.load(f)
 
-            # Extract metrics from trajectory
-            final_metrics = trajectory_data.get("final_metrics", {})
-            context.cost_usd = final_metrics.get("total_cost_usd")
-            context.n_input_tokens = final_metrics.get("total_prompt_tokens", 0)
-            context.n_output_tokens = final_metrics.get("total_completion_tokens", 0)
-            context.n_cache_tokens = final_metrics.get("total_cached_tokens", 0)
-
-        except (json.JSONDecodeError, OSError) as e:
+        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as e:
             self.logger.error(f"Failed to parse trajectory file: {e}")
+            return
+
+        if not isinstance(trajectory_data, dict):
+            return
+        final_metrics = trajectory_data.get("final_metrics", {})
+        if not isinstance(final_metrics, dict):
+            return
+        context.cost_usd = _cost_usd(final_metrics.get("total_cost_usd"))
+        context.n_input_tokens = _token_count(final_metrics.get("total_prompt_tokens"))
+        context.n_output_tokens = _token_count(
+            final_metrics.get("total_completion_tokens")
+        )
+        context.n_cache_tokens = _token_count(final_metrics.get("total_cached_tokens"))
 
     @with_prompt_template
     async def run(
@@ -327,7 +378,18 @@ class OpenHandsSDK(BaseInstalledAgent):
         """Run the OpenHands SDK agent."""
         # A single argv string is capped at 128 KiB on Linux (#3019).
         instruction_path = self.logs_dir / "instruction.txt"
-        instruction_path.write_text(instruction)
+        if not self._contained_parent(instruction_path):
+            raise ValueError(f"Unsafe instruction directory: {instruction_path.parent}")
+        try:
+            if instruction_path.is_symlink() or instruction_path.is_file():
+                instruction_path.unlink(missing_ok=True)
+        except OSError as exc:
+            exc.add_note(f"Cannot replace instruction file: {instruction_path}")
+            raise
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(instruction_path, flags, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(instruction)
         await self._upload_agent_owned_file(
             environment, instruction_path, self._REMOTE_INSTRUCTION_PATH
         )
