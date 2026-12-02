@@ -24,7 +24,15 @@ from harbor.models.job.lock import TrialLock
 from harbor.models.trial.config import AgentConfig
 from harbor.server.app import create_app
 from harbor.server.models import APIError, SubmitRequest
-from harbor.server.relay import PREFIX, Relay, RelayLimits
+from harbor.server.relay import (
+    MAX_BUFFERED_CHUNKS,
+    PREFIX,
+    Connection,
+    Relay,
+    RelayError,
+    RelayLimits,
+    RelayResponse,
+)
 from harbor.server.resolution import relay_agent_config
 from tests.unit import test_server
 from tests.unit.test_server import (
@@ -88,6 +96,231 @@ async def reply(ws, request, body=b"ok", status=200, headers=None):
         {"type": "response_end"},
     ):
         await ws.send(json.dumps({**message, "request_id": request_id}))
+
+
+def local_request(raw_path=None, *, query=b"", headers=()):
+    if raw_path is None:
+        raw_path = (PREFIX + "/v1/messages").encode()
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": raw_path.decode("latin-1"),
+        "raw_path": raw_path,
+        "query_string": query,
+        "headers": list(headers),
+    }
+
+    async def receive_body():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    return Request(scope, receive_body)
+
+
+@pytest.mark.parametrize("field", list(vars(RelayLimits())))
+def test_relay_limits_reject_boolean(field):
+    with pytest.raises(ValueError, match="Relay limits"):
+        replace(RelayLimits(), **{field: True})
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        " https://relay.example" + PREFIX,
+        "https://relay .example" + PREFIX,
+        "https://relay.example\r\n" + PREFIX,
+        "https://relay.example\t" + PREFIX,
+        "https://relay.example\x00" + PREFIX,
+        "https://relay.example\x7f" + PREFIX,
+        "https://relay.example\u00a0" + PREFIX,
+        "https://relay.example:invalid" + PREFIX,
+        "https://relay.example:65536" + PREFIX,
+    ],
+)
+def test_relay_rejects_invalid_url(base_url):
+    with pytest.raises(ValueError, match="Relay URL must be an HTTP"):
+        Relay(base_url)
+
+
+@pytest.mark.parametrize("field", ["owner_id", "job_id", "rollout_id", "session_id"])
+@pytest.mark.parametrize("value", ["", None, 42])
+def test_relay_register_requires_nonempty_identifiers(field, value):
+    relay = Relay("http://localhost" + PREFIX)
+    identifiers = dict(
+        owner_id="local", job_id="job", rollout_id="rollout", session_id="training"
+    )
+    identifiers[field] = value
+    with pytest.raises(ValueError):
+        relay.register(**identifiers)
+    assert not relay.tokens
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        (b"authorization", b"Bearer"),
+        (b"authorization", b"Bearer "),
+        (b"x-api-key", b""),
+        (b"api-key", b""),
+        (b"x-goog-api-key", b" "),
+    ],
+)
+async def test_relay_rejects_empty_credentials(header):
+    relay = Relay("http://localhost" + PREFIX)
+    response = await relay.http(local_request(headers=[header]))
+    assert response.status_code == 401
+    assert json.loads(response.body)["error"]["code"] == "unauthorized"
+    assert not relay.requests
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "query"),
+    [
+        (PREFIX.encode() + b"/v1/\xff", b""),
+        (PREFIX.encode() + b"/v1/messages", b"value=\xff"),
+        (b"/other/v1/messages", b""),
+        (PREFIX.encode(), b""),
+        (PREFIX.encode() + b"/v1/\r\nmessages", b""),
+        (PREFIX.encode() + b"/v1/ messages", b""),
+        (PREFIX.encode() + b"/v1/messages", b"value=\r\n"),
+        (PREFIX.encode() + b"/v1/messages", b"value= "),
+        (PREFIX.encode() + b"/v1/messages", b"value=\x7f"),
+    ],
+)
+async def test_relay_rejects_invalid_target(raw_path, query):
+    relay = Relay("http://localhost" + PREFIX)
+    token = relay.register("local", "job", "rollout", "training")
+    response = await relay.http(
+        local_request(raw_path, query=query, headers=[(b"x-api-key", token.encode())])
+    )
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["code"] == "invalid_target"
+    assert not relay.requests
+
+
+async def test_relay_preserves_encoded_target():
+    relay = Relay("http://localhost" + PREFIX)
+    token = relay.register("local", "job", "rollout", "training")
+    response = await relay.http(
+        local_request(
+            PREFIX.encode() + b"/v1/%E2%98%83%20a",
+            query=b"value=a%2Fb%20c",
+            headers=[(b"x-api-key", token.encode())],
+        )
+    )
+    assert isinstance(response, RelayResponse)
+    assert response.pending.envelope["target"] == "/v1/%E2%98%83%20a?value=a%2Fb%20c"
+
+
+def local_connection(relay):
+    connection = Connection(Mock(spec=WebSocket), asyncio.Queue())
+    relay.connections[("local", "training")] = connection
+    return connection
+
+
+async def local_pending(relay, rollout_id):
+    token = relay.register("local", "job", rollout_id, "training")
+    response = await relay.http(local_request(headers=[(b"x-api-key", token.encode())]))
+    assert isinstance(response, RelayResponse)
+    return response.pending
+
+
+def response_frame(pending, kind, **fields):
+    return {"type": kind, "request_id": pending.envelope["request_id"], **fields}
+
+
+async def feed_responses(relay, connection, messages):
+    connection.socket.receive.side_effect = [
+        {"type": "websocket.receive", "text": json.dumps(message)}
+        for message in messages
+    ] + [{"type": "websocket.disconnect"}]
+    await relay._receive(connection)
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_relay_reserves_eof_slot_at_chunk_limit(overflow):
+    relay = Relay("http://localhost" + PREFIX)
+    connection = local_connection(relay)
+    pending = await local_pending(relay, "rollout")
+    messages = [response_frame(pending, "response_start", status=200, headers=[])]
+    messages.extend(
+        response_frame(pending, "response_chunk", body_b64="eA==")
+        for _ in range(MAX_BUFFERED_CHUNKS + int(overflow))
+    )
+    if not overflow:
+        messages.append(response_frame(pending, "response_chunk", body_b64=""))
+        messages.append(response_frame(pending, "response_end"))
+    await feed_responses(relay, connection, messages)
+    assert pending.ended
+    if overflow:
+        error = pending.chunks.get_nowait()
+        assert isinstance(error, RelayError)
+        assert error.code == "buffer_limit"
+        assert relay.buffered == 0
+    else:
+        assert relay.buffered == MAX_BUFFERED_CHUNKS
+        assert [pending.chunks.get_nowait() for _ in range(MAX_BUFFERED_CHUNKS)] == [
+            b"x"
+        ] * MAX_BUFFERED_CHUNKS
+        assert pending.chunks.get_nowait() is None
+    assert pending.chunks.empty()
+
+
+@pytest.mark.parametrize("global_budget", [False, True])
+@pytest.mark.parametrize("reserved", [0, 2])
+@pytest.mark.parametrize("remaining", [1, 2, 3])
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_relay_checks_response_byte_budget_before_decode(
+    monkeypatch, global_budget, reserved, remaining, overflow
+):
+    limit = reserved + remaining
+    relay = Relay(
+        "http://localhost" + PREFIX,
+        limits=RelayLimits(
+            buffer_bytes=100 if global_budget else limit,
+            total_buffer_bytes=limit if global_budget else 100,
+        ),
+    )
+    connection = local_connection(relay)
+    pending = await local_pending(relay, "rollout")
+    messages = [response_frame(pending, "response_start", status=200, headers=[])]
+    decoded_inputs = []
+    if reserved:
+        buffered = await local_pending(relay, "other") if global_budget else pending
+        if global_budget:
+            messages.append(
+                response_frame(buffered, "response_start", status=200, headers=[])
+            )
+        encoded = base64.b64encode(b"a" * reserved).decode()
+        messages.append(response_frame(buffered, "response_chunk", body_b64=encoded))
+        decoded_inputs.append(encoded)
+    body = b"x" * (remaining + int(overflow))
+    encoded = base64.b64encode(body).decode()
+    messages.extend(
+        [
+            response_frame(pending, "response_chunk", body_b64=encoded),
+            response_frame(pending, "response_end"),
+        ]
+    )
+    decoder = Mock(wraps=base64.b64decode)
+    monkeypatch.setattr(base64, "b64decode", decoder)
+
+    await feed_responses(relay, connection, messages)
+
+    assert pending.ended
+    if overflow:
+        error = pending.chunks.get_nowait()
+        assert isinstance(error, RelayError)
+        assert error.code == "buffer_limit"
+        assert pending.buffered == 0
+        assert relay.buffered == (reserved if global_budget else 0)
+    else:
+        decoded_inputs.append(encoded)
+        expected = [b"a" * reserved] if reserved and not global_budget else []
+        expected.extend([body, None])
+        assert [pending.chunks.get_nowait() for _ in expected] == expected
+        assert relay.buffered == limit
+    assert pending.chunks.empty()
+    assert [call.args[0] for call in decoder.call_args_list] == decoded_inputs
 
 
 async def test_shared_connection_multiplexes_jobs_and_strips_credentials(relay_server):
