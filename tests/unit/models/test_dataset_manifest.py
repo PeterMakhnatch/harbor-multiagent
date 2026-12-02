@@ -115,10 +115,11 @@ def test_file_path_rejects_non_filenames(path):
     assert exc_info.value.errors()[0]["loc"] == ("path",)
 
 
+@pytest.mark.parametrize("template", ["{}", "metric{}.py"], ids=["alone", "embedded"])
 @pytest.mark.parametrize("codepoint", [*range(32), 127])
-def test_file_path_rejects_ascii_controls(codepoint):
+def test_file_path_rejects_ascii_controls(codepoint, template):
     with pytest.raises(ValidationError) as exc_info:
-        DatasetFileRef(path=f"metric{chr(codepoint)}.py")
+        DatasetFileRef(path=template.format(chr(codepoint)))
 
     assert exc_info.value.errors()[0]["loc"] == ("path",)
 
@@ -156,6 +157,7 @@ else:
 """,
             str(path),
         ],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
         check=True,
         timeout=15,
     )
