@@ -1,4 +1,5 @@
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -234,6 +235,118 @@ def test_populate_context_ignores_jsonl_without_assistant_usage(tmp_path) -> Non
     agent.populate_context_post_run(context)
 
     assert context.is_empty()
+
+
+def _assistant_usage_line(**usage) -> str:
+    return json.dumps(
+        {"type": "message", "message": {"role": "assistant", "usage": usage}}
+    )
+
+
+@pytest.mark.parametrize("inside, expected", [(True, 7), (False, None)])
+def test_populate_context_only_follows_symlinks_inside_logs(tmp_path, inside, expected):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    target = (logs if inside else tmp_path) / "usage.jsonl"
+    target.write_text(_assistant_usage_line(inputTokens=7))
+    (logs / "mcode.jsonl").symlink_to(target)
+    context = AgentContext()
+
+    MCode(logs_dir=logs).populate_context_post_run(context)
+
+    assert context.n_input_tokens == expected
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "directory",
+        pytest.param(
+            "fifo",
+            marks=pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO"),
+        ),
+    ],
+)
+def test_contained_file_rejects_non_regular_output(tmp_path, kind):
+    path = tmp_path / "mcode.jsonl"
+    if kind == "directory":
+        path.mkdir()
+    else:
+        os.mkfifo(path)
+
+    assert MCode(logs_dir=tmp_path)._contained_file(path) is None
+
+
+def test_populate_context_recovers_usage_around_malformed_lines(tmp_path):
+    depth = sys.getrecursionlimit() + 1
+    (tmp_path / "mcode.jsonl").write_bytes(
+        b"\n".join(
+            [
+                _assistant_usage_line(inputTokens=3, note="bad byte")
+                .encode()
+                .replace(b"bad byte", b"\xff"),
+                b"[" * depth + b"]" * depth,
+                b"null",
+                b'["message"]',
+                _assistant_usage_line(outputTokens=5).encode(),
+            ]
+        )
+    )
+    context = AgentContext()
+
+    MCode(logs_dir=tmp_path).populate_context_post_run(context)
+
+    assert (context.n_input_tokens, context.n_output_tokens) == (3, 5)
+
+
+@pytest.mark.parametrize("invalid", [True, -2, "3", 4.5])
+def test_populate_context_ignores_invalid_token_fields_independently(tmp_path, invalid):
+    (tmp_path / "mcode.jsonl").write_text(
+        "\n".join(
+            [
+                _assistant_usage_line(inputTokens=7, cacheReadTokens=invalid),
+                _assistant_usage_line(cacheReadTokens=3, outputTokens=invalid),
+                _assistant_usage_line(outputTokens=5, inputTokens=invalid),
+            ]
+        )
+    )
+    context = AgentContext()
+
+    MCode(logs_dir=tmp_path).populate_context_post_run(context)
+
+    assert (
+        context.n_input_tokens,
+        context.n_cache_tokens,
+        context.n_output_tokens,
+    ) == (
+        10,
+        3,
+        5,
+    )
+
+
+@pytest.mark.parametrize(
+    "usage, expected",
+    [
+        ({}, None),
+        ({"inputTokens": False, "cacheReadTokens": -1, "outputTokens": "0"}, None),
+        ({"outputTokens": 0}, 0),
+    ],
+)
+def test_populate_context_distinguishes_absent_usage_from_zero(
+    tmp_path, usage, expected
+):
+    (tmp_path / "mcode.jsonl").write_text(_assistant_usage_line(**usage))
+    context = AgentContext()
+
+    MCode(logs_dir=tmp_path).populate_context_post_run(context)
+
+    assert (
+        context.n_input_tokens
+        == context.n_cache_tokens
+        == context.n_output_tokens
+        == expected
+    )
 
 
 @pytest.mark.asyncio
