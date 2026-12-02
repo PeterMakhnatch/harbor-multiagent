@@ -1,7 +1,40 @@
 import json
-import re
+import math
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
+
+MAX_AUTO_CLOSE_BRACES = 64
+MAX_MIXED_DECODE_WORK_MULTIPLIER = 4
+
+
+def _object_braces(response: str) -> Iterator[tuple[int, int]]:
+    depth = 0
+    in_string = False
+    escape_next = False
+    for index, char in enumerate(response):
+        if depth == 0:
+            if char != "{":
+                continue
+        elif in_string:
+            if escape_next:
+                escape_next = False
+            elif char == "\\":
+                escape_next = True
+            elif char == '"':
+                in_string = False
+            continue
+        elif char == '"':
+            in_string = True
+            continue
+
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        else:
+            continue
+        yield index, depth
 
 
 @dataclass
@@ -90,13 +123,13 @@ class TerminusJSONPlainParser:
         # Parse JSON
         try:
             parsed_data = json.loads(json_content)
-        except json.JSONDecodeError as e:
+        except (ValueError, RecursionError) as e:
             # Add debug info
-            error_msg = f"Invalid JSON: {str(e)}"
+            error_msg = f"Invalid JSON: {e!s}"
             if len(json_content) < 200:
-                error_msg += f" | Content: {repr(json_content)}"
+                error_msg += f" | Content: {json_content!r}"
             else:
-                error_msg += f" | Content preview: {repr(json_content[:100])}..."
+                error_msg += f" | Content preview: {json_content[:100]!r}..."
             return ParseResult(
                 [],
                 False,
@@ -107,9 +140,7 @@ class TerminusJSONPlainParser:
             )
 
         # Validate structure
-        validation_error = self._validate_json_structure(
-            parsed_data, json_content, warnings
-        )
+        validation_error = self._validate_json_structure(parsed_data, warnings)
         if validation_error:
             return ParseResult(
                 [],
@@ -124,10 +155,16 @@ class TerminusJSONPlainParser:
         is_complete = parsed_data.get("task_complete", False)
         if isinstance(is_complete, str):
             is_complete = is_complete.lower() in ("true", "1", "yes")
+        elif not isinstance(is_complete, bool):
+            is_complete = False
 
         # Extract analysis and plan for reasoning content
         analysis = parsed_data.get("analysis", "")
         plan = parsed_data.get("plan", "")
+        if not isinstance(analysis, str):
+            analysis = ""
+        if not isinstance(plan, str):
+            plan = ""
 
         # Parse commands
         commands_data = parsed_data.get("commands", [])
@@ -169,33 +206,12 @@ class TerminusJSONPlainParser:
         # Try to find JSON object boundaries
         json_start = -1
         json_end = -1
-        brace_count = 0
-        in_string = False
-        escape_next = False
-
-        for i, char in enumerate(response):
-            if escape_next:
-                escape_next = False
-                continue
-
-            if char == "\\":
-                escape_next = True
-                continue
-
-            if char == '"' and not escape_next:
-                in_string = not in_string
-                continue
-
-            if not in_string:
-                if char == "{":
-                    if brace_count == 0:
-                        json_start = i
-                    brace_count += 1
-                elif char == "}":
-                    brace_count -= 1
-                    if brace_count == 0 and json_start != -1:
-                        json_end = i + 1
-                        break
+        for index, depth in _object_braces(response):
+            if json_start == -1:
+                json_start = index
+            if depth == 0:
+                json_end = index + 1
+                break
 
         if json_start == -1 or json_end == -1:
             return "", ["No valid JSON object found"]
@@ -212,7 +228,7 @@ class TerminusJSONPlainParser:
         return response[json_start:json_end], warnings
 
     def _validate_json_structure(
-        self, data: dict[str, Any], json_content: str, warnings: list[str]
+        self, data: dict[str, Any], warnings: list[str]
     ) -> str:
         """Validate the JSON structure has required fields."""
         if not isinstance(data, dict):
@@ -239,7 +255,7 @@ class TerminusJSONPlainParser:
             return "Field 'commands' must be an array"
 
         # Check for correct order of fields (analysis, plan, commands)
-        self._check_field_order(data, json_content, warnings)
+        self._check_field_order(data, warnings)
 
         # Validate task_complete if present
         task_complete = data.get("task_complete")
@@ -269,7 +285,16 @@ class TerminusJSONPlainParser:
             # Parse optional fields with defaults
             if "duration" in cmd_data:
                 duration = cmd_data["duration"]
-                if not isinstance(duration, (int, float)):
+                if isinstance(duration, int) and not isinstance(duration, bool):
+                    try:
+                        duration = float(duration)
+                    except OverflowError:
+                        duration = None
+                if (
+                    not isinstance(duration, float)
+                    or not math.isfinite(duration)
+                    or duration < 0
+                ):
                     warnings.append(
                         f"Command {i + 1}: Invalid duration value, using default 1.0"
                     )
@@ -301,9 +326,7 @@ class TerminusJSONPlainParser:
                     "concatenated together on the same line."
                 )
 
-            commands.append(
-                ParsedCommand(keystrokes=keystrokes, duration=float(duration))
-            )
+            commands.append(ParsedCommand(keystrokes=keystrokes, duration=duration))
 
         return commands, ""
 
@@ -325,25 +348,75 @@ class TerminusJSONPlainParser:
             or "Unterminated" in error
             or "No valid JSON found" in error
         ):
-            # Try adding closing braces
-            brace_count = response.count("{") - response.count("}")
-            if brace_count > 0:
+            brace_count = 0
+            for _, brace_count in _object_braces(response):
+                pass
+            if 0 < brace_count <= MAX_AUTO_CLOSE_BRACES:
                 fixed = response + "}" * brace_count
                 return fixed, True
         return response, False
 
     def _fix_mixed_content(self, response: str, error: str) -> tuple[str, bool]:
         """Extract JSON from response with mixed content."""
-        # Look for JSON-like patterns
-        json_pattern = r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"
-        matches = re.findall(json_pattern, response, re.DOTALL)
-
-        for match in matches:
-            try:
-                json.loads(match)
-                return match, True
-            except json.JSONDecodeError:
+        spans: list[tuple[int, int]] = []
+        stacks: tuple[list[int], list[int]] = ([], [])
+        quote_parity = 0
+        escaped = False
+        # Structural braces of a valid object all have the same quote parity
+        # as its opening brace, even after an unmatched quote in preceding prose.
+        for index, char in enumerate(response):
+            if char == "\\":
+                escaped = not escaped
                 continue
+            if char == '"' and not escaped:
+                quote_parity ^= 1
+            elif char == "{":
+                stacks[quote_parity].append(len(spans))
+                spans.append((index, -1))
+            elif char == "}" and stacks[quote_parity]:
+                slot = stacks[quote_parity].pop()
+                spans[slot] = (spans[slot][0], index + 1)
+            escaped = False
+
+        decoder = json.JSONDecoder()
+        fallback = None
+        region_end = 0
+        covered_until = 0
+        remaining_work = 0
+        for start, end in spans:
+            if end == -1 or start < covered_until:
+                continue
+            size = end - start
+            if start >= region_end:
+                # Each disjoint region has its own budget. Salvage within a
+                # malformed parent is best effort once its budget is exhausted.
+                region_end = end
+                remaining_work = MAX_MIXED_DECODE_WORK_MULTIPLIER * size
+            elif end > region_end:
+                # Overlaps between parity stacks contribute only new bytes.
+                remaining_work += MAX_MIXED_DECODE_WORK_MULTIPLIER * (end - region_end)
+                region_end = end
+            if size > remaining_work:
+                continue
+            remaining_work -= size
+
+            # Limit work on overlapping malformed objects. Decode local slices
+            # so JSONDecodeError does not scan the entire preceding response.
+            candidate = response[start:end]
+            try:
+                data, _ = decoder.raw_decode(candidate)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if all(field in data for field in self.required_fields):
+                return candidate, True
+            if fallback is None:
+                fallback = candidate
+            covered_until = end
+
+        if fallback is not None:
+            return fallback, True
 
         return response, False
 
@@ -354,44 +427,15 @@ class TerminusJSONPlainParser:
         else:
             return f"- {auto_warning}"
 
-    def _check_field_order(
-        self, data: dict[str, Any], response: str, warnings: list[str]
-    ) -> None:
+    def _check_field_order(self, data: dict[str, Any], warnings: list[str]) -> None:
         """Check if fields appear in the correct order: analysis, plan, commands."""
-        # Expected order for required fields
-        expected_order = ["analysis", "plan", "commands"]
-
-        # Find positions of each field in the original response
-        positions = {}
-        for field in expected_order:
-            # Look for the field name in quotes
-            pattern = f'"({field})"\\s*:'
-            match = re.search(pattern, response)
-            if match:
-                positions[field] = match.start()
-
-        # Check if we have at least 2 fields to compare order
-        if len(positions) < 2:
-            return
-
-        # Get fields that are present, in the order they appear
-        present_fields = []
-        for field in expected_order:
-            if field in positions:
-                present_fields.append((field, positions[field]))
-
-        # Sort by position to get actual order
-        actual_order = [
-            field for field, pos in sorted(present_fields, key=lambda x: x[1])
-        ]
-
-        # Get expected order for present fields only
-        expected_present = [f for f in expected_order if f in positions]
+        expected_order = self.required_fields
+        actual_order = [field for field in data if field in expected_order]
 
         # Compare orders
-        if actual_order != expected_present:
+        if actual_order != expected_order:
             actual_str = " → ".join(actual_order)
-            expected_str = " → ".join(expected_present)
+            expected_str = " → ".join(expected_order)
             warnings.append(
                 f"Fields appear in wrong order. Found: {actual_str}, "
                 f"expected: {expected_str}"
