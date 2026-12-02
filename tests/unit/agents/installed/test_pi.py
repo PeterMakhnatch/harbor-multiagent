@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
 
-from harbor.agents.installed.pi import Pi
 from harbor.agents.agent_auth_resolution import ResolvedModelConnection
+from harbor.agents.installed.pi import Pi
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
 from harbor.utils.trajectory_validator import TrajectoryValidator
@@ -1504,3 +1504,219 @@ class TestPiTrajectory:
         assert not (temp_dir / "trajectory.json").exists()
         assert context.n_input_tokens == 8
         assert context.n_output_tokens == 3
+
+
+def _usage_event(event_type, usage):
+    return {
+        "type": event_type,
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "done"}],
+            "usage": usage,
+        },
+    }
+
+
+@pytest.mark.parametrize("linked", ["pi", "pi/sessions", "pi/sessions/session.jsonl"])
+def test_ignores_linked_session_artifacts(tmp_path, linked):
+    logs = tmp_path / "logs"
+    source = tmp_path / "source"
+    session = Path("pi/sessions/session.jsonl")
+    (source / session.parent).mkdir(parents=True)
+    (source / session).write_text(json.dumps(_usage_event("message", {"input": 99})))
+    link = logs / linked
+    link.parent.mkdir(parents=True)
+    link.symlink_to(source / linked)
+    (logs / "pi.txt").write_text(json.dumps(_usage_event("message_end", {"input": 3})))
+
+    context = AgentContext()
+    Pi(logs_dir=logs).populate_context_post_run(context)
+
+    assert context.n_input_tokens == 3
+    assert not (logs / "trajectory.json").exists()
+
+
+def test_selects_regular_session_before_newer_link_or_directory(tmp_path):
+    sessions = tmp_path / "pi/sessions"
+    sessions.mkdir(parents=True)
+    regular = sessions / "valid.jsonl"
+    regular.write_text(json.dumps(_usage_event("message", {"input": 7})))
+    os.utime(regular, (1, 1))
+    (sessions / "dir.jsonl").mkdir()
+    other = tmp_path / "other"
+    other.write_text(json.dumps(_usage_event("message", {"input": 99})))
+    (sessions / "link.jsonl").symlink_to(other)
+
+    context = AgentContext()
+    Pi(logs_dir=tmp_path).populate_context_post_run(context)
+
+    assert context.n_input_tokens == 7
+
+
+@pytest.mark.parametrize("kind", ["link", "fifo"])
+def test_skips_nonregular_output(tmp_path, kind):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    output = logs / "pi.txt"
+    if kind == "link":
+        other = tmp_path / "other.txt"
+        other.write_text(json.dumps(_usage_event("message_end", {"input": 99})))
+        output.symlink_to(other)
+    else:
+        os.mkfifo(output)
+
+    context = AgentContext()
+    Pi(logs_dir=logs).populate_context_post_run(context)
+
+    assert context.n_input_tokens is None
+
+
+@pytest.mark.parametrize("linked", ["images", "images/pi_image_1.png"])
+def test_image_write_does_not_follow_links(tmp_path, linked):
+    logs = tmp_path / "logs"
+    source = tmp_path / "source"
+    original = source / "images/pi_image_1.png"
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"original")
+    (logs / linked).parent.mkdir(parents=True)
+    (logs / linked).symlink_to(source / linked)
+
+    path, _ = Pi(logs_dir=logs)._save_image("cG5n", "image/png", 1)
+
+    assert original.read_bytes() == b"original"
+    if linked == "images":
+        assert path is None
+    elif path is not None:
+        assert not (logs / path).is_symlink()
+        assert (logs / path).read_bytes() == b"png"
+
+
+@pytest.mark.parametrize("stale_kind", ["link", "directory"])
+def test_trajectory_replacement_preserves_target_and_accounting(tmp_path, stale_kind):
+    logs = tmp_path / "logs"
+    sessions = logs / "pi/sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "run.jsonl").write_text(
+        json.dumps(_usage_event("message", {"input": 4}))
+    )
+    other = tmp_path / "original"
+    other.write_bytes(b"unchanged")
+    trajectory = logs / "trajectory.json"
+    if stale_kind == "link":
+        trajectory.symlink_to(other)
+    else:
+        trajectory.mkdir()
+
+    context = AgentContext()
+    Pi(logs_dir=logs).populate_context_post_run(context)
+
+    assert other.read_bytes() == b"unchanged"
+    assert context.n_input_tokens == 4
+    if stale_kind == "link":
+        assert not trajectory.is_symlink()
+        assert json.loads(trajectory.read_bytes())["steps"][0]["message"] == "done"
+    else:
+        assert trajectory.is_dir()
+
+
+@pytest.mark.parametrize("session", [True, False], ids=["session", "pi.txt"])
+def test_parsers_skip_malformed_records_and_count_valid_usage(tmp_path, session):
+    event_type = "message" if session else "message_end"
+    path = tmp_path / ("pi/sessions/run.jsonl" if session else "pi.txt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    events = [
+        [],
+        {"type": []},
+        {"type": event_type, "message": ["not a message"]},
+        {"type": event_type, "message": {"role": {}}},
+        _usage_event(event_type, "not usage"),
+        _usage_event(event_type, {"input": 2, "cost": ["not a price"]}),
+        _usage_event(event_type, {"input": 3, "cost": {"total": 0.25}}),
+    ]
+    path.write_bytes(
+        b"not json\n\xff\n"
+        + b"[" * 5000
+        + b"]" * 5000
+        + b"\n"
+        + b"\n".join(json.dumps(event).encode() for event in events)
+    )
+
+    context = AgentContext()
+    Pi(logs_dir=tmp_path).populate_context_post_run(context)
+
+    assert context.n_input_tokens == 5
+    assert context.cost_usd == 0.25
+    assert (tmp_path / "trajectory.json").is_file() == session
+
+
+@pytest.mark.parametrize("session", [True, False], ids=["session", "pi.txt"])
+def test_usage_rejects_invalid_numbers_per_field(tmp_path, session):
+    event_type = "message" if session else "message_end"
+    path = tmp_path / ("pi/sessions/run.jsonl" if session else "pi.txt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    token_fields = (
+        "input",
+        "output",
+        "cacheRead",
+        "cacheWrite",
+        "reasoning",
+        "totalTokens",
+    )
+    usages = [
+        {**dict.fromkeys(token_fields, value), "cost": {"total": value}}
+        for value in (True, -2, 0.125, float("nan"), float("inf"), "13")
+    ]
+    usages.append({**dict.fromkeys(token_fields, 2), "cost": {"total": 10**400}})
+    path.write_text(
+        "\n".join(json.dumps(_usage_event(event_type, usage)) for usage in usages)
+    )
+
+    context = AgentContext()
+    Pi(logs_dir=tmp_path).populate_context_post_run(context)
+
+    assert context.n_input_tokens == 6
+    assert context.n_output_tokens == context.n_cache_tokens == 2
+    assert context.cost_usd == 0.125
+    if session:
+        trajectory = json.loads((tmp_path / "trajectory.json").read_bytes())
+        for step in trajectory["steps"][:-1]:
+            metrics = step["metrics"]
+            assert (
+                metrics["prompt_tokens"]
+                == metrics["completion_tokens"]
+                == metrics["cached_tokens"]
+                == 0
+            )
+            assert metrics["extra"] == {
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
+                "pi_total_tokens": 0,
+            }
+        assert trajectory["final_metrics"]["total_cost_usd"] == 0.125
+
+
+@pytest.mark.parametrize("session", [True, False], ids=["session", "pi.txt"])
+def test_overflowing_cost_is_omitted_without_dropping_tokens(tmp_path, session):
+    event_type = "message" if session else "message_end"
+    path = tmp_path / ("pi/sessions/run.jsonl" if session else "pi.txt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    usage = {"input": 1, "cost": {"total": 1e308}}
+    action = _usage_event(event_type, usage)
+    action["message"]["content"] = [{"type": "toolCall", "id": "c", "name": "read"}]
+    result = {
+        "type": event_type,
+        "message": {"role": "toolResult", "toolCallId": "c", "usage": usage},
+    }
+    path.write_text(json.dumps(action) + "\n" + json.dumps(result))
+
+    context = AgentContext()
+    Pi(logs_dir=tmp_path).populate_context_post_run(context)
+
+    assert context.n_input_tokens == 2
+    assert context.cost_usd is None
+    if session:
+        trajectory = json.loads((tmp_path / "trajectory.json").read_bytes())
+        metrics = trajectory["steps"][0]["metrics"]
+        assert metrics["prompt_tokens"] == 2
+        assert "cost_usd" not in metrics
+        assert "total_cost_usd" not in trajectory["final_metrics"]
