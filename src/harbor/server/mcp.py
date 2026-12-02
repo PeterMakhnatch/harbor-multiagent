@@ -1,7 +1,7 @@
 """Generate MCP tools from Harbor's HTTP API without a network hop."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 
 import httpx2
 from fastapi import FastAPI
@@ -16,21 +16,31 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from harbor.server.models import APIError
 
+MAX_ERROR_TEXT_BYTES = 65_536
+
 
 async def _forward_auth(request: httpx2.Request) -> None:
     # Origin was already checked against the public URL by authorize().
     request.headers.pop("origin", None)
     request.headers["Harbor-Client"] = "mcp"
-    headers = get_http_headers(include={"authorization"})
+    headers = get_http_headers(include={"authorization", "harbor-api-version"})
     for name in ("authorization", "harbor-api-version"):
         if name in headers:
             request.headers[name] = headers[name]
 
 
 async def _public_errors(response: httpx2.Response) -> None:
-    if response.is_error:
-        await response.aread()
-        raise ToolError(response.text)
+    if not response.is_error:
+        return
+    prefix = bytearray()
+    async with aclosing(response.aiter_bytes()) as chunks:
+        async for chunk in chunks:
+            prefix.extend(chunk[: MAX_ERROR_TEXT_BYTES - len(prefix)])
+            if len(prefix) == MAX_ERROR_TEXT_BYTES:
+                break
+    # Replacement characters and non-UTF-8 charsets can expand the wire prefix.
+    text = prefix.decode(response.encoding or "utf-8", errors="replace")
+    raise ToolError(text.encode()[:MAX_ERROR_TEXT_BYTES].decode(errors="ignore"))
 
 
 def _customize_tool(route: HTTPRoute, component: FastMCPComponent) -> None:
@@ -103,6 +113,7 @@ class MCPApp:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         await self.authorize(HTTPConnection(scope))
-        if self.mcp_app is None:
+        mcp_app = self.mcp_app
+        if mcp_app is None:
             raise APIError("ServiceUnavailable", "The service is not running.", 503)
-        await self.mcp_app(scope, receive, send)
+        await mcp_app(scope, receive, send)
