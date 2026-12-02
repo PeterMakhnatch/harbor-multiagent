@@ -1,10 +1,14 @@
 import json
+import math
+import os
 import re
 import shlex
+import stat
+import tempfile
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, Literal, override
+from typing import Annotated, Any, Literal, TextIO, override
 
 from pydantic import Field
 
@@ -58,33 +62,83 @@ _FX_REASONING_EFFORT_CHOICES = (
 _FX_BLOB_HASH = re.compile(r"[0-9a-f]{64}")
 
 
-def _read_fx_log(path: Path) -> list[dict[str, Any]]:
+# ValueError includes decoding errors; RuntimeError includes symlink loops on 3.12.
+_FX_LOG_ERRORS = (OSError, ValueError, RuntimeError)
+
+
+def _fx_open_text(path: Path, root: Path) -> TextIO:
+    target = path.resolve(strict=True)
+    parts = target.relative_to(root).parts
+    expected = target.stat()
+    if not stat.S_ISREG(expected.st_mode):
+        raise OSError("Expected a regular fx log file")
+    if os.name != "posix":
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    else:
+        # Open the resolved components without following replacement symlinks.
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        directory_fd = os.open(root, flags | os.O_DIRECTORY)
+        try:
+            for part in parts[:-1]:
+                next_fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory_fd)
+                os.close(directory_fd)
+                directory_fd = next_fd
+            fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(expected, opened):
+            raise OSError("The fx log changed while opening it")
+        return os.fdopen(fd, encoding="utf-8", errors="replace")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _write_fx_trajectory(logs_dir: Path, content: str) -> None:
+    fd, temporary_name = tempfile.mkstemp(dir=logs_dir, prefix=".trajectory-")
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(temporary_path, logs_dir / "trajectory.json")
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _read_fx_log(path: Path, root: Path) -> list[dict[str, Any]]:
     """Records of one fx session log. A line still being written is skipped."""
     records: list[dict[str, Any]] = []
-    with open(path, encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            try:
-                record = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(record, dict):
-                records.append(record)
+    try:
+        with _fx_open_text(path, root) as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(record, dict):
+                    records.append(record)
+    except _FX_LOG_ERRORS:
+        pass
     return records
 
 
-def _fx_first_record(path: Path) -> dict[str, Any] | None:
+def _fx_first_record(path: Path, root: Path) -> dict[str, Any] | None:
     """A log's ``session_created`` record, its first line, read alone."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
+        with _fx_open_text(path, root) as handle:
             record = json.loads(handle.readline())
-    except (OSError, ValueError, RecursionError):
+    except _FX_LOG_ERRORS:
         return None
     if not isinstance(record, dict) or record.get("kind") != "session_created":
         return None
     return record
 
 
-def _fx_session_logs(sessions_dir: Path) -> dict[str, tuple[Path, dict[str, Any]]]:
+def _fx_session_logs(
+    sessions_dir: Path, root: Path
+) -> dict[str, tuple[Path, dict[str, Any]]]:
     """Each session's log under ``sessions_dir`` by id, with its first record.
 
     fx writes ``sessions/v2/<id>/log.jsonl`` for the run and for each subagent
@@ -93,7 +147,7 @@ def _fx_session_logs(sessions_dir: Path) -> dict[str, tuple[Path, dict[str, Any]
     """
     logs: dict[str, tuple[Path, dict[str, Any]]] = {}
     for path in sessions_dir.rglob("log.jsonl"):
-        first = _fx_first_record(path)
+        first = _fx_first_record(path, root)
         session_id = first.get("id") if first else None
         if first is not None and isinstance(session_id, str):
             logs[session_id] = (path, first)
@@ -101,7 +155,7 @@ def _fx_session_logs(sessions_dir: Path) -> dict[str, tuple[Path, dict[str, Any]
 
 
 def _fx_item_data(
-    record: dict[str, Any], session_dir: Path
+    record: dict[str, Any], session_dir: Path, root: Path
 ) -> tuple[dict[str, Any], bool]:
     """An item's data, from its blob when fx stored it in one, and whether it
     was found.
@@ -117,10 +171,9 @@ def _fx_item_data(
     if len(data) != 1 or not isinstance(ref, str) or not _FX_BLOB_HASH.fullmatch(ref):
         return data, True
     try:
-        blob = json.loads(
-            (session_dir / "blobs" / ref).read_text(encoding="utf-8", errors="replace")
-        )
-    except (OSError, ValueError, RecursionError):
+        with _fx_open_text(session_dir / "blobs" / ref, root) as handle:
+            blob = json.load(handle)
+    except _FX_LOG_ERRORS:
         return {}, False
     return (blob, True) if isinstance(blob, dict) else ({}, False)
 
@@ -131,9 +184,12 @@ def _fx_text(value: Any) -> str:
 
 def _fx_timestamp(record: dict[str, Any]) -> str | None:
     ts = record.get("ts")
-    if not isinstance(ts, int):
+    if not isinstance(ts, int) or isinstance(ts, bool):
         return None
-    return datetime.fromtimestamp(ts / 1000, tz=UTC).isoformat()
+    try:
+        return datetime.fromtimestamp(ts / 1000, tz=UTC).isoformat()
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
 _FX_USAGE_FIELDS = (
@@ -144,18 +200,23 @@ _FX_USAGE_FIELDS = (
 )
 
 
+def _fx_count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
 def _fx_usage_delta(
-    current: dict[str, Any], previous: dict[str, Any] | None
+    current: dict[str, Any], totals: dict[str, int]
 ) -> dict[str, int | None]:
-    """One reply's usage: the change between two of fx's running totals."""
+    """Each valid counter advances its own running total."""
     delta: dict[str, int | None] = {}
     for field in _FX_USAGE_FIELDS:
-        now = current.get(field)
-        if not isinstance(now, int):
+        now = _fx_count(current.get(field))
+        before = totals.get(field, 0)
+        if now is None or now < before:
             delta[field] = None
             continue
-        before = (previous or {}).get(field)
-        delta[field] = now - before if isinstance(before, int) else now
+        delta[field] = now - before
+        totals[field] = now
     return delta
 
 
@@ -173,7 +234,7 @@ def _fx_add_usage(
 
 
 def _fx_int(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    return _fx_count(value) or 0
 
 
 def _fx_metrics(replies: list[dict[str, int | None]]) -> Metrics | None:
@@ -266,9 +327,11 @@ class _FxSessionLog:
         session_dir: Path,
         model_name: str | None,
         *,
+        root: Path,
         model_from_prefs: bool = False,
     ) -> None:
         self.session_dir = session_dir
+        self.root = root
         self.model_name = model_name
         # A subagent may run another model, which its `set prefs` names. The
         # root's prefs name the profile's model, not the FX_MODEL a run sets.
@@ -279,7 +342,7 @@ class _FxSessionLog:
         # The newest running total, and the usage of each reply whose items
         # come next: fx saves a reply's usage as soon as it arrives, before its
         # items, and a retried reply adds usage without items of its own.
-        self.usage_total: dict[str, Any] | None = None
+        self.usage_total: dict[str, int] = {}
         self.pending_replies: list[dict[str, int | None]] = []
         self.reply_timestamp: str | None = None
         # The open turn. fx saves a step's calls as `tool_running`, and its text
@@ -356,7 +419,6 @@ class _FxSessionLog:
                 if not self.pending_replies:
                     self.reply_timestamp = timestamp
                 self.pending_replies.append(_fx_usage_delta(value, self.usage_total))
-                self.usage_total = value
         elif kind == "compacted":
             raw_data = record.get("data")
             data = raw_data if isinstance(raw_data, dict) else {}
@@ -433,7 +495,7 @@ class _FxSessionLog:
         if item == "superseded":
             self.superseded = True
             return
-        data, found = _fx_item_data(record, self.session_dir)
+        data, found = _fx_item_data(record, self.session_dir, self.root)
         missing = None if found else {"payload_missing": True}
         call_id = data.get("call_id")
         if item == "tool_running":
@@ -557,15 +619,12 @@ class _FxSessionLog:
         The newest total covers every reply, including one whose items a kill
         cut off. A session from an fx that writes no usage has none.
         """
-        totals = self.usage_total or {}
 
         def total(field: str, metric: str) -> int | None:
-            values = [totals.get(field)] + [
+            values = [self.usage_total.get(field)] + [
                 getattr(sub.final_metrics, metric, None) for sub in subagents or []
             ]
-            counts = [
-                v for v in values if isinstance(v, int) and not isinstance(v, bool)
-            ]
+            counts = [v for v in values if v is not None]
             return sum(counts) if counts else None
 
         return Trajectory(
@@ -592,6 +651,7 @@ def convert_fx_session(
     model_name: str | None,
     version: str | None,
     run_model_name: str | None = None,
+    containment_root: Path | None = None,
 ) -> Trajectory | None:
     """Convert fx's native session logs into an ATIF trajectory.
 
@@ -601,7 +661,13 @@ def convert_fx_session(
     the model fx ran, which a step names when fx saved no model for it.
     """
     step_model_name = run_model_name or model_name
-    logs = _fx_session_logs(sessions_dir)
+    try:
+        containment_root = (containment_root or sessions_dir).resolve(strict=True)
+        sessions_dir = sessions_dir.resolve(strict=True)
+        sessions_dir.relative_to(containment_root)
+        logs = _fx_session_logs(sessions_dir, containment_root)
+    except _FX_LOG_ERRORS:
+        return None
     roots = [
         (ts if isinstance(ts := first.get("ts"), int) else 0, session_id)
         for session_id, (_, first) in logs.items()
@@ -611,7 +677,12 @@ def convert_fx_session(
         return None
     _, root_id = max(roots)
     root_path = logs[root_id][0]
-    root = _FxSessionLog(_read_fx_log(root_path), root_path.parent, step_model_name)
+    root = _FxSessionLog(
+        _read_fx_log(root_path, containment_root),
+        root_path.parent,
+        step_model_name,
+        root=containment_root,
+    )
     if not root.steps:
         return None
 
@@ -622,9 +693,10 @@ def convert_fx_session(
             continue
         child_path = logs[child_id][0]
         child = _FxSessionLog(
-            _read_fx_log(child_path),
+            _read_fx_log(child_path, containment_root),
             child_path.parent,
             step_model_name,
+            root=containment_root,
             model_from_prefs=True,
         )
         if not child.steps:
@@ -862,6 +934,7 @@ class Fx(BaseInstalledAgent):
             # The model ID Harbor parsed from the trial's model, which fx runs
             # as FX_MODEL.
             run_model_name=self._parsed_model_name,
+            containment_root=logs_dir,
         )
 
     @override
@@ -993,11 +1066,11 @@ class Fx(BaseInstalledAgent):
         if trajectory is not None:
             self._price_steps(trajectory)
             try:
-                (self.logs_dir / "trajectory.json").write_text(
+                _write_fx_trajectory(
+                    self.logs_dir,
                     format_trajectory_json(trajectory.to_json_dict()),
-                    encoding="utf-8",
                 )
-            except OSError:
+            except (OSError, ValueError, RecursionError):
                 self.logger.debug("Could not write the fx trajectory", exc_info=True)
             metrics = trajectory.final_metrics
             if metrics is not None and metrics.total_prompt_tokens is not None:
@@ -1019,8 +1092,9 @@ class Fx(BaseInstalledAgent):
         path = self.logs_dir / self._OUTPUT_FILENAME
         try:
             # fx may be killed mid-write, cutting a character in half.
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
+            with _fx_open_text(path, self.logs_dir.resolve(strict=True)) as handle:
+                lines = handle.readlines()
+        except _FX_LOG_ERRORS:
             return None
         for line in reversed(lines):
             try:
@@ -1078,12 +1152,21 @@ class Fx(BaseInstalledAgent):
                             reply.get("cache_write_tokens")
                         ),
                     )
+                    if not all(
+                        type(v) in (int, float) and 0 <= v < math.inf
+                        for v in (input_cost, output_cost)
+                    ):
+                        return None
+                    cost += input_cost + output_cost
                 except Exception:
                     return None
-                cost += input_cost + output_cost
+                if not math.isfinite(cost):
+                    return None
             metrics.cost_usd = float(cost)
             total += metrics.cost_usd
             priced += 1
+        if not math.isfinite(total):
+            return None
         if priced and trajectory.final_metrics is not None:
             trajectory.final_metrics.total_cost_usd = total
         return priced

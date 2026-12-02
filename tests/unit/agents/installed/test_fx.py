@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -758,6 +759,8 @@ def test_populate_context_reads_a_damaged_fx_json_without_raising(tmp_path):
     # the middle of a character.
     (tmp_path / "fx.json").write_bytes(
         b'{"usage": {"input_tokens": 9, "output_tokens": "4", "cache_read_tokens": true}}\n'
+        + b"[" * 2000
+        + b"\n"
         + '{"output":"I\u2019'.encode()[:-1]
     )
     context = AgentContext()
@@ -1359,3 +1362,187 @@ def test_a_step_carrying_several_replies_prices_each_reply_alone(tmp_path, monke
         200_000,
     ]
     assert context.cost_usd == pytest.approx(2 * (200_000 * 1e-6 + 1_000 * 2e-6))
+
+
+_FX_ROOT = {"kind": "session_created", "role": "root", "id": "root-id"}
+_FX_REPLY = {"kind": "item", "type": "assistant", "data": {"text": "done"}}
+
+
+@pytest.fixture(params=["contained", "outside", "directory", "fifo"])
+def place_fx_input(tmp_path, request):
+    kind = request.param
+    if sys.platform == "win32" and kind != "directory":
+        pytest.skip("requires POSIX symlinks or FIFOs")
+
+    def place(path, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "directory":
+            path.mkdir()
+        elif kind == "fifo":
+            os.mkfifo(path)
+        else:
+            target = (tmp_path / "logs" if kind == "contained" else tmp_path) / "data"
+            target.write_text(content)
+            path.symlink_to(target)
+        return kind == "contained"
+
+    if kind != "fifo":
+        yield place
+        return
+
+    def fail_on_block(signum, frame):
+        pytest.fail("Reading the FX log blocked on a FIFO")
+
+    previous = signal.signal(signal.SIGALRM, fail_on_block)
+    signal.alarm(10)
+    try:
+        yield place
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_fx_json_reads_only_contained_regular_files(tmp_path, place_fx_input):
+    logs = tmp_path / "logs"
+    readable = place_fx_input(logs / "fx.json", '{"usage":{"input_tokens":9}}')
+    context = AgentContext()
+    Fx(logs_dir=logs).populate_context_post_run(context)
+    assert context.n_input_tokens == (9 if readable else None)
+
+
+def test_session_log_reads_only_contained_regular_files(tmp_path, place_fx_input):
+    logs = tmp_path / "logs"
+    readable = place_fx_input(
+        logs / "sessions" / "v2" / "root-id" / "log.jsonl",
+        "\n".join(map(json.dumps, (_FX_ROOT, _FX_REPLY))),
+    )
+    trajectory = Fx(logs_dir=logs).convert_trajectory(logs)
+    if readable:
+        assert trajectory is not None
+        assert trajectory.steps[0].message == "done"
+    else:
+        assert trajectory is None
+
+
+def test_blob_reads_only_contained_regular_files(tmp_path, place_fx_input):
+    logs = tmp_path / "logs"
+    session = logs / "sessions" / "v2" / "root-id"
+    ref = "a" * 64
+    _write_fx_log(
+        session / "log.jsonl", [_FX_ROOT, {**_FX_REPLY, "data": {"$blob": ref}}]
+    )
+    readable = place_fx_input(session / "blobs" / ref, '{"text":"from blob"}')
+    trajectory = Fx(logs_dir=logs).convert_trajectory(logs)
+    assert trajectory is not None
+    step = trajectory.steps[0]
+    assert step.message == ("from blob" if readable else "")
+    assert step.extra == (None if readable else {"payload_missing": True})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires directory symlinks")
+@pytest.mark.parametrize("contained", [False, True])
+def test_linked_sessions_directory_respects_logs_root(tmp_path, contained):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    store = (logs if contained else tmp_path) / "store"
+    _write_fx_log(store / "root-id" / "log.jsonl", [_FX_ROOT, _FX_REPLY])
+    (logs / "sessions").symlink_to(store, target_is_directory=True)
+    trajectory = Fx(logs_dir=logs).convert_trajectory(logs)
+    if contained:
+        assert trajectory is not None and trajectory.session_id == "root-id"
+    else:
+        assert trajectory is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlinks")
+def test_trajectory_replaces_symlink_without_writing_to_its_target(tmp_path):
+    logs = tmp_path / "logs"
+    _write_fx_log(logs / "sessions" / "root-id" / "log.jsonl", [_FX_ROOT, _FX_REPLY])
+    target = tmp_path / "old-trajectory.json"
+    target.write_bytes(b"unchanged")
+    trajectory = logs / "trajectory.json"
+    trajectory.symlink_to(target)
+    Fx(logs_dir=logs).populate_context_post_run(AgentContext())
+    assert target.read_bytes() == b"unchanged"
+    assert not trajectory.is_symlink()
+    assert json.loads(trajectory.read_text())["steps"][0]["message"] == "done"
+
+
+@pytest.mark.parametrize("invalid", [True, False, -1, float("nan"), float("inf")])
+def test_session_usage_keeps_the_last_valid_counter(tmp_path, invalid):
+    samples = [
+        {"input_tokens": invalid, "output_tokens": 2},
+        {"input_tokens": 9, "output_tokens": 1},
+        {"input_tokens": invalid, "output_tokens": 5},
+        {"input_tokens": 10, "cache_read_tokens": invalid},
+    ]
+    records = [{"kind": "set", "key": "usage", "value": s} for s in samples]
+    _write_fx_log(
+        tmp_path / "sessions" / "root-id" / "log.jsonl",
+        [_FX_ROOT, *records, _FX_REPLY],
+    )
+    trajectory = Fx(logs_dir=tmp_path).convert_trajectory(tmp_path)
+    assert trajectory is not None
+    metrics = trajectory.steps[0].metrics
+    assert metrics is not None and metrics.extra is not None
+    replies = metrics.extra["replies"]
+    assert [r["input_tokens"] for r in replies] == [None, 9, None, 1]
+    assert [r["output_tokens"] for r in replies] == [2, None, 3, None]
+    assert metrics.prompt_tokens == 10
+    assert metrics.completion_tokens == 5
+    assert metrics.cached_tokens is None
+    totals = trajectory.final_metrics
+    assert totals is not None
+    assert totals.total_prompt_tokens == 10
+    assert totals.total_completion_tokens == 5
+    assert totals.total_cached_tokens is None
+
+
+@pytest.mark.parametrize("invalid", [True, False, -1, float("nan"), float("inf")])
+def test_fx_json_rejects_invalid_counts_but_keeps_valid_fields(tmp_path, invalid):
+    (tmp_path / "fx.json").write_text(json.dumps({"usage": _fx_usage(invalid, 4, 2)}))
+    context = AgentContext()
+    Fx(logs_dir=tmp_path).populate_context_post_run(context)
+    assert context.n_input_tokens == 0
+    assert context.n_output_tokens == 4
+    assert context.n_cache_tokens == 2
+
+
+@pytest.mark.parametrize(
+    "costs",
+    [
+        (True, 0),
+        (0, False),
+        (-1, 2),
+        (0, float("nan")),
+        (float("inf"), 0),
+        (sys.float_info.max, sys.float_info.max),
+    ],
+)
+def test_invalid_pricing_does_not_overwrite_token_usage(
+    tmp_path, monkeypatch, fx_price_table, costs
+):
+    import litellm
+
+    _write_killed_fx_session(tmp_path / "sessions")
+    monkeypatch.setattr(litellm, "cost_per_token", lambda **kwargs: costs)
+    context = AgentContext()
+    agent = Fx(logs_dir=tmp_path, model_name="openai/fx-test-model")
+    agent.populate_context_post_run(context)
+    assert context.n_input_tokens == 150
+    assert context.cost_usd is None
+    trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+    assert all(
+        "cost_usd" not in s["metrics"] for s in trajectory["steps"] if "metrics" in s
+    )
+
+
+def test_session_recovers_after_deep_json_and_invalid_utf8(tmp_path):
+    path = tmp_path / "sessions" / "root-id" / "log.jsonl"
+    _write_fx_log(path, [_FX_ROOT])
+    with path.open("ab") as handle:
+        handle.write(b"[" * 2000 + b"]" * 2000 + b"\n")
+        handle.write(json.dumps(_FX_REPLY).encode().replace(b"done", b"bad \xff"))
+    trajectory = Fx(logs_dir=tmp_path).convert_trajectory(tmp_path)
+    assert trajectory is not None
+    assert trajectory.steps[0].message == "bad \ufffd"
