@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 import httpx
 
 from harbor.api.client import HarborAPIError, create_client
-from harbor.hosted.status import HostedJobTrialStatus, get_job_trial_status
+from harbor.hosted.status import (
+    HostedJobTrialStatus,
+    _parse_job_id,
+    get_job_trial_status,
+)
 
 
 @dataclass(frozen=True)
@@ -23,7 +28,9 @@ async def cancel_hosted_job(
     *,
     force: bool = True,
 ) -> HostedCancelResult:
-    parsed_job_id = UUID(str(job_id))
+    parsed_job_id = _parse_job_id(job_id)
+    if not isinstance(force, bool):
+        raise TypeError("force must be a bool.")
     key = str(uuid4())
     async with create_client(require_auth=True) as client:
         try:
@@ -43,6 +50,8 @@ async def cancel_hosted_job(
     # A failed refresh must not erase the accepted command or repeat it.
     try:
         status = await get_job_trial_status(parsed_job_id)
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         return HostedCancelResult(
             job_id=parsed_job_id,
