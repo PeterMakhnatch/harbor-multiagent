@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import stat
 from pathlib import Path
 from typing import Annotated
 
 from rich.console import Console
+from rich.markup import escape
 from typer import Argument, Option, echo
 
 from harbor.publisher.publisher import Publisher
@@ -24,8 +26,20 @@ def _format_exception(exc: BaseException) -> str:
     return f"{detail} ({'; '.join(notes)})" if notes else detail
 
 
+def _has_regular_marker(path: Path) -> bool:
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        if not path.is_symlink():
+            return False
+    else:
+        if stat.S_ISREG(mode):
+            return True
+    raise ValueError(f"{path} must be a regular file.")
+
+
 def _resolve_paths(
-    paths: list[Path], *, no_tasks: bool = False
+    paths: list[Path], *, no_tasks: bool = False, strict: bool = False
 ) -> tuple[list[Path], list[Path], set[Path], set[Path]]:
     """Resolve paths to task and dataset directories by auto-detecting type.
 
@@ -45,16 +59,24 @@ def _resolve_paths(
 
     for p in paths:
         resolved = p.resolve()
-        # dataset.toml file passed directly
-        if resolved.is_file() and resolved.name == DatasetPaths.MANIFEST_FILENAME:
-            dataset_dirs.append(resolved.parent)
-            explicit_dataset_dirs.add(resolved.parent)
-            continue
+        manifest_file = (
+            resolved.name == DatasetPaths.MANIFEST_FILENAME and resolved.is_file()
+        )
+        if manifest_file:
+            resolved = resolved.parent
         if not resolved.is_dir():
+            if strict:
+                raise ValueError(
+                    f"{p} must be a directory or a regular dataset.toml file."
+                )
             echo(f"Warning: {p} is not a directory, skipping.")
             continue
-        has_task = (resolved / TaskPaths.CONFIG_FILENAME).exists()
-        has_dataset = (resolved / DatasetPaths.MANIFEST_FILENAME).exists()
+        has_task = not manifest_file and _has_regular_marker(
+            resolved / TaskPaths.CONFIG_FILENAME
+        )
+        has_dataset = manifest_file or _has_regular_marker(
+            resolved / DatasetPaths.MANIFEST_FILENAME
+        )
         if has_task and has_dataset:
             echo(
                 f"Error: {p} contains both {TaskPaths.CONFIG_FILENAME} and "
@@ -64,26 +86,23 @@ def _resolve_paths(
         if has_task:
             task_dirs.append(resolved)
             explicit_task_dirs.add(resolved)
-        elif has_dataset:
+            continue
+        if has_dataset:
             dataset_dirs.append(resolved)
             explicit_dataset_dirs.add(resolved)
-            # Also collect task subdirs so they are published before the dataset
-            if not no_tasks:
-                for child in sorted(resolved.iterdir()):
-                    if child.is_dir() and (child / TaskPaths.CONFIG_FILENAME).exists():
-                        task_dirs.append(child)
-        else:
-            # Scan immediate subdirectories
-            found_any = False
-            for child in sorted(resolved.iterdir()):
-                if not child.is_dir():
-                    continue
-                if (child / TaskPaths.CONFIG_FILENAME).exists():
-                    task_dirs.append(child)
-                    explicit_task_dirs.add(child)
-                    found_any = True
-            if not found_any:
-                echo(f"Warning: {p} contains no tasks, skipping.")
+        found_any = False
+        for child in sorted(resolved.iterdir()):
+            if not child.is_dir():
+                continue
+            has_child_task = _has_regular_marker(child / TaskPaths.CONFIG_FILENAME)
+            if not has_child_task or (has_dataset and (no_tasks or manifest_file)):
+                continue
+            task_dirs.append(child)
+            if not has_dataset:
+                explicit_task_dirs.add(child)
+            found_any = True
+        if not has_dataset and not found_any:
+            echo(f"Warning: {p} contains no tasks, skipping.")
 
     return task_dirs, dataset_dirs, explicit_task_dirs, explicit_dataset_dirs
 
@@ -135,6 +154,19 @@ def publish_command(
     ] = False,
 ) -> None:
     """Publish tasks and datasets to the Harbor registry."""
+    if (
+        isinstance(concurrency, bool)
+        or not isinstance(concurrency, int)
+        or concurrency < 1
+    ):
+        echo("Error: --concurrency must be an integer of at least 1.")
+        raise SystemExit(1)
+    for option, values in (("--tag", tag), ("--share", share_org)):
+        for value in values or []:
+            if not value.strip() or any(ord(c) < 32 or ord(c) == 127 for c in value):
+                echo(f"Error: {option} cannot be blank or contain control characters.")
+                raise SystemExit(1)
+
     if paths is None:
         paths = [Path(".")]
 
@@ -144,7 +176,12 @@ def publish_command(
     console = Console()
 
     async def _publish() -> None:
-        publisher = Publisher()
+        task_dirs, dataset_dirs, explicit_task_dirs, explicit_dataset_dirs = (
+            _resolve_paths(paths, no_tasks=no_tasks, strict=True)
+        )
+        if not task_dirs and not dataset_dirs:
+            echo("No tasks or datasets found.")
+            raise SystemExit(1)
 
         # Auth check
         try:
@@ -153,13 +190,7 @@ def publish_command(
             echo(str(exc))
             raise SystemExit(1)
 
-        task_dirs, dataset_dirs, explicit_task_dirs, explicit_dataset_dirs = (
-            _resolve_paths(paths, no_tasks=no_tasks)
-        )
-        if not task_dirs and not dataset_dirs:
-            echo("No tasks or datasets found.")
-            raise SystemExit(1)
-
+        publisher = Publisher()
         visibility = "public" if public else "private"
         tags = set(tag) if tag else None
         task_names: list[str] = []
@@ -261,7 +292,7 @@ async def _publish_tasks(
 
     def on_start(task_dir: Path) -> None:
         running_tasks[str(task_dir)] = running_progress.add_task(
-            f"{task_dir.name}: publishing...", total=None
+            f"{escape(task_dir.name)}: publishing...", total=None
         )
 
     def on_complete(task_dir: Path, result: PublishResult) -> None:
@@ -308,8 +339,8 @@ async def _publish_tasks(
             else ("exists" if r.db_skipped else "-")
         )
         row = [
-            r.name,
-            short_hash,
+            escape(r.name),
+            escape(short_hash),
             rev_str,
             str(r.file_count),
             _humanize_bytes(r.archive_size_bytes),
@@ -376,7 +407,8 @@ async def _publish_datasets(
         if visibility == "public":
             answer = console.input(
                 "--public sets visibility only for a new package. If dataset "
-                f'"{dataset_dir.name}" is new or already public, publishing may also '
+                f'"{escape(dataset_dir.name)}" is new or already public, '
+                "publishing may also "
                 "make referenced task packages owned by its organization public; "
                 "third-party task access is unchanged. Proceed? (y/N): "
             )
@@ -394,15 +426,16 @@ async def _publish_datasets(
             )
         except HarborAPIError as exc:
             error_message = api_error_message(exc)
-            Console().print(
-                f"[red]Failed to publish dataset at {dataset_dir}: {error_message}[/red]"
+            console.print(
+                f"[red]Failed to publish dataset at {escape(str(dataset_dir))}: "
+                f"{escape(error_message)}[/red]"
             )
             raise SystemExit(1)
         short_hash = result.content_hash[:12]
         status = "skipped (exists)" if result.skipped else "published"
         table.add_row(
-            result.name,
-            short_hash,
+            escape(result.name),
+            escape(short_hash),
             str(result.revision) if not result.skipped else "-",
             str(result.task_count),
             str(result.file_count),

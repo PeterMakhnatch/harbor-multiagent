@@ -1,20 +1,48 @@
 """Harbor dataset remove command — remove tasks from a dataset.toml manifest."""
 
+import os
+import stat
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
-from harbor.cli.utils import (
-    DATASET_RESOLUTION_ERRORS,
-    abort_dataset_resolution,
-    run_async,
-)
-from harbor.models.dataset.manifest import DatasetManifest
+from harbor.cli.add import _read_task_config, _validate_selector
+from harbor.cli.utils import DATASET_RESOLUTION_ERRORS, run_async
+from harbor.models.dataset.manifest import DatasetInfo, DatasetManifest
 from harbor.registry.client.base import EmptyDatasetError
 
 console = Console()
+
+
+def _open_manifest(path: Path, flags: int) -> int:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"{path} is not a regular file.")
+    fd = os.open(
+        path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path} is not a regular file.")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_manifest(path: Path) -> DatasetManifest:
+    with os.fdopen(_open_manifest(path, os.O_RDONLY), "r", encoding="utf-8") as file:
+        return DatasetManifest.from_toml(file.read())
+
+
+def _write_manifest(path: Path, manifest: DatasetManifest) -> None:
+    content = manifest.to_toml()
+    with os.fdopen(_open_manifest(path, os.O_WRONLY), "w", encoding="utf-8") as file:
+        file.write(content)
+        file.flush()
+        file.truncate()
 
 
 def _resolve_target_manifest(
@@ -23,55 +51,46 @@ def _resolve_target_manifest(
     """Resolve --from to a dataset.toml path and load it."""
     from harbor.models.dataset.paths import DatasetPaths
 
-    if from_dataset.is_file() and from_dataset.name == DatasetPaths.MANIFEST_FILENAME:
-        manifest_path = from_dataset
-    elif from_dataset.is_dir():
-        manifest_path = from_dataset / DatasetPaths.MANIFEST_FILENAME
-    else:
+    try:
+        if from_dataset.is_dir():
+            manifest_path = from_dataset / DatasetPaths.MANIFEST_FILENAME
+        elif from_dataset.name == DatasetPaths.MANIFEST_FILENAME:
+            manifest_path = from_dataset
+        else:
+            raise ValueError("Expected a dataset.toml file or directory.")
+        return manifest_path, _read_manifest(manifest_path)
+    except (OSError, ValueError) as e:
         console.print(
-            f"[red]Error: '{from_dataset}' is not a dataset.toml file or directory.[/red]"
+            f"[red]Error reading manifest from {escape(str(from_dataset))}: "
+            f"{escape(str(e))}[/red]"
         )
-        raise typer.Exit(1)
-
-    if not manifest_path.exists():
-        console.print(f"[red]Error: {manifest_path} not found.[/red]")
-        raise typer.Exit(1)
-
-    manifest = DatasetManifest.from_toml_file(manifest_path)
-    return manifest_path, manifest
+        raise typer.Exit(1) from None
 
 
 def _scan_task_names(directory: Path) -> list[str]:
     """Scan immediate subdirectories for task.toml files and collect task names."""
-    from harbor.models.task.config import TaskConfig
     from harbor.models.task.paths import TaskPaths
 
     names: list[str] = []
     for subdir in sorted(directory.iterdir()):
         if subdir.is_dir():
             config_path = subdir / TaskPaths.CONFIG_FILENAME
-            if config_path.exists():
+            if config_path.exists() or config_path.is_symlink():
                 try:
-                    config = TaskConfig.model_validate_toml(config_path.read_text())
+                    config = _read_task_config(subdir)
                     if config.task is not None:
                         names.append(config.task.name)
-                except Exception as e:
+                except (OSError, ValueError) as e:
                     console.print(
-                        f"[yellow]Warning: Skipping {subdir.name}: {e}[/yellow]"
+                        f"[yellow]Warning: Skipping {escape(subdir.name)}: "
+                        f"{escape(str(e))}[/yellow]"
                     )
     return names
 
 
 def _get_local_task_name(task_dir: Path) -> str:
     """Read task.toml in a directory and return the task name."""
-    from harbor.models.task.config import TaskConfig
-    from harbor.models.task.paths import TaskPaths
-
-    config_path = task_dir / TaskPaths.CONFIG_FILENAME
-    if not config_path.exists():
-        raise FileNotFoundError(f"task.toml not found in {task_dir}")
-
-    config = TaskConfig.model_validate_toml(config_path.read_text())
+    config = _read_task_config(task_dir)
     if config.task is None:
         raise ValueError(
             f"task.toml in {task_dir} must contain a [task] section with a name. "
@@ -85,9 +104,7 @@ def _get_local_dataset_task_names(dataset_dir: Path) -> list[str]:
     """Read dataset.toml in a directory and return all task names."""
     from harbor.models.dataset.paths import DatasetPaths
 
-    manifest = DatasetManifest.from_toml_file(
-        dataset_dir / DatasetPaths.MANIFEST_FILENAME
-    )
+    manifest = _read_manifest(dataset_dir / DatasetPaths.MANIFEST_FILENAME)
     return [t.name for t in manifest.tasks]
 
 
@@ -104,35 +121,41 @@ async def _collect_task_names_to_remove(
     if scan:
         if not pkg_path.is_dir():
             console.print(
-                f"[red]Error: --scan requires a directory path. '{package}' is not a directory.[/red]"
+                f"[red]Error: --scan requires a directory path. "
+                f"'{escape(package)}' is not a directory.[/red]"
             )
             raise typer.Exit(1)
         names = _scan_task_names(pkg_path)
         if not names:
-            console.print(f"[yellow]No tasks found in {pkg_path}[/yellow]")
+            console.print(f"[yellow]No tasks found in {escape(str(pkg_path))}[/yellow]")
         return names
 
     # Local path exists on filesystem
-    if pkg_path.exists():
-        if pkg_path.is_file() and pkg_path.name == DatasetPaths.MANIFEST_FILENAME:
-            return _get_local_dataset_task_names(pkg_path.parent)
-
-        if pkg_path.is_dir():
-            if (pkg_path / TaskPaths.CONFIG_FILENAME).exists():
-                return [_get_local_task_name(pkg_path)]
-            elif (pkg_path / DatasetPaths.MANIFEST_FILENAME).exists():
-                return _get_local_dataset_task_names(pkg_path)
-            else:
-                console.print(
-                    f"[yellow]Warning: {pkg_path} has no task.toml or dataset.toml. "
-                    f"Use --scan to search subdirectories.[/yellow]"
-                )
-                return []
+    if pkg_path.is_dir():
+        task_config = pkg_path / TaskPaths.CONFIG_FILENAME
+        if task_config.exists() or task_config.is_symlink():
+            return [_get_local_task_name(pkg_path)]
+        dataset_manifest = pkg_path / DatasetPaths.MANIFEST_FILENAME
+        if dataset_manifest.exists() or dataset_manifest.is_symlink():
+            return _get_local_dataset_task_names(pkg_path)
+        if pkg_path.name == DatasetPaths.MANIFEST_FILENAME:
+            raise ValueError(f"{pkg_path} is not a regular manifest file.")
+        console.print(
+            f"[yellow]Warning: {escape(str(pkg_path))} has no task.toml or dataset.toml. "
+            f"Use --scan to search subdirectories.[/yellow]"
+        )
+        return []
+    if pkg_path.name == DatasetPaths.MANIFEST_FILENAME and (
+        pkg_path.exists()
+        or pkg_path.is_symlink()
+        or not DatasetInfo.is_valid_name_format(package)
+    ):
+        return _get_local_dataset_task_names(pkg_path.parent)
 
     # Not a local path — treat as org/name reference
     if "/" not in package:
         console.print(
-            f"[red]Error: '{package}' is not a local path and not in org/name format.[/red]"
+            f"[red]Error: '{escape(package)}' is not a local path and not in org/name format.[/red]"
         )
         raise typer.Exit(1)
 
@@ -154,7 +177,7 @@ async def _collect_task_names_to_remove(
     pkg_type = package_metadata.type if package_metadata is not None else None
     if pkg_type is None:
         console.print(
-            f"[red]Error: '{full_name}' is not in the manifest and was not found in the registry.[/red]"
+            f"[red]Error: '{escape(full_name)}' is not in the manifest and was not found in the registry.[/red]"
         )
         raise typer.Exit(1)
 
@@ -194,15 +217,21 @@ def _remove_tasks_by_name(
 
 async def _remove_async(package: str, from_dataset: Path, scan: bool) -> None:
     """Core async logic for the remove command."""
+    _validate_selector(package, "Package")
     manifest_path, manifest = _resolve_target_manifest(from_dataset)
 
     try:
         names_to_remove = await _collect_task_names_to_remove(package, scan, manifest)
+    except (typer.Exit, typer.BadParameter):
+        raise
     except DATASET_RESOLUTION_ERRORS as e:
-        abort_dataset_resolution(console, e, "No tasks were removed.")
+        console.print(f"[red]Error: {escape(str(e))}. No tasks were removed.[/red]")
+        raise typer.Exit(1) from None
     except Exception as e:
-        console.print(f"[red]Error resolving '{package}': {e}[/red]")
-        raise typer.Exit(1)
+        console.print(
+            f"[red]Error resolving '{escape(package)}': {escape(str(e))}[/red]"
+        )
+        raise typer.Exit(1) from None
 
     if not names_to_remove:
         console.print("[yellow]No matching tasks found.[/yellow]")
@@ -214,12 +243,19 @@ async def _remove_async(package: str, from_dataset: Path, scan: bool) -> None:
         console.print("[yellow]No matching tasks found.[/yellow]")
         return
 
+    try:
+        _write_manifest(manifest_path, manifest)
+    except (OSError, ValueError) as e:
+        console.print(
+            f"[red]Error writing {escape(str(manifest_path))}: {escape(str(e))}[/red]"
+        )
+        raise typer.Exit(1) from None
+
     for name in removed:
-        console.print(f"  [green]Removed: {name}[/green]")
-
-    manifest_path.write_text(manifest.to_toml())
-
-    console.print(f"\nRemoved {len(removed)} task(s) from {manifest_path}.")
+        console.print(f"  [green]Removed: {escape(name)}[/green]")
+    console.print(
+        f"\nRemoved {len(removed)} task(s) from {escape(str(manifest_path))}."
+    )
 
 
 def remove_command(
@@ -228,12 +264,12 @@ def remove_command(
         typer.Argument(help="Package to remove (path or org/name)."),
     ],
     from_dataset: Annotated[
-        Path,
+        str,
         typer.Option(
             "--from",
             help="Target dataset.toml or directory containing one.",
         ),
-    ] = Path("."),
+    ] = ".",
     scan: Annotated[
         bool,
         typer.Option(
@@ -243,4 +279,5 @@ def remove_command(
     ] = False,
 ) -> None:
     """Remove tasks from a dataset.toml manifest."""
-    run_async(_remove_async(package, from_dataset, scan))
+    _validate_selector(str(from_dataset), "--from")
+    run_async(_remove_async(package, Path(from_dataset), scan))

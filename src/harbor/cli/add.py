@@ -1,19 +1,19 @@
 """Harbor dataset add command — add tasks or datasets to a dataset.toml manifest."""
 
+import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from harbor.api.packages import task_version
-from harbor.cli.utils import (
-    DATASET_RESOLUTION_ERRORS,
-    abort_dataset_resolution,
-    run_async,
-)
+from harbor.cli.utils import DATASET_RESOLUTION_ERRORS, run_async
 from harbor.models.dataset.manifest import DatasetFileRef, DatasetTaskRef
+from harbor.models.task.config import TaskConfig
 from harbor.registry.client.base import EmptyDatasetError
 
 
@@ -26,6 +26,52 @@ class _ResolvedItems:
 
 
 console = Console()
+
+_MAX_TASK_CONFIG_BYTES = 4 * 1024 * 1024
+
+
+def _validate_selector(value: str, label: str) -> None:
+    if not value.strip() or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise typer.BadParameter(
+            f"{label} must not be blank or contain control characters."
+        )
+
+
+def _read_task_config(task_dir: Path) -> TaskConfig:
+    from harbor.models.task.paths import TaskPaths
+
+    root = task_dir.resolve()
+    try:
+        config_path = (root / TaskPaths.CONFIG_FILENAME).resolve(strict=True)
+    except FileNotFoundError as e:
+        raise FileNotFoundError(f"task.toml not found in {task_dir}") from e
+    except RuntimeError as e:
+        raise ValueError(f"Invalid task.toml path in {task_dir}") from e
+
+    if not config_path.is_relative_to(root):
+        raise ValueError(
+            f"task.toml in {task_dir} must not link outside the task directory."
+        )
+    if not stat.S_ISREG(config_path.lstat().st_mode):
+        raise ValueError(f"task.toml in {task_dir} must be a regular file.")
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    with os.fdopen(os.open(config_path, flags), "rb") as config_file:
+        info = os.fstat(config_file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"task.toml in {task_dir} must be a regular file.")
+        if info.st_size > _MAX_TASK_CONFIG_BYTES:
+            raise ValueError(f"task.toml in {task_dir} exceeds 4 MiB.")
+        data = config_file.read(_MAX_TASK_CONFIG_BYTES + 1)
+    if len(data) > _MAX_TASK_CONFIG_BYTES:
+        raise ValueError(f"task.toml in {task_dir} exceeds 4 MiB.")
+
+    return TaskConfig.model_validate_toml(data.decode("utf-8"))
 
 
 async def _resolve_registered_task(org: str, name: str, ref: str) -> DatasetTaskRef:
@@ -41,9 +87,10 @@ async def _resolve_registered_task(org: str, name: str, ref: str) -> DatasetTask
     else:
         from harbor.registry.errors import TaskVersionNotFoundError
 
-        version = await task_version(
-            create_client(), organization=org, name=name, ref=ref or "latest"
-        )
+        async with create_client() as client:
+            version = await task_version(
+                client, organization=org, name=name, ref=ref or "latest"
+            )
         if version is None:
             raise TaskVersionNotFoundError(
                 f"Task version not found: {org}/{name}@{ref}"
@@ -86,15 +133,9 @@ async def _resolve_registered_dataset(
 
 def _resolve_local_task(task_dir: Path) -> DatasetTaskRef:
     """Resolve a local task directory to a DatasetTaskRef."""
-    from harbor.models.task.config import TaskConfig
-    from harbor.models.task.paths import TaskPaths
     from harbor.publisher.packager import Packager
 
-    paths = TaskPaths(task_dir)
-    if not paths.config_path.exists():
-        raise FileNotFoundError(f"task.toml not found in {task_dir}")
-
-    config = TaskConfig.model_validate_toml(paths.config_path.read_text())
+    config = _read_task_config(task_dir)
     if config.task is None:
         raise ValueError(
             f"task.toml in {task_dir} must contain a [task] section with a name. "
@@ -129,8 +170,10 @@ def _scan_for_tasks(directory: Path) -> list[DatasetTaskRef]:
         if subdir.is_dir() and (subdir / TaskPaths.CONFIG_FILENAME).exists():
             try:
                 refs.append(_resolve_local_task(subdir))
-            except (FileNotFoundError, ValueError) as e:
-                console.print(f"[yellow]Warning: Skipping {subdir.name}: {e}[/yellow]")
+            except (OSError, ValueError) as e:
+                console.print(
+                    f"[yellow]Warning: Skipping {escape(subdir.name)}: {escape(str(e))}[/yellow]"
+                )
     return refs
 
 
@@ -195,7 +238,7 @@ async def _resolve_package(pkg: str, scan: bool) -> _ResolvedItems:
                 return _ResolvedItems(tasks=_resolve_local_dataset(pkg_path.parent))
             if pkg_path.name != DatasetPaths.METRIC_FILENAME:
                 console.print(
-                    f"[red]Error: Only metric.py can be added as a file. Got: {pkg_path.name}[/red]"
+                    f"[red]Error: Only metric.py can be added as a file. Got: {escape(pkg_path.name)}[/red]"
                 )
                 return _ResolvedItems()
             from harbor.publisher.packager import Packager
@@ -209,7 +252,9 @@ async def _resolve_package(pkg: str, scan: bool) -> _ResolvedItems:
         if scan:
             refs = _scan_for_tasks(pkg_path)
             if not refs:
-                console.print(f"[yellow]Warning: No tasks found in {pkg_path}[/yellow]")
+                console.print(
+                    f"[yellow]Warning: No tasks found in {escape(str(pkg_path))}[/yellow]"
+                )
             return _ResolvedItems(tasks=refs)
         elif (pkg_path / TaskPaths.CONFIG_FILENAME).exists():
             return _ResolvedItems(tasks=[_resolve_local_task(pkg_path)])
@@ -217,7 +262,7 @@ async def _resolve_package(pkg: str, scan: bool) -> _ResolvedItems:
             return _ResolvedItems(tasks=_resolve_local_dataset(pkg_path))
         else:
             console.print(
-                f"[yellow]Warning: {pkg_path} has no task.toml or dataset.toml. "
+                f"[yellow]Warning: {escape(str(pkg_path))} has no task.toml or dataset.toml. "
                 f"Use --scan to search subdirectories.[/yellow]"
             )
             return _ResolvedItems()
@@ -231,7 +276,7 @@ async def _resolve_package(pkg: str, scan: bool) -> _ResolvedItems:
 
     if "/" not in bare_name:
         console.print(
-            f"[red]Error: '{pkg}' is not a local path and not in org/name format.[/red]"
+            f"[red]Error: '{escape(pkg)}' is not a local path and not in org/name format.[/red]"
         )
         return _ResolvedItems()
 
@@ -240,12 +285,15 @@ async def _resolve_package(pkg: str, scan: bool) -> _ResolvedItems:
     # Determine package type
     from harbor.api.client import create_client
 
-    package_metadata = await create_client().packages.get(
-        organization_name=org, name=short_name
-    )
+    async with create_client() as client:
+        package_metadata = await client.packages.get(
+            organization_name=org, name=short_name
+        )
     pkg_type = package_metadata.type if package_metadata is not None else None
     if pkg_type is None:
-        console.print(f"[red]Error: Package '{bare_name}' not found in registry.[/red]")
+        console.print(
+            f"[red]Error: Package '{escape(bare_name)}' not found in registry.[/red]"
+        )
         return _ResolvedItems()
 
     if pkg_type == "task":
@@ -258,7 +306,7 @@ async def _resolve_package(pkg: str, scan: bool) -> _ResolvedItems:
         )
     else:
         console.print(
-            f"[red]Error: Unknown package type '{pkg_type}' for '{bare_name}'.[/red]"
+            f"[red]Error: Unknown package type '{escape(pkg_type)}' for '{escape(bare_name)}'.[/red]"
         )
         return _ResolvedItems()
 
@@ -272,6 +320,9 @@ async def _add_async(
     from harbor.models.dataset.manifest import DatasetManifest
     from harbor.models.dataset.paths import DatasetPaths
 
+    for pkg in packages:
+        _validate_selector(pkg, "Package")
+
     # Resolve target manifest
     if to.is_file() and to.name == DatasetPaths.MANIFEST_FILENAME:
         manifest_path = to
@@ -279,12 +330,12 @@ async def _add_async(
         manifest_path = to / DatasetPaths.MANIFEST_FILENAME
     else:
         console.print(
-            f"[red]Error: '{to}' is not a dataset.toml file or directory.[/red]"
+            f"[red]Error: '{escape(str(to))}' is not a dataset.toml file or directory.[/red]"
         )
         raise typer.Exit(1)
 
     if not manifest_path.exists():
-        console.print(f"[red]Error: {manifest_path} not found.[/red]")
+        console.print(f"[red]Error: {escape(str(manifest_path))} not found.[/red]")
         raise typer.Exit(1)
 
     manifest = DatasetManifest.from_toml_file(manifest_path)
@@ -302,15 +353,18 @@ async def _add_async(
                 file_path = (Path(pkg)).resolve()
                 if file_path.parent != manifest_dir:
                     console.print(
-                        f"[red]Error: File '{pkg}' is not in the same directory "
-                        f"as {manifest_path}.[/red]"
+                        f"[red]Error: File '{escape(pkg)}' is not in the same directory "
+                        f"as {escape(str(manifest_path))}.[/red]"
                     )
                     continue
                 all_files.append(fref)
         except DATASET_RESOLUTION_ERRORS as e:
-            abort_dataset_resolution(console, e, "No tasks were added.")
+            console.print(f"[red]Error: {escape(str(e))}. No tasks were added.[/red]")
+            raise typer.Exit(1) from None
         except Exception as e:
-            console.print(f"[red]Error resolving '{pkg}': {e}[/red]")
+            console.print(
+                f"[red]Error resolving '{escape(pkg)}': {escape(str(e))}[/red]"
+            )
 
     if not all_tasks and not all_files:
         console.print("[yellow]No tasks or files to add.[/yellow]")
@@ -325,17 +379,19 @@ async def _add_async(
         existing_by_name = {t.name: t for t in manifest.tasks}
         for task in all_tasks:
             if task.name not in existing_by_name:
-                console.print(f"  [green]Added[/green] {task.name}")
+                console.print(f"  [green]Added[/green] {escape(task.name)}")
             elif existing_by_name[task.name].digest == task.digest:
-                console.print(f"  [dim]Skipped[/dim] {task.name} (already present)")
+                console.print(
+                    f"  [dim]Skipped[/dim] {escape(task.name)} (already present)"
+                )
             else:
-                console.print(f"  [cyan]Updated[/cyan] {task.name}")
+                console.print(f"  [cyan]Updated[/cyan] {escape(task.name)}")
 
         manifest.tasks = merged_tasks
 
         console.print(
             f"\nAdded {t_added}, updated {t_updated}, skipped {t_skipped} task(s) "
-            f"in {manifest_path}."
+            f"in {escape(str(manifest_path))}."
         )
 
     # Merge files
@@ -345,16 +401,16 @@ async def _add_async(
         existing_by_path = {f.path for f in manifest.files}
         for fref in all_files:
             if fref.path not in existing_by_path:
-                console.print(f"  [green]Added file[/green] {fref.path}")
+                console.print(f"  [green]Added file[/green] {escape(fref.path)}")
             else:
                 console.print(
-                    f"  [dim]Skipped file[/dim] {fref.path} (already present)"
+                    f"  [dim]Skipped file[/dim] {escape(fref.path)} (already present)"
                 )
 
         manifest.files = merged_files
 
         console.print(
-            f"\nAdded {f_added}, skipped {f_skipped} file(s) in {manifest_path}."
+            f"\nAdded {f_added}, skipped {f_skipped} file(s) in {escape(str(manifest_path))}."
         )
 
     manifest_path.write_text(manifest.to_toml())
