@@ -1,13 +1,17 @@
 """CLI command for trajectory web viewer."""
 
 import os
-from ipaddress import ip_address
+import re
 import socket
 import subprocess
+from contextlib import suppress
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from rich.console import Console
+from rich.markup import escape
 from typer import Argument, Option
 
 console = Console(stderr=True)
@@ -18,14 +22,109 @@ STATIC_DIR = Path(__file__).parent.parent / "viewer" / "static"
 # Path to viewer source (for dev mode)
 VIEWER_DIR = Path(__file__).parent.parent.parent.parent / "apps" / "viewer"
 
+_BUN_TIMEOUT_SECONDS = 300
+
+
+def _contains_whitespace_or_control(value: str) -> bool:
+    return not value.isprintable() or " " in value
+
+
+def _validate_host(host: str) -> None:
+    if not isinstance(host, str) or not host or _contains_whitespace_or_control(host):
+        raise ValueError("Host must be non-empty and contain no whitespace or controls")
+    try:
+        host.encode("idna")
+    except UnicodeError as exc:
+        raise ValueError("Host must contain a valid IDNA hostname") from exc
+
+
+def _validate_port_range(start: int, end: int) -> None:
+    if any(
+        isinstance(port, bool) or not isinstance(port, int) for port in (start, end)
+    ):
+        raise ValueError("Ports must be integers")
+    if not 1 <= start <= end <= 65535:
+        raise ValueError("Ports must satisfy 1 <= start <= end <= 65535")
+    if end - start > 1024:
+        raise ValueError("Port range width cannot exceed 1024")
+
+
+def _validate_server_url(server_url: str) -> None:
+    if (
+        not isinstance(server_url, str)
+        or not server_url
+        or _contains_whitespace_or_control(server_url)
+        or "\\" in server_url
+    ):
+        raise ValueError(
+            "Server URL must be non-empty and contain no whitespace, controls or backslashes"
+        )
+    try:
+        parsed = urlsplit(server_url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Server URL has an invalid authority") from None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not hostname
+        or parsed.username is not None
+        or parsed.netloc.endswith(":")
+    ):
+        raise ValueError(
+            "Server URL must be an HTTP/HTTPS URL with a host and no userinfo"
+        )
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("Server URL port must be between 1 and 65535")
+    try:
+        hostname.encode("idna")
+    except UnicodeError as exc:
+        raise ValueError("Server URL host must be a valid IDNA hostname") from exc
+
+
+def _validate_folder(folder: Path) -> None:
+    if folder.is_dir():
+        return
+    console.print(f"[red]Error:[/red] Not a directory: {escape(str(folder))}")
+    raise SystemExit(1)
+
+
+def _validate_launch_inputs(
+    folder: Path,
+    host: str,
+    start_port: int,
+    end_port: int,
+    server_url: str | None,
+) -> None:
+    _validate_host(host)
+    _validate_port_range(start_port, end_port)
+    if server_url is not None:
+        _validate_server_url(server_url)
+        try:
+            loopback = ip_address(host).is_loopback
+        except ValueError:
+            loopback = host == "localhost"
+        if not loopback:
+            raise ValueError(
+                "--server viewer must bind to a loopback host; it uses your server "
+                "credentials and exposes job configurations."
+            )
+    _validate_folder(folder)
+
 
 def _parse_port_range(port_str: str) -> tuple[int, int]:
     """Parse a port or port range string into (start, end) tuple."""
-    if "-" in port_str:
-        parts = port_str.split("-")
-        return int(parts[0]), int(parts[1])
-    port = int(port_str)
-    return port, port
+    # Ignore leading zeros, but never pass more than five digits to int().
+    pattern = r"0*([0-9]{1,5})(?:-0*([0-9]{1,5}))?"
+    match = re.fullmatch(pattern, port_str) if isinstance(port_str, str) else None
+    if match is None:
+        raise ValueError(
+            "Use PORT or START-END with ASCII decimal ports from 1 to 65535"
+        )
+    start = int(match[1])
+    end = start if match[2] is None else int(match[2])
+    _validate_port_range(start, end)
+    return start, end
 
 
 def _ensure_viewer_dev_origins(*origins: str) -> None:
@@ -53,13 +152,38 @@ def _has_bun() -> bool:
     return shutil.which("bun") is not None
 
 
+def _run_bun(*args: str) -> bool:
+    command = ["bun", *args]
+    label = escape(" ".join(command))
+    try:
+        result = subprocess.run(
+            command,
+            cwd=VIEWER_DIR,
+            capture_output=True,
+            text=True,
+            timeout=_BUN_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        console.print(
+            f"[red]Error:[/red] {label} timed out after {_BUN_TIMEOUT_SECONDS}s"
+        )
+        return False
+    if result.returncode:
+        console.print(f"[red]Error:[/red] {label} failed")
+        console.print(escape(result.stderr))
+        return False
+    return True
+
+
 def _build_viewer() -> bool:
     """Build the viewer frontend and copy to static directory.
 
     Returns True on success, False on failure.
     """
     if not VIEWER_DIR.exists():
-        console.print(f"[red]Error:[/red] Viewer source not found at {VIEWER_DIR}")
+        console.print(
+            f"[red]Error:[/red] Viewer source not found at {escape(str(VIEWER_DIR))}"
+        )
         return False
 
     if not _has_bun():
@@ -73,34 +197,21 @@ def _build_viewer() -> bool:
 
     # Install dependencies
     console.print("  Installing dependencies...")
-    result = subprocess.run(
-        ["bun", "install"],
-        cwd=VIEWER_DIR,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        console.print("[red]Error:[/red] Failed to install dependencies")
-        console.print(result.stderr)
+    if not _run_bun("install"):
         return False
 
     # Build
     console.print("  Building frontend...")
-    result = subprocess.run(
-        ["bun", "run", "build"],
-        cwd=VIEWER_DIR,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        console.print("[red]Error:[/red] Build failed")
-        console.print(result.stderr)
+    if not _run_bun("run", "build"):
         return False
 
     # Copy build output to static directory
     build_client_dir = VIEWER_DIR / "build" / "client"
     if not build_client_dir.exists():
-        console.print(f"[red]Error:[/red] Build output not found at {build_client_dir}")
+        console.print(
+            f"[red]Error:[/red] Build output not found at "
+            f"{escape(str(build_client_dir))}"
+        )
         return False
 
     import shutil
@@ -119,17 +230,25 @@ def _find_available_port(
     host: str, start: int, end: int, exclude: int | None = None
 ) -> int | None:
     """Find an available port in the given range."""
+    _validate_host(host)
+    _validate_port_range(start, end)
+    if exclude is not None:
+        _validate_port_range(exclude, exclude)
     for port in range(start, end + 1):
         if port == exclude:
             continue
         sockets: list[socket.socket] = []
         try:
             addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            if not addresses:
+                return None
             for family, socktype, proto, _, address in addresses:
                 candidate = socket.socket(family, socktype, proto)
                 sockets.append(candidate)
                 candidate.bind(address)
             return port
+        except (socket.gaierror, UnicodeError):
+            return None
         except OSError:
             continue
         finally:
@@ -169,17 +288,17 @@ def _detect_folder_type(folder: Path) -> str:
 
 def view_command(
     folder: Annotated[
-        Path,
+        Path | None,
         Argument(
             help="Folder containing job directories or task definitions",
         ),
-    ] = Path("jobs"),
+    ] = None,
     port: Annotated[
         str,
         Option(
             "--port",
             "-p",
-            help="Port or port range (e.g., 8080 or 8080-8090)",
+            help="Port or inclusive port range (e.g., 8080-8090; at most 1025 ports)",
         ),
     ] = "8080-8089",
     host: Annotated[
@@ -245,30 +364,21 @@ def view_command(
         harbor view ./jobs --port 9000
         harbor view ./jobs --dev
     """
-    folder = folder.expanduser().resolve()
-    if not server and not folder.exists():
-        console.print(f"[red]Error:[/red] Folder '{folder}' does not exist")
-        raise SystemExit(1)
-
     if tasks and jobs:
         console.print("[red]Error:[/red] Cannot specify both --tasks and --jobs")
         raise SystemExit(1)
 
-    if server and tasks:
+    if server is not None and tasks:
         raise ValueError("--server cannot be used with --tasks")
 
-    if server:
-        try:
-            loopback = ip_address(host).is_loopback
-        except ValueError:
-            loopback = host == "localhost"
-        if not loopback:
-            raise ValueError(
-                "--server viewer must bind to a loopback host; it uses your server credentials and exposes job configurations."
-            )
+    if folder is None:
+        folder = Path.cwd() if server is not None else Path("jobs")
+    folder = folder.expanduser().resolve()
+    start_port, end_port = _parse_port_range(port)
+    _validate_launch_inputs(folder, host, start_port, end_port, server)
 
     # Determine mode
-    if server:
+    if server is not None:
         mode = "jobs"
     elif tasks:
         mode = "tasks"
@@ -277,7 +387,6 @@ def view_command(
     else:
         mode = _detect_folder_type(folder)
 
-    start_port, end_port = _parse_port_range(port)
     backend_port = _find_available_port(host, start_port, end_port)
 
     if backend_port is None:
@@ -298,7 +407,7 @@ def view_command(
             host,
             backend_port,
             mode=mode,
-            **({"server_url": server} if server else {}),
+            **({"server_url": server} if server is not None else {}),
         )
     else:
         _run_production_mode(
@@ -308,8 +417,12 @@ def view_command(
             mode=mode,
             no_build=no_build,
             build=build,
-            **({"server_url": server} if server else {}),
+            **({"server_url": server} if server is not None else {}),
         )
+
+
+def _http_origin(host: str, port: int) -> str:
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
 
 
 def _run_production_mode(
@@ -323,6 +436,8 @@ def _run_production_mode(
     build: bool = False,
 ) -> None:
     """Run in production mode with static files served from the package."""
+    _validate_launch_inputs(folder, host, port, port, server_url)
+
     import uvicorn
 
     from harbor.viewer import create_app
@@ -333,7 +448,8 @@ def _run_production_mode(
     if build:
         if not VIEWER_DIR.exists():
             console.print(
-                f"[red]Error:[/red] Cannot build: viewer source not found at {VIEWER_DIR}"
+                f"[red]Error:[/red] Cannot build: viewer source not found at "
+                f"{escape(str(VIEWER_DIR))}"
             )
             raise SystemExit(1)
         console.print("[blue]Force rebuilding viewer...[/blue]")
@@ -372,16 +488,17 @@ def _run_production_mode(
         folder,
         mode=mode,
         static_dir=static_dir,
-        **({"source": source_from_url(server_url)} if server_url else {}),
+        **({"source": source_from_url(server_url)} if server_url is not None else {}),
     )
 
     folder_label = "Tasks folder" if mode == "tasks" else "Jobs folder"
     console.print("[green]Starting Harbor Viewer[/green]")
-    console.print(f"  {folder_label}: {folder}")
-    console.print(f"  Mode: {mode}")
-    console.print(f"  Server: http://{host}:{port}")
+    console.print(f"  {folder_label}: {escape(str(folder))}")
+    console.print(f"  Mode: {escape(mode)}")
+    origin = escape(_http_origin(host, port))
+    console.print(f"  Server: {origin}")
     if static_dir is None:
-        console.print(f"  API docs: http://{host}:{port}/docs")
+        console.print(f"  API docs: {origin}/docs")
     console.print()
 
     config = uvicorn.Config(app, host=host, port=port, log_level="info")
@@ -398,10 +515,14 @@ def _run_dev_mode(
     server_url: str | None = None,
 ) -> None:
     """Run in development mode with separate backend and frontend dev server."""
+    _validate_launch_inputs(folder, host, backend_port, backend_port, server_url)
+
     import uvicorn
 
     if not VIEWER_DIR.exists():
-        console.print(f"[red]Error:[/red] Viewer directory not found at {VIEWER_DIR}")
+        console.print(
+            f"[red]Error:[/red] Viewer directory not found at {escape(str(VIEWER_DIR))}"
+        )
         console.print("  Dev mode requires the viewer source code.")
         raise SystemExit(1)
 
@@ -416,33 +537,31 @@ def _run_dev_mode(
     # explicit host, Vite may choose IPv6 localhost while this check used IPv4,
     # then silently move to another port that the backend has not authorized.
     frontend_host = "127.0.0.1"
-    frontend_port = (
-        _find_available_port("localhost", 5173, 5183, exclude=backend_port) or 5173
-    )
+    _validate_host(frontend_host)
+    frontend_port = _find_available_port("localhost", 5173, 5183, exclude=backend_port)
+    if frontend_port is None:
+        console.print(
+            "[red]Error:[/red] No available frontend port found in range 5173-5183"
+        )
+        raise SystemExit(1)
 
+    backend_origin = _http_origin(host, backend_port)
     folder_label = "Tasks folder" if mode == "tasks" else "Jobs folder"
     console.print("[green]Starting Harbor Viewer (dev mode)[/green]")
-    console.print(f"  {folder_label}: {folder}")
-    console.print(f"  Mode: {mode}")
-    console.print(f"  Backend API: http://{host}:{backend_port}")
-    console.print(f"  Frontend: http://{frontend_host}:{frontend_port}")
+    console.print(f"  {folder_label}: {escape(str(folder))}")
+    console.print(f"  Mode: {escape(mode)}")
+    console.print(f"  Backend API: {escape(backend_origin)}")
+    console.print(f"  Frontend: http://{escape(frontend_host)}:{frontend_port}")
     console.print()
 
     # Install frontend dependencies
     console.print("  Installing frontend dependencies...")
-    result = subprocess.run(
-        ["bun", "install"],
-        cwd=VIEWER_DIR,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        console.print(f"[red]Error:[/red] bun install failed:\n{result.stderr}")
+    if not _run_bun("install"):
         raise SystemExit(1)
 
     # Start frontend dev server in subprocess
     frontend_env = os.environ.copy()
-    frontend_env["VITE_API_URL"] = f"http://{host}:{backend_port}"
+    frontend_env["VITE_API_URL"] = backend_origin
 
     frontend_proc = subprocess.Popen(
         [
@@ -461,16 +580,23 @@ def _run_dev_mode(
     )
 
     def cleanup_frontend() -> None:
-        frontend_proc.terminate()
-        try:
-            frontend_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            frontend_proc.kill()
+        with suppress(OSError):
+            frontend_proc.terminate()
+            try:
+                frontend_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                frontend_proc.kill()
+                try:
+                    frontend_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    console.print(
+                        "[yellow]Warning:[/yellow] Frontend did not exit after kill"
+                    )
 
     # Set environment variables for the factory function to use
     os.environ["HARBOR_VIEWER_FOLDER"] = str(folder)
     os.environ["HARBOR_VIEWER_MODE"] = mode
-    if server_url:
+    if server_url is not None:
         os.environ["HARBOR_VIEWER_SERVER"] = server_url
     else:
         os.environ.pop("HARBOR_VIEWER_SERVER", None)
