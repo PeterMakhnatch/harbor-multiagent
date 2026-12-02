@@ -30,7 +30,10 @@ def serve_command(
     from harbor.server.app import create_app
     from harbor.server.relay import PREFIX, Relay
 
-    api_key = os.environ.get("HARBOR_API_KEY") or None
+    raw_key = os.environ.get("HARBOR_API_KEY")
+    if raw_key is not None and raw_key != "" and not raw_key.strip():
+        raise typer.BadParameter("HARBOR_API_KEY must not be empty.")
+    api_key = raw_key or None
     if not api_key and (relay_url is not None or host not in LOCAL_HOSTS):
         raise typer.BadParameter(
             "Set HARBOR_API_KEY when using --relay-url or binding beyond localhost."

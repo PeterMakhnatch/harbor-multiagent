@@ -1,6 +1,7 @@
 """Group server evaluation results without downloading individual rollouts."""
 
 import json
+import math
 from dataclasses import dataclass, field
 from uuid import UUID
 
@@ -25,6 +26,42 @@ WITH latest AS (
 )
 """
 _DIMENSIONS = "source, agent, model, effort, options"
+_UNAVAILABLE = "Grouped results are unavailable."
+
+
+def _reject_json_constant(_: str) -> None:
+    raise ValueError(_UNAVAILABLE)
+
+
+def _required_value(row: dict[str, SqlValue], name: str) -> SqlValue:
+    try:
+        return row[name]
+    except KeyError as exc:
+        raise ValueError(_UNAVAILABLE) from exc
+
+
+def _count(row: dict[str, SqlValue], name: str) -> int:
+    value = _required_value(row, name)
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(_UNAVAILABLE)
+    return value
+
+
+def _mean(row: dict[str, SqlValue]) -> float:
+    value = _required_value(row, "mean")
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(_UNAVAILABLE)
+    try:
+        mean = float(value)
+    except OverflowError as exc:
+        raise ValueError(_UNAVAILABLE) from exc
+    if not math.isfinite(mean):
+        raise ValueError(_UNAVAILABLE)
+    return mean
 
 
 def results_request(job_id: UUID) -> QueryRequest:
@@ -57,9 +94,20 @@ class ResultKey:
     @classmethod
     def from_row(cls, row: dict[str, SqlValue]) -> "ResultKey":
         def dimension(name: str) -> str | None:
-            return str(row[name]) if row[name] is not None else None
+            value = _required_value(row, name)
+            return str(value) if value is not None else None
 
-        options = json.dumps(json.loads(str(row["options"])), sort_keys=True)
+        raw_options = _required_value(row, "options")
+        if not isinstance(raw_options, str):
+            raise ValueError(_UNAVAILABLE)
+        try:
+            options = json.dumps(
+                json.loads(raw_options, parse_constant=_reject_json_constant),
+                sort_keys=True,
+                allow_nan=False,
+            )
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(_UNAVAILABLE) from exc
         return cls(
             dimension("source"),
             dimension("agent"),
@@ -78,20 +126,26 @@ class ResultGroup:
 
 def group_results(response: QueryResponse) -> list[ResultGroup]:
     if len(response.results) != 2:
-        raise ValueError("Grouped results are unavailable.")
+        raise ValueError(_UNAVAILABLE)
     totals, scores = response.results
     if not isinstance(totals, QueryRows) or not isinstance(scores, QueryRows):
-        raise ValueError("Grouped results are unavailable.")
+        raise ValueError(_UNAVAILABLE)
     groups: dict[ResultKey, ResultGroup] = {}
     for row in totals.rows:
         key = ResultKey.from_row(row)
         group = groups.setdefault(key, ResultGroup(key))
-        group.total += int(row["total"] or 0)
+        group.total += _count(row, "total")
     for row in scores.rows:
-        group = groups[ResultKey.from_row(row)]
-        reward = group.rewards.setdefault(str(row["reward_key"]), MeanAggregate())
-        count = int(row["scored"] or 0)
-        total = (reward.mean or 0) * reward.count + float(row["mean"] or 0) * count
+        group = groups.get(ResultKey.from_row(row))
+        if group is None:
+            raise ValueError(_UNAVAILABLE)
+        reward_key = _required_value(row, "reward_key")
+        if not isinstance(reward_key, str) or not reward_key:
+            raise ValueError(_UNAVAILABLE)
+        reward = group.rewards.setdefault(reward_key, MeanAggregate())
+        count = _count(row, "scored")
+        mean = _mean(row)
+        total = (reward.mean or 0) * reward.count + mean * count
         reward.count += count
         reward.mean = total / reward.count if reward.count else None
     return list(groups.values())
