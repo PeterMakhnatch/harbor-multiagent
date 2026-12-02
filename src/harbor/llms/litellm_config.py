@@ -68,6 +68,19 @@ def litellm_model_name(
     return routed_model
 
 
+def _reject_ascii_controls(value: Any, field_name: str) -> None:
+    if isinstance(value, str) and any(
+        ord(character) < 32 or ord(character) == 127 for character in value
+    ):
+        raise ValueError(f"{field_name} contains an ASCII control character")
+
+
+def _validate_api_key(connection: ResolvedModelConnection) -> None:
+    _reject_ascii_controls(
+        connection.api_key, connection.api_key_source_name or "model API key"
+    )
+
+
 def litellm_api_base(
     connection: ResolvedModelConnection,
     *,
@@ -77,7 +90,11 @@ def litellm_api_base(
     # LiteLLM 1.105's native Replicate route ignores api_base and hardcodes its
     # host. We still forward the override; this upstream limitation can cause
     # inference to fail when only the selected endpoint's host is allowlisted.
-    return connection.execution_base_url
+    base_url = connection.execution_base_url
+    _reject_ascii_controls(
+        base_url, connection.base_url_source_name or "execution base URL"
+    )
+    return base_url
 
 
 def with_litellm_api_base(
@@ -86,6 +103,7 @@ def with_litellm_api_base(
     """Align inferred URL delivery with LiteLLM's selected Anthropic client."""
     from harbor.agents.agent_auth_resolution import with_messages_client_base_url
 
+    litellm_api_base(connection)
     if connection.model_api_format == ModelApiFormat.ANTHROPIC_MESSAGES or (
         connection.model_api_format is None and connection.provider == "anthropic"
     ):
@@ -103,6 +121,7 @@ def with_litellm_credentials(
     from harbor.agents.agent_auth_resolution import PROVIDERS, with_api_key_destination
 
     connection = with_litellm_api_base(connection)
+    _validate_api_key(connection)
     if connection.api_format_source == ApiFormatSource.CLI_FLAG_OVERRIDE:
         base_url = litellm_api_base(
             connection, model_api_format=connection.model_api_format
@@ -137,6 +156,7 @@ def require_litellm_credentials(
     """AWS SDK credential discovery does not require an API key or a static probe."""
     from harbor.agents.agent_auth_resolution import require_model_api_key, uses_aws_auth
 
+    _validate_api_key(connection)
     if not uses_aws_auth(connection.provider, connection.model_api_format):
         require_model_api_key(connection, agent_name, allow_empty=True)
 
@@ -156,6 +176,7 @@ def litellm_credential_kwargs(
 
     explicit_env = explicit_env or {}
     model_kwargs = model_kwargs or {}
+    _validate_api_key(connection)
     kwargs = {"api_key": connection.api_key} if connection.api_key is not None else {}
     if uses_aws_auth(connection.provider, connection.model_api_format):
         for parameter, names in {
@@ -170,12 +191,18 @@ def litellm_credential_kwargs(
             # Scoped environment beats native kwargs, which beat ambient values.
             scoped = next((name for name in names if name in explicit_env), None)
             if scoped is not None:
-                kwargs[parameter] = explicit_env[scoped]
+                value = explicit_env[scoped]
+                field_name = scoped
             elif parameter in model_kwargs:
-                kwargs[parameter] = model_kwargs[parameter]
+                value = model_kwargs[parameter]
+                field_name = parameter
             else:
-                for name in names:
-                    if name in connection.env:
-                        kwargs[parameter] = connection.env[name]
-                        break
+                field_name = next(
+                    (name for name in names if name in connection.env), None
+                )
+                if field_name is None:
+                    continue
+                value = connection.env[field_name]
+            _reject_ascii_controls(value, field_name)
+            kwargs[parameter] = value
     return kwargs
