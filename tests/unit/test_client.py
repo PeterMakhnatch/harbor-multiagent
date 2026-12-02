@@ -53,6 +53,10 @@ def mock_client(client_type, handler, **kwargs):
     return client_type(http_client=http_client, **kwargs)
 
 
+def unexpected_request(request):
+    pytest.fail(f"Unexpected HTTP request: {request.url}")
+
+
 async def test_upload_job(client_type):
     job_id = uuid4()
 
@@ -81,6 +85,29 @@ async def stream_download(client, *args, **kwargs):
     else:
         async with client.stream_download(*args, **kwargs) as response:
             yield response
+
+
+class ChunkStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.closed = False
+
+    @override
+    def __iter__(self):
+        yield from self.chunks
+
+    @override
+    async def __aiter__(self):
+        for chunk in self:
+            yield chunk
+
+    @override
+    def close(self):
+        self.closed = True
+
+    @override
+    async def aclose(self):
+        self.close()
 
 
 async def test_client_label_override(client_type):
@@ -207,12 +234,89 @@ async def test_download_stream_status_and_cleanup(client_type, method, status):
         "https://user:password@server",
         "https://server?token=secret",
         "https://server#fragment",
+        " https://server",
+        "https://server ",
+        "https://server/api path",
+        "https://server/\tpath",
+        "https://ser\rver",
+        "https://ser\nver",
+        "https://server/\x00",
+        "https://server/\x7f",
+        "https://server/\u00a0",
+        "https://server:invalid",
+        "https://server:99999",
     ],
 )
 def test_rejects_unsafe_server_urls(client_type, monkeypatch, url):
     monkeypatch.setenv("HARBOR_API_KEY", "server-key")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="server URL"):
         client_type(url)
+
+
+@pytest.mark.parametrize("control", ["\r", "\n", "\x00"], ids=["CR", "LF", "NUL"])
+@pytest.mark.parametrize("field", ["client", "api_key"])
+def test_constructor_rejects_invalid_header_strings(client_type, control, field):
+    with pytest.raises(ValueError):
+        client_type(**{field: f"before{control}after"})
+
+
+@pytest.mark.parametrize("control", ["\r", "\n"], ids=["CR", "LF"])
+def test_constructor_rejects_invalid_environment_api_key(
+    client_type, monkeypatch, control
+):
+    monkeypatch.setenv("HARBOR_API_KEY", f"before{control}after")
+    with pytest.raises(ValueError):
+        client_type()
+
+
+@pytest.mark.parametrize("control", ["\r", "\n", "\x00"], ids=["CR", "LF", "NUL"])
+@pytest.mark.parametrize(
+    "field", ["idempotency_key", "header_key", "header_value", "overridden_header"]
+)
+async def test_request_rejects_invalid_header_strings(client_type, control, field):
+    client = mock_client(client_type, unexpected_request)
+    value = f"before{control}after"
+    try:
+        with pytest.raises(ValueError):
+            if field == "idempotency_key":
+                await invoke(client.jobs, "submit", {}, idempotency_key=value)
+            else:
+                headers = {
+                    "header_key": {value: "valid"},
+                    "header_value": {"X-Custom": value},
+                    "overridden_header": {"Harbor-Client": value},
+                }[field]
+                async with stream_download(client, "file:///artifact", headers=headers):
+                    pytest.fail("Invalid headers must not open a stream")
+    finally:
+        await invoke(client, "close")
+
+
+@pytest.mark.parametrize("resource", ["agents", "sandboxes"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        None,
+        123,
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "a\x00b",
+        "a\nb",
+        "a\x1fb",
+        "a\x7fb",
+        "a\x9fb",
+    ],
+)
+async def test_options_rejects_invalid_resource_names(client_type, resource, name):
+    client = mock_client(client_type, unexpected_request)
+    try:
+        with pytest.raises(ValueError):
+            await invoke(getattr(client, resource), "options", name)
+    finally:
+        await invoke(client, "close")
 
 
 @pytest.mark.parametrize(
@@ -550,6 +654,196 @@ async def test_download_binary_and_error(client_type, tmp_path):
         with pytest.raises(APIError):
             await invoke(client, "download", "missing", destination)
         assert destination.read_bytes() == data
+    finally:
+        await invoke(client, "close")
+
+
+@pytest.mark.parametrize(
+    "directory", [True, False], ids=["directory", "missing-parent"]
+)
+async def test_download_rejects_destination_before_creating_temp_file(
+    client_type, tmp_path, monkeypatch, directory
+):
+    if directory:
+        destination = tmp_path / "directory"
+        destination.mkdir()
+        expected_error = IsADirectoryError
+        expected_entries = [destination]
+    else:
+        destination = tmp_path / "missing" / "artifact.bin"
+        expected_error = FileNotFoundError
+        expected_entries = []
+
+    def unexpected_temp_file(*args, **kwargs):
+        pytest.fail("Invalid destinations must not create temporary files")
+
+    monkeypatch.setattr("harbor.client.NamedTemporaryFile", unexpected_temp_file)
+    client = mock_client(
+        client_type, lambda request: httpx.Response(200, content=b"artifact")
+    )
+    try:
+        with pytest.raises(expected_error):
+            await invoke(client, "download", "file:///artifact", destination)
+        assert list(tmp_path.iterdir()) == expected_entries
+    finally:
+        await invoke(client, "close")
+
+
+async def test_download_replaces_directory_symlink_without_touching_target(
+    client_type, tmp_path
+):
+    target = tmp_path / "directory"
+    target.mkdir()
+    destination = tmp_path / "link"
+    destination.symlink_to(target, target_is_directory=True)
+    client = mock_client(
+        client_type, lambda request: httpx.Response(200, content=b"artifact")
+    )
+    try:
+        await invoke(client, "download", "file:///artifact", destination)
+        assert not destination.is_symlink()
+        assert destination.read_bytes() == b"artifact"
+        assert list(target.iterdir()) == []
+    finally:
+        await invoke(client, "close")
+
+
+@pytest.mark.parametrize(
+    "chunks,max_bytes",
+    [((b"first", b"second"), 12), ((b"first", b"second"), 11), ((), 0)],
+    ids=["within-budget", "exact-budget", "empty-zero-budget"],
+)
+async def test_download_within_byte_limit(client_type, tmp_path, chunks, max_bytes):
+    destination = tmp_path / "artifact.bin"
+    destination.write_bytes(b"original")
+    stream = ChunkStream(chunks)
+    client = mock_client(
+        client_type, lambda request: httpx.Response(200, stream=stream)
+    )
+    try:
+        assert (
+            await invoke(
+                client, "download", "file:///artifact", destination, max_bytes=max_bytes
+            )
+            == destination
+        )
+        assert destination.read_bytes() == b"".join(chunks)
+        assert list(tmp_path.iterdir()) == [destination]
+        assert stream.closed
+    finally:
+        await invoke(client, "close")
+
+
+@pytest.mark.parametrize("max_bytes", [0, 10])
+@pytest.mark.parametrize("existing", [False, True])
+async def test_download_exceeding_byte_limit_preserves_destination(
+    client_type, tmp_path, max_bytes, existing
+):
+    destination = tmp_path / "artifact.bin"
+    if existing:
+        destination.write_bytes(b"original")
+    stream = ChunkStream((b"first", b"second"))
+    client = mock_client(
+        client_type, lambda request: httpx.Response(200, stream=stream)
+    )
+    try:
+        with pytest.raises(ValueError):
+            await invoke(
+                client, "download", "file:///artifact", destination, max_bytes=max_bytes
+            )
+        if existing:
+            assert destination.read_bytes() == b"original"
+        assert list(tmp_path.iterdir()) == ([destination] if existing else [])
+        assert stream.closed
+    finally:
+        await invoke(client, "close")
+
+
+@pytest.mark.parametrize(
+    "max_bytes", [-1, False, True, 1.5], ids=["negative", "false", "true", "float"]
+)
+async def test_download_rejects_invalid_byte_limit(client_type, tmp_path, max_bytes):
+    client = mock_client(client_type, unexpected_request)
+    try:
+        with pytest.raises(ValueError):
+            await invoke(
+                client,
+                "download",
+                "file:///artifact",
+                tmp_path / "artifact.bin",
+                max_bytes=max_bytes,
+            )
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        await invoke(client, "close")
+
+
+@pytest.mark.parametrize(
+    "operation,status",
+    [("stream_download", 503), ("download", 503), ("download", 416), ("download", 304)],
+)
+async def test_download_error_body_is_capped(
+    client_type, tmp_path, monkeypatch, operation, status
+):
+    payload = b'{"_tag":"Rejected","detail":"Capped at exact byte limit"}'
+    monkeypatch.setattr("harbor.client.MAX_ERROR_RESPONSE_BYTES", len(payload))
+
+    def chunks():
+        yield payload[:12]
+        yield payload[12:] + b"not part of the capped JSON"
+        pytest.fail("Error handling must not consume any more chunks")
+
+    stream = ChunkStream(chunks())
+    client = mock_client(
+        client_type, lambda request: httpx.Response(status, stream=stream)
+    )
+    destination = tmp_path / "artifact.bin"
+    destination.write_bytes(b"original")
+    try:
+        with pytest.raises(APIError) as error:
+            if operation == "download":
+                await invoke(client, operation, "file:///artifact", destination)
+            else:
+                async with stream_download(client, "file:///artifact"):
+                    pytest.fail("An error response must not be yielded")
+        assert error.value.status_code == status
+        assert error.value.code == "Rejected"
+        assert error.value.message == "Capped at exact byte limit"
+        assert destination.read_bytes() == b"original"
+        assert list(tmp_path.iterdir()) == [destination]
+        assert stream.closed
+    finally:
+        await invoke(client, "close")
+
+
+@pytest.mark.parametrize("operation", ["stream_download", "download"])
+@pytest.mark.parametrize(
+    "problem,message",
+    [
+        ({"detail": "Specific error", "title": "Generic error"}, "Specific error"),
+        ({"title": "Generic error"}, "Generic error"),
+    ],
+)
+async def test_download_small_json_error_preserves_problem_details(
+    client_type, tmp_path, monkeypatch, operation, problem, message
+):
+    monkeypatch.setattr("harbor.client.MAX_ERROR_RESPONSE_BYTES", 256)
+    payload = {"_tag": "Rejected", "artifact": "artifact.bin", **problem}
+    client = mock_client(client_type, lambda request: httpx.Response(404, json=payload))
+    try:
+        with pytest.raises(APIError) as error:
+            if operation == "download":
+                await invoke(
+                    client, operation, "file:///artifact", tmp_path / "artifact.bin"
+                )
+            else:
+                async with stream_download(client, "file:///artifact"):
+                    pytest.fail("An error response must not be yielded")
+        assert error.value.status_code == 404
+        assert error.value.code == "Rejected"
+        assert error.value.message == message
+        assert error.value.details == {"artifact": "artifact.bin"}
+        assert list(tmp_path.iterdir()) == []
     finally:
         await invoke(client, "close")
 
