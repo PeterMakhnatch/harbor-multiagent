@@ -1,6 +1,7 @@
 import errno
 import json
 import os
+import stat
 import tomllib
 from pathlib import Path
 from typing import Annotated, Any
@@ -9,6 +10,11 @@ import typer
 from pydantic import ValidationError
 
 from harbor.lint.compose import ComposeLoadError
+from harbor.lint.config import (
+    MAX_LINT_CONFIG_BYTES,
+    ConfigTooLargeError,
+    read_lint_toml,
+)
 from harbor.lint.models import DEFAULT_RULES, LintConfig, LintRule, sort_findings
 from harbor.models.dataset.paths import DatasetPaths
 from harbor.models.task.paths import TaskPaths
@@ -25,26 +31,49 @@ def _lint_config(data: Any, source: str) -> LintConfig:
         ) from None
 
 
-def _read_lint_config(path: Path, *, task: bool = False) -> LintConfig:
-    if task:
-        try:
-            if not path.resolve().is_relative_to(path.parent) or not path.is_file():
-                return LintConfig()
-        except RuntimeError:
-            return LintConfig()
-        except OSError as exc:
-            if (
-                exc.errno in (errno.ENOENT, errno.ELOOP)
-                or getattr(exc, "winerror", None) == 1921
-            ):
-                return LintConfig()
-            raise
+def _is_missing_or_loop(exc: OSError) -> bool:
+    winerror: int | None = getattr(exc, "winerror", None)
+    return exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) or winerror == 1921
+
+
+def _contained_config_path(path: Path) -> Path | None:
     try:
-        data = tomllib.loads(path.read_text())
-    except tomllib.TOMLDecodeError:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(path.parent):
+            return None
+        if stat.S_ISREG(resolved.stat().st_mode):
+            return resolved
+    except RuntimeError:
+        pass
+    except OSError as exc:
+        if not _is_missing_or_loop(exc):
+            raise
+    return None
+
+
+def _read_lint_config(
+    path: Path, *, task: bool = False, resolved_path: Path | None = None
+) -> LintConfig:
+    try:
+        if resolved_path is None:
+            resolved_path = _contained_config_path(path)
+        if resolved_path is None:
+            return LintConfig()
+        data = read_lint_toml(resolved_path)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         if task:
-            return LintConfig()  # lint_task reports malformed task configuration.
+            return LintConfig()
         raise typer.BadParameter(f"Malformed TOML in {path}.") from None
+    except ConfigTooLargeError:
+        if task:
+            return LintConfig()
+        raise typer.BadParameter(
+            f"Lint configuration in {path} exceeds {MAX_LINT_CONFIG_BYTES} bytes."
+        ) from None
+    except OSError:
+        if task:
+            return LintConfig()
+        raise
     for key in ("metadata", "harbor", "lint"):
         if not isinstance(data, dict):
             raise typer.BadParameter(
@@ -58,13 +87,29 @@ def _selected_rules(root: Path, cli_config: LintConfig) -> set[LintRule]:
     selected = set(DEFAULT_RULES)
     for parent in root.parents:
         manifest = parent / DatasetPaths.MANIFEST_FILENAME
-        if manifest.is_file():
-            selected = _read_lint_config(manifest).apply(selected)
+        resolved_manifest = _contained_config_path(manifest)
+        if resolved_manifest is not None:
+            selected = _read_lint_config(
+                manifest, resolved_path=resolved_manifest
+            ).apply(selected)
             break
     selected = _read_lint_config(root / TaskPaths.CONFIG_FILENAME, task=True).apply(
         selected
     )
     return cli_config.apply(selected)
+
+
+def _task_root(path: Path) -> Path:
+    try:
+        root = path.resolve(strict=True)
+        if stat.S_ISDIR(root.stat().st_mode):
+            return root
+    except (RuntimeError, ValueError):
+        pass
+    except OSError as exc:
+        if not _is_missing_or_loop(exc):
+            raise
+    raise typer.BadParameter("Every TASK_DIR must be an existing directory.") from None
 
 
 def lint_command(
@@ -98,6 +143,9 @@ def lint_command(
 ) -> None:
     from harbor.lint import lint_task
 
+    if not task_dirs:
+        raise typer.BadParameter("At least one TASK_DIR is required.")
+
     cli_config = _lint_config(
         {
             "select": select,
@@ -107,9 +155,7 @@ def lint_command(
         "CLI options",
     )
     try:
-        roots = list(dict.fromkeys(path.resolve() for path in task_dirs))
-        if any(not path.is_dir() for path in roots):
-            raise typer.BadParameter("Every TASK_DIR must be an existing directory.")
+        roots = list(dict.fromkeys(_task_root(path) for path in task_dirs))
         findings = []
         for root in roots:
             selected = _selected_rules(root, cli_config)
@@ -122,7 +168,10 @@ def lint_command(
         else:
             lines = []
             for finding in findings:
-                location = os.path.relpath(finding.path)
+                try:
+                    location = os.path.relpath(finding.path)
+                except ValueError:
+                    location = str(finding.path)
                 if finding.line is not None:
                     location += f":{finding.line}"
                     if finding.column is not None:
