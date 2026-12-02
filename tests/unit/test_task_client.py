@@ -1,8 +1,12 @@
+import io
 import os
 import shutil
 import stat
 import subprocess
+import sys
+import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -780,6 +784,7 @@ async def test_hf_hub_clone_omits_blob_none_filter(
         )
         with pytest.raises(RuntimeError, match="stop-after-clone"):
             await TaskClient().download_tasks([task_id], output_dir=tmp_path / "out")
+        assert seen_args[-1][-3:-1] == ["--", git_url]
 
     assert len(seen_args) == 3, seen_args
     hf_args, gh_args, gl_args = seen_args
@@ -836,3 +841,217 @@ async def test_local_task_download_does_not_construct_an_api_client(
     result = await TaskClient().download_tasks([LocalTaskId(path=task)])
     assert result.paths == [task]
     factory.assert_not_called()
+
+
+@pytest.mark.unit
+async def test_git_subprocesses_disable_hooks(tmp_path, monkeypatch):
+    process = MagicMock(returncode=0)
+    process.communicate = AsyncMock(return_value=(b"HEAD\n", b""))
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr(shutil, "which", lambda _: "git-lfs")
+    (tmp_path / ".gitattributes").write_text("*.bin filter=lfs")
+    client = TaskClient()
+
+    await client._run_git("git", "checkout", cwd=tmp_path)
+    assert await client._run_git_stdout("git", "rev-parse", "HEAD") == "HEAD"
+    await client._pull_lfs_files(tmp_path, [])
+
+    prefix = ("git", "-c", "core.hooksPath=/dev/null")
+    assert [call.args for call in spawn.await_args_list] == [
+        (*prefix, "checkout"),
+        (*prefix, "rev-parse", "HEAD"),
+        (*prefix, "lfs", "pull", "--include="),
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field", ["git_url", "git_commit_id"])
+@pytest.mark.parametrize("value", ["-invalid", "", "bad\x00arg"])
+async def test_invalid_git_argument_never_reaches_git(
+    tmp_path, monkeypatch, field, value
+):
+    spawn = AsyncMock()
+    monkeypatch.setattr("asyncio.create_subprocess_exec", spawn)
+    args = {"git_url": "repo", "git_commit_id": "main", field: value}
+    task = GitTaskId(path=Path("task"), **args)
+    with pytest.raises(ValueError, match="Invalid Git argument"):
+        await TaskClient().download_tasks([task], output_dir=tmp_path)
+    spawn.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_materialization_depth_boundary(tmp_path):
+    source = tmp_path / "source"
+    (source / "dir").mkdir(parents=True)
+    (source / "dir" / "file").write_text("data")
+    target = tmp_path / "target"
+    client = TaskClient()
+    with pytest.raises(ValueError, match="Git task.*depth"):
+        client._materialize_task_tree(source, tmp_path / "shallow", max_depth=1)
+    client._materialize_task_tree(source, target, max_depth=2)
+    assert (target / "dir" / "file").read_text() == "data"
+    assert (target / "dir").stat().st_mtime_ns == (source / "dir").stat().st_mtime_ns
+
+
+@pytest.mark.unit
+def test_materialization_counts_each_directory_alias(tmp_path, symlinks_available):
+    source = tmp_path / "source"
+    (source / "data").mkdir(parents=True)
+    (source / "data" / "file").write_text("contents")
+    for name in ("first", "second"):
+        (source / name).symlink_to("data", target_is_directory=True)
+
+    client = TaskClient()
+    with pytest.raises(ValueError, match="Git task.*entry"):
+        client._materialize_task_tree(source, tmp_path / "limited", max_entries=6)
+    target = tmp_path / "target"
+    client._materialize_task_tree(source, target, max_entries=7)
+    assert (target / "second" / "file").read_text() == "contents"
+    assert not (target / "second").is_symlink()
+
+
+@pytest.fixture
+def package_storage(monkeypatch):
+    resolved = SimpleNamespace(id="version", content_hash="digest")
+    resolve = AsyncMock(return_value=resolved)
+    download = AsyncMock()
+    monkeypatch.setattr(TaskClient, "_resolve_package_version", resolve)
+    monkeypatch.setattr(
+        "harbor.storage.package_downloads.package_download_session", MagicMock()
+    )
+    monkeypatch.setattr(
+        "harbor.storage.package_downloads.download_package_artifact", download
+    )
+    return resolve, download
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field", ["org", "name", "content_hash"])
+@pytest.mark.parametrize("value", ["", ".", "..", "a/b", "a\\b", "a\x00b"])
+async def test_package_rejects_unsafe_segments_even_for_export(
+    tmp_path, package_storage, field, value
+):
+    resolve, download = package_storage
+    task = PackageTaskId(
+        org=value if field == "org" else "org",
+        name=value if field == "name" else "name",
+    )
+    if field == "content_hash":
+        resolve.return_value.content_hash = value
+    with pytest.RaisesGroup(
+        pytest.RaisesExc(ValueError, match="Unsafe package path segment")
+    ):
+        await TaskClient().download_tasks([task], output_dir=tmp_path, export=True)
+    download.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_package_cache_rejects_redirected_parent(
+    tmp_path, symlinks_available, package_storage, pinned
+):
+    resolve, download = package_storage
+    digest = "a" * 64
+    resolve.return_value.content_hash = digest
+    cache, outside = tmp_path / "cache", tmp_path / "outside"
+    cache.mkdir()
+    (outside / "demo" / digest).mkdir(parents=True)
+    (cache / "org").symlink_to(outside, target_is_directory=True)
+    task = PackageTaskId(
+        org="org", name="demo", ref=f"sha256:{digest}" if pinned else None
+    )
+    with pytest.RaisesGroup(
+        pytest.RaisesExc(ValueError, match="Unsafe package cache path")
+    ):
+        await TaskClient().download_tasks([task], output_dir=cache)
+    download.assert_not_awaited()
+    if pinned:
+        resolve.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize(
+    "case,error,message",
+    [
+        ("entries", ValueError, "entry limit"),
+        ("bytes", ValueError, "archive size"),
+        ("negative", ValueError, "archive size"),
+        ("corrupt", tarfile.ReadError, "gzip"),
+        ("filtered", tarfile.SpecialFileError, "special file"),
+        ("valid", None, ""),
+    ],
+)
+async def test_package_archive_publication(
+    tmp_path, monkeypatch, package_storage, case, error, message, existing
+):
+    _, download = package_storage
+    monkeypatch.setattr("harbor.tasks.client._MAX_TAR_ENTRIES", 2)
+    monkeypatch.setattr("harbor.tasks.client._MAX_TAR_BYTES", 4)
+    task = PackageTaskId(org="org", name="demo")
+    target = tmp_path / task.org / task.name / "digest"
+    previous = target / "previous"
+    if existing:
+        target.mkdir(parents=True)
+        previous.write_text("cached")
+
+    async def write_archive(storage, kind, version, path, **kwargs):
+        if case == "corrupt":
+            path.write_bytes(b"not a tar archive")
+            return
+        with tarfile.open(path, "w:gz") as archive:
+            for name in ("first", "second"):
+                member = tarfile.TarInfo(name)
+                data = b"123" if case == "bytes" else b"12"
+                if name == "second" and case == "filtered":
+                    member.type = tarfile.FIFOTYPE
+                    archive.addfile(member)
+                elif name == "second" and case == "negative":
+                    member.type = tarfile.DIRTYPE
+                    member.size = -1
+                    archive.addfile(member)
+                else:
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+            if case == "entries":
+                archive.addfile(tarfile.TarInfo("empty"))
+
+    download.side_effect = write_archive
+    if existing and case == "valid" and sys.platform not in ("darwin", "linux"):
+        error, message = OSError, ".+"
+    operation = TaskClient().download_tasks([task], output_dir=tmp_path, overwrite=True)
+    if error:
+        with pytest.RaisesGroup(pytest.RaisesExc(error, match=message)):
+            await operation
+        if existing:
+            assert list(target.iterdir()) == [previous]
+            assert previous.read_text() == "cached"
+        else:
+            assert not target.exists()
+    else:
+        assert (await operation).paths == [target]
+        assert not previous.exists()
+        assert (
+            (target / "first").read_bytes() == (target / "second").read_bytes() == b"12"
+        )
+    assert list(target.parent.iterdir()) == ([target] if target.exists() else [])
+
+
+@pytest.mark.unit
+async def test_export_rejects_cross_source_collision_before_download(
+    tmp_path, monkeypatch
+):
+    client = TaskClient()
+    git, packages = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(client, "_download_git_tasks", git)
+    monkeypatch.setattr(client, "_download_package_tasks", packages)
+    tasks = [
+        GitTaskId(git_url="repo", path=Path("tasks/demo")),
+        PackageTaskId(org="org", name="demo"),
+    ]
+    with pytest.raises(ValueError, match="unique.*demo"):
+        await client.download_tasks(tasks, output_dir=tmp_path, export=True)
+    git.assert_not_awaited()
+    packages.assert_not_awaited()
