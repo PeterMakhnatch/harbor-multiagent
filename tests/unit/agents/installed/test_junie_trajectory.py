@@ -1,6 +1,8 @@
 """Unit tests for converting Junie session events into an ATIF trajectory."""
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -484,3 +486,142 @@ class TestMalformedInput:
 
         assert len(trajectory.steps) == 1
         assert trajectory.steps[0].tool_calls is None
+
+
+class TestArtifactContainment:
+    @pytest.mark.parametrize(
+        "link", ["junie", "junie/session", "junie/session/events.jsonl"]
+    )
+    def test_escaping_session_paths_are_ignored(self, agent: Junie, tmp_path, link):
+        outside = tmp_path / "junie" / "session" / "events.jsonl"
+        outside.parent.mkdir(parents=True)
+        outside.write_text('{"outside": true}')
+        path = agent.logs_dir / link
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(tmp_path / link)
+
+        assert agent._events_file() is None
+        assert (
+            agent._load_events(agent.logs_dir / "junie" / "session" / "events.jsonl")
+            == []
+        )
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
+    def test_artifacts_fifo_is_not_a_directory(self, agent: Junie):
+        os.mkfifo(agent.logs_dir / "junie")
+        assert agent._events_file() is None
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
+    @pytest.mark.parametrize("primary_kind", ["directory", "fifo"])
+    def test_first_regular_fallback_wins(self, agent: Junie, tmp_path, primary_kind):
+        artifacts = agent.logs_dir / "junie"
+        primary = artifacts / "session" / "events.jsonl"
+        primary.parent.mkdir(parents=True)
+        if primary_kind == "directory":
+            primary.mkdir()
+        else:
+            os.mkfifo(primary)
+        outside = tmp_path / "events.jsonl"
+        outside.touch()
+        for name in ["z-last", "b-first", "a-link", "a-fifo", "a-dir"]:
+            candidate = artifacts / name / "events.jsonl"
+            candidate.parent.mkdir()
+            if name == "a-link":
+                candidate.symlink_to(outside)
+            elif name == "a-fifo":
+                os.mkfifo(candidate)
+            elif name == "a-dir":
+                candidate.mkdir()
+            else:
+                candidate.touch()
+
+        assert agent._events_file() == artifacts / "b-first" / "events.jsonl"
+
+    @pytest.mark.parametrize("with_events", [False, True])
+    def test_stale_trajectory_link_never_changes_its_target(
+        self, agent: Junie, tmp_path, with_events
+    ):
+        target = tmp_path / "original"
+        target.write_text("unchanged")
+        trajectory = agent.logs_dir / "trajectory.json"
+        trajectory.symlink_to(target)
+        if with_events:
+            _write_events(agent, [_llm_event(1, "m")])
+
+        agent.populate_context_post_run(AgentContext())
+
+        assert target.read_text() == "unchanged"
+        assert not trajectory.is_symlink()
+        if with_events:
+            assert json.loads(trajectory.read_text())["session_id"] == "session"
+        else:
+            assert not trajectory.exists()
+
+    def test_write_failure_preserves_all_usage(self, agent: Junie):
+        _write_events(agent, [_llm_event(1, "m")])
+        destination = agent.logs_dir / "trajectory.json"
+        destination.mkdir()
+        context = AgentContext()
+
+        agent.populate_context_post_run(context)
+
+        assert destination.is_dir()
+        assert context.cost_usd == 0.5
+        assert context.n_input_tokens == 100
+        assert context.n_output_tokens == 20
+        assert context.n_cache_tokens == 8
+
+
+def test_load_events_recovers_after_bad_lines(agent: Junie):
+    path = agent.logs_dir / "events.jsonl"
+    depth = sys.getrecursionlimit() + 1
+    path.write_bytes(
+        b'{"text":"\xff"}\n'
+        + b"[" * depth
+        + b"]" * depth
+        + b'\n[]\n42\nnull\n{"last":true}\n'
+    )
+    assert agent._load_events(path) == [{"text": "\ufffd"}, {"last": True}]
+
+
+@pytest.mark.parametrize("invalid", [True, -1, "12", 2.5])
+def test_invalid_token_counts_do_not_change_totals(agent: Junie, invalid):
+    event = _llm_event(1, "m")
+    keys = ("inputTokens", "outputTokens", "cacheInputTokens", "cacheCreateTokens")
+    event["event"]["agentEvent"]["modelUsage"].append(dict.fromkeys(keys, invalid))
+    trajectory = _convert(agent, [event])
+    step = _metrics(trajectory)
+    final = trajectory.final_metrics
+    assert final is not None
+    assert step.prompt_tokens == final.total_prompt_tokens == 100
+    assert step.completion_tokens == final.total_completion_tokens == 20
+    assert step.cached_tokens == final.total_cached_tokens == 8
+
+
+@pytest.mark.parametrize("cost", [float("nan"), float("inf"), -0.5, True, 10**400])
+def test_invalid_cost_is_omitted_without_dropping_tokens(agent: Junie, cost):
+    trajectory = _convert(agent, [_llm_event(1, "m", cost=cost)])
+    step = _metrics(trajectory)
+    final = trajectory.final_metrics
+    assert final is not None
+    assert step.cost_usd is final.total_cost_usd is None
+    assert step.prompt_tokens == final.total_prompt_tokens == 100
+
+
+@pytest.mark.parametrize("same_step", [True, False])
+def test_cost_sum_overflow_keeps_usage(agent: Junie, same_step):
+    event = _llm_event(1, "m", cost=1e308)
+    events = [event]
+    if same_step:
+        event["event"]["agentEvent"]["modelUsage"] *= 2
+    else:
+        events.append(_llm_event(2, "m", cost=1e308))
+    trajectory = _convert(agent, events)
+    final = trajectory.final_metrics
+    assert final is not None
+    assert final.total_cost_usd is None
+    assert final.total_prompt_tokens == 200
+    for step in trajectory.steps:
+        assert step.metrics is not None
+        assert step.metrics.cost_usd == (None if same_step else 1e308)
+        assert step.metrics.prompt_tokens == (200 if same_step else 100)
