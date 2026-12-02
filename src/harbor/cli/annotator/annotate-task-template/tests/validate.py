@@ -6,14 +6,23 @@ from pathlib import Path
 
 
 def main() -> int:
+    if len(sys.argv) != 2:
+        print(f"usage: {Path(sys.argv[0]).name} RESULT_PATH")
+        return 2
+
     result_path = Path(sys.argv[1])
-    if not result_path.exists():
+    try:
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         print(f"missing result file: {result_path}")
         return 1
-
-    try:
-        data = json.loads(result_path.read_text())
-    except json.JSONDecodeError as e:
+    except UnicodeDecodeError as e:
+        print(f"invalid UTF-8 in result file: {result_path}: {e}")
+        return 1
+    except OSError as e:
+        print(f"unable to read result file: {result_path}: {e}")
+        return 1
+    except (ValueError, RecursionError) as e:
         print(f"invalid JSON: {e}")
         return 1
 
