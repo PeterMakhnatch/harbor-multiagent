@@ -1,6 +1,7 @@
 import errno
 import logging
 import os
+import socket
 import stat
 from pathlib import Path
 
@@ -375,3 +376,130 @@ def test_matching_group_needs_no_ownership_change(tmp_path, monkeypatch):
     monkeypatch.setattr(file_staging.os, "chown", unexpected_change)
     with selected_directory(FileSelection(tmp_path, (Path("file"),))) as directory:
         assert (directory / "file").read_text() == "retained"
+
+
+def _selection_with_unchecked_path(
+    source: Path, path: Path | str, *, includes_all_entries: bool = False
+) -> FileSelection:
+    selection = FileSelection(source, (), includes_all_entries=includes_all_entries)
+    object.__setattr__(selection, "relative_paths", (path,))
+    return selection
+
+
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        ("", "non-empty"),
+        (Path("."), "non-empty"),
+        (Path("/absolute"), "must be relative"),
+        (Path(r"C:\absolute"), "must be relative"),
+        (Path("C:drive-relative"), "must be relative"),
+        (Path(r"\rooted"), "must be relative"),
+        (Path("../escape"), "must not contain"),
+        (Path(r"directory\..\escape"), "must not contain"),
+        ("name\x00suffix", "control characters"),
+        ("name\x1fsuffix", "control characters"),
+        ("name\x7fsuffix", "control characters"),
+    ],
+)
+def test_selection_rejects_unsafe_relative_paths(
+    tmp_path: Path, path: Path | str, message: str
+) -> None:
+    selection = _selection_with_unchecked_path(tmp_path, path)
+
+    with pytest.raises(ValueError, match=message):
+        with selected_directory(selection):
+            pytest.fail("Unsafe selection entries must be rejected before staging")
+
+
+def test_complete_selection_rejects_newline_in_path(tmp_path: Path) -> None:
+    selection = _selection_with_unchecked_path(
+        tmp_path, "name with\nnewline", includes_all_entries=True
+    )
+
+    with pytest.raises(ValueError, match="control characters"):
+        with selected_directory(selection):
+            pytest.fail("Complete selections must validate every relative path")
+
+
+def test_unselected_symlink_parent_cannot_escape_source(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "data").write_text("outside source")
+    (source / "link").symlink_to(external, target_is_directory=True)
+    selection = FileSelection(source, (Path("link/data"),))
+
+    with pytest.raises(ValueError, match="escapes source directory"):
+        with selected_directory(selection):
+            pytest.fail("Resolved source parents must remain inside the source root")
+
+    assert (external / "data").read_text() == "outside source"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires Unix domain sockets")
+def test_staging_rejects_unix_sockets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+    def unexpected_copyfile(*args: object, **kwargs: object) -> None:
+        pytest.fail("Special files must be rejected before copyfile")
+
+    monkeypatch.setattr(file_staging.shutil, "copyfile", unexpected_copyfile)
+    monkeypatch.chdir(source)
+    try:
+        server.bind("socket")
+        selection = FileSelection(source, (Path("socket"),))
+        with pytest.raises(ValueError, match="Unsupported special file"):
+            with selected_directory(selection):
+                pytest.fail("Unix sockets must not be staged")
+    finally:
+        server.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires POSIX character devices")
+def test_staging_rejects_character_devices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_copyfile(*args: object, **kwargs: object) -> None:
+        pytest.fail("Special files must be rejected before copyfile")
+
+    monkeypatch.setattr(file_staging.shutil, "copyfile", unexpected_copyfile)
+    selection = FileSelection(Path("/dev"), (Path("null"),))
+
+    with pytest.raises(ValueError, match="Unsupported special file"):
+        with selected_directory(selection):
+            pytest.fail("Character devices must not be staged")
+
+
+def test_staging_rejects_block_devices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    device = source / "device"
+    device.write_text("not a real device")
+    original_lstat = Path.lstat
+
+    def block_device(path: Path) -> os.stat_result:
+        metadata = original_lstat(path)
+        if path != device:
+            return metadata
+        fields = list(metadata)
+        fields[0] = stat.S_IFBLK | stat.S_IMODE(metadata.st_mode)
+        return os.stat_result(fields)
+
+    def unexpected_copyfile(*args: object, **kwargs: object) -> None:
+        pytest.fail("Special files must be rejected before copyfile")
+
+    monkeypatch.setattr(Path, "lstat", block_device)
+    monkeypatch.setattr(file_staging.shutil, "copyfile", unexpected_copyfile)
+    selection = FileSelection(source, (Path("device"),))
+
+    with pytest.raises(ValueError, match="Unsupported special file"):
+        with selected_directory(selection):
+            pytest.fail("Block devices must not be staged")

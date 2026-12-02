@@ -5,16 +5,51 @@ import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from harbor.utils.file_selection import FileSelection
 
 logger = logging.getLogger(__name__)
 
 
+def _validate_relative_path(path: Path) -> None:
+    value = os.fspath(path)
+    posix_path = PurePosixPath(value)
+    windows_path = PureWindowsPath(value)
+    if not value or posix_path == PurePosixPath("."):
+        raise ValueError(
+            f"Selection entries must be non-empty and not the source root: {path!r}"
+        )
+    if any(ord(character) <= 0x1F or ord(character) == 0x7F for character in value):
+        raise ValueError(
+            f"Selection entries must not contain control characters: {path!r}"
+        )
+    if posix_path.is_absolute() or windows_path.drive or windows_path.root:
+        raise ValueError(
+            f"Selection entries must be relative paths without drive or root "
+            f"prefixes: {path!r}"
+        )
+    if ".." in posix_path.parts or ".." in windows_path.parts:
+        raise ValueError(
+            f"Selection entries must not contain '..' components: {path!r}"
+        )
+
+
+def _assert_contained(
+    path: Path, root: Path, *, root_description: str, follow_leaf: bool
+) -> None:
+    if not path.parent.resolve().is_relative_to(root):
+        raise ValueError(f"Selection entry parent escapes {root_description}: {path}")
+    if follow_leaf and not path.resolve().is_relative_to(root):
+        raise ValueError(f"Selection entry escapes {root_description}: {path}")
+
+
 @contextmanager
 def selected_directory(selection: FileSelection) -> Iterator[Path]:
     """Yield the original tree or a filtered tree for a directory-based consumer."""
+    for relative_path in selection.relative_paths:
+        _validate_relative_path(relative_path)
+
     if selection.includes_all_entries:
         yield selection.source_dir
         return
@@ -29,6 +64,13 @@ def selected_directory(selection: FileSelection) -> Iterator[Path]:
             raise ValueError(
                 f"Selection entries must not descend into symlinks: {path}"
             )
+        source = source_dir / path
+        _assert_contained(
+            source,
+            source_root,
+            root_description="source directory",
+            follow_leaf=not source.is_symlink(),
+        )
 
     with tempfile.TemporaryDirectory(prefix="harbor-selected-") as temporary:
         directory = Path(temporary) / source_dir.name
@@ -66,29 +108,41 @@ def selected_directory(selection: FileSelection) -> Iterator[Path]:
 
         try:
             make_directory(directory)
+            staging_root = directory.resolve()
             for relative_path in selection.relative_paths:
                 source = source_dir / relative_path
                 destination = directory / relative_path
+                mode = source.lstat().st_mode
+                source_is_symlink = stat.S_ISLNK(mode)
+                _assert_contained(
+                    destination,
+                    staging_root,
+                    root_description="staging directory",
+                    follow_leaf=not source_is_symlink,
+                )
                 make_directory(destination.parent)
-                if source.is_symlink():
+                if source_is_symlink:
                     link = os.readlink(source)
                     destination.symlink_to(link, target_is_directory=source.is_dir())
                     copy_metadata(source, destination)
-                elif source.is_dir():
+                elif stat.S_ISDIR(mode):
                     make_directory(destination)
                     directory_sources[destination] = source
-                elif stat.S_ISFIFO(source.lstat().st_mode):
+                elif stat.S_ISFIFO(mode):
                     os.mkfifo(destination)
                     copy_metadata(source, destination)
-                elif os.name != "nt" and source.is_file():
-                    try:
-                        os.link(source, destination)
-                    except OSError:
+                elif stat.S_ISREG(mode):
+                    if os.name != "nt":
+                        try:
+                            os.link(source, destination)
+                        except OSError:
+                            shutil.copyfile(source, destination)
+                            copy_metadata(source, destination)
+                    else:
                         shutil.copyfile(source, destination)
                         copy_metadata(source, destination)
                 else:
-                    shutil.copyfile(source, destination)
-                    copy_metadata(source, destination)
+                    raise ValueError(f"Unsupported special file in selection: {source}")
 
             for destination, source in sorted(
                 directory_sources.items(),
