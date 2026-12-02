@@ -6,11 +6,14 @@ from harbor.utils.env import (
     embedded_env_var_templates,
     get_required_host_vars,
     has_literal_header_credential,
+    is_env_template,
     is_sensitive_header_name,
     parse_bool_env_value,
     resolve_embedded_env_vars,
     resolve_env_vars,
+    sanitize_env_assignment,
     sensitive_header_secrets,
+    templatize_sensitive_env,
 )
 
 
@@ -198,6 +201,86 @@ class TestResolveEnvVars:
             del os.environ["TEST_VAR"]
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "${A:-x} sk-secret ${B}",
+        "${A:-x}${B:-y}",
+        "${A:-x}y}",
+        "${A:-${B}}",
+        "${A:-prefix${B}",
+        "${9INVALID}",
+        "${BAD-NAME:-x}",
+        "${A B}",
+        "${VÁR}",
+    ],
+)
+def test_non_templates_remain_literals(value):
+    env = {"SETTING": value}
+    assert not is_env_template(value)
+    assert resolve_env_vars(env) == env
+    assert get_required_host_vars(env) == []
+
+
+def test_default_allows_literal_dollar_and_open_brace(monkeypatch):
+    monkeypatch.delenv("_Var9", raising=False)
+    value = "${_Var9:-$5 {each}"
+    assert is_env_template(value)
+    assert resolve_env_vars({"PRICE": value}) == {"PRICE": "$5 {each"}
+    assert get_required_host_vars({"PRICE": value}) == [("_Var9", "$5 {each")]
+
+
+class TestSensitiveEnvPersistence:
+    @pytest.mark.parametrize("key", ["API_KEY", "CUSTOM"])
+    @pytest.mark.parametrize(
+        ("host", "expected"),
+        [
+            (None, "fall****lue"),
+            ("different", "fall****lue"),
+            ("fallback-value", "${REF}"),
+        ],
+    )
+    def test_sensitive_default_uses_referenced_host(
+        self, monkeypatch, key, host, expected
+    ):
+        monkeypatch.setenv(key, "fallback-value")
+        if host is None:
+            monkeypatch.delenv("REF", raising=False)
+        else:
+            monkeypatch.setenv("REF", host)
+        value = "${REF:-fallback-value}"
+        assert templatize_sensitive_env({key: value}, sensitive_keys={"CUSTOM"}) == {
+            key: expected
+        }
+        assert (
+            sanitize_env_assignment(f"{key}={value}", sensitive_keys={"CUSTOM"})
+            == f"{key}={expected}"
+        )
+
+    @pytest.mark.parametrize("value", ["", "${REF}", "${REF:-}"])
+    def test_empty_assignment_and_safe_references_are_preserved(
+        self, monkeypatch, value
+    ):
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        env = {"OPENAI_API_KEY": value}
+        assert templatize_sensitive_env(env) == env
+        assignment = f"OPENAI_API_KEY={value}"
+        assert sanitize_env_assignment(assignment) == assignment
+
+    def test_embedded_defaults_are_sanitized_individually(self, monkeypatch):
+        monkeypatch.setenv("TOKEN", "host-match")
+        monkeypatch.setenv("CUSTOM", "different")
+        value = "use ${TOKEN:-host-match}:${CUSTOM:-private}/${ZONE:-east}${REF:-}"
+        expected = "use ${TOKEN}:${CUSTOM:-****}/${ZONE:-east}${REF:-}"
+        assert templatize_sensitive_env({"MODE": value}, sensitive_keys={"CUSTOM"}) == {
+            "MODE": expected
+        }
+        assert (
+            sanitize_env_assignment(f"MODE={value}", sensitive_keys={"CUSTOM"})
+            == f"MODE={expected}"
+        )
+
+
 class TestGetRequiredHostVars:
     def test_extracts_template_vars(self):
         env_dict = {"A": "${X}", "B": "literal", "C": "${Y:-default}"}
@@ -261,6 +344,12 @@ class TestHeaderCredentials:
             # Credentials referenced as templates, after an optional auth
             # scheme and joined by separators.
             ("Authorization", "Bearer ${TOKEN}", False),
+            ("Authorization", "\tBearer\t${TOKEN}\t", False),
+            ("Authorization", "Bearer\n${TOKEN}", True),
+            ("Authorization", "${A}\r${B}", True),
+            ("Authorization", "\r\n${TOKEN}", True),
+            ("Authorization", "${TOKEN}\n", True),
+            ("Authorization", "\r\n", True),
             ("Authorization", "${TOKEN}", False),
             ("Authorization", "Bearer ${A}-${B}", False),
             ("Authorization", "Token ${KEY_ID}:${SECRET}", False),
@@ -296,11 +385,12 @@ class TestHeaderCredentials:
     def test_has_literal_header_credential(self, name, value, literal):
         assert has_literal_header_credential(name, value) is literal
 
+    @pytest.mark.parametrize("separator", [" ", "\t", "   "])
+    def test_sensitive_header_secrets_after_scheme(self, separator):
+        value = f"Bearer{separator}secret-token"
+        assert sensitive_header_secrets(value) == {value, "secret-token"}
+
     def test_sensitive_header_secrets(self):
-        assert sensitive_header_secrets("Bearer host-token") == {
-            "Bearer host-token",
-            "host-token",
-        }
         assert sensitive_header_secrets("rawtoken") == {"rawtoken"}
         assert sensitive_header_secrets("Bearer ") == set()
         assert sensitive_header_secrets("Basic :") == set()
