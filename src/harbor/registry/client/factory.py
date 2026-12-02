@@ -15,6 +15,19 @@ class RegistryClientFactory:
         repo: str | None = None,
         path: Path | None = None,
     ) -> "BaseRegistryClient":
+        from harbor.registry.client.base import _validate_registry_text
+
+        if registry_url is not None:
+            _validate_registry_text(registry_url, field="Registry URL")
+        if repo is not None:
+            _validate_registry_text(repo, field="Repository")
+        if repo is not None and registry_url is not None:
+            raise ValueError("Cannot set both 'repo' and 'registry_url'.")
+        if repo is None and registry_url is not None and registry_path is not None:
+            raise ValueError(
+                "Cannot set both 'registry_url' and 'registry_path' without 'repo'."
+            )
+
         if repo is not None:
             from harbor.registry.client.git_repo import (
                 GitRepoRegistryClient,
