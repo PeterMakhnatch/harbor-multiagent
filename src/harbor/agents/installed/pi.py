@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal, override
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator
 
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import (
@@ -102,6 +102,18 @@ class PiOptions(InstalledAgentOptions):
         ge=1,
         description="Context window in tokens for a custom endpoint model.",
     )
+    input_modalities: list[Literal["text", "image"]] | None = Field(
+        default=None,
+        min_length=1,
+        description="Supported input modalities for a custom endpoint model.",
+    )
+
+    @field_validator("input_modalities", mode="before")
+    @classmethod
+    def _parse_input_modalities(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
 
 
 class Pi(BaseInstalledAgent):
@@ -322,6 +334,8 @@ class Pi(BaseInstalledAgent):
             model["maxTokens"] = self.options.max_output_tokens
         if self.options.context_window is not None:
             model["contextWindow"] = self.options.context_window
+        if self.options.input_modalities is not None:
+            model["input"] = list(self.options.input_modalities)
 
         return {
             "providers": {
