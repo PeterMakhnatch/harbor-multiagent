@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
+import math
 import re
 
 from pydantic import (
@@ -66,6 +67,28 @@ def _validate_aware_timestamp(value: str) -> str:
 _AwareTimestamp = Annotated[str, AfterValidator(_validate_aware_timestamp)]
 
 
+def _reject_line_breaks(value: str) -> str:
+    if "\r" in value or "\n" in value:
+        raise ValueError("must not contain carriage returns or newlines")
+    return value
+
+
+def _validate_finite_metrics(value: dict[str, Any]) -> dict[str, Any]:
+    pending: list[Any] = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+        elif isinstance(current, float) and not math.isfinite(current):
+            raise ValueError("metrics must contain only finite numbers")
+    return value
+
+
+_FiniteMetrics = Annotated[dict[str, Any], AfterValidator(_validate_finite_metrics)]
+
+
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -96,7 +119,7 @@ class LeaderboardRowExportItem(_StrictModel):
     id: UUID
     expected_updated_at: _AwareTimestamp | None
     metadata: dict[str, Any]
-    metrics: dict[str, Any]
+    metrics: _FiniteMetrics
     status: Literal["display", "hide"]
 
 
@@ -120,25 +143,52 @@ _COLUMN_ID_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
 _ACCESSOR_PATTERN = r"^(metadata|metrics)\.[A-Za-z0-9_.-]+$"
 _COLUMN_TYPES = Literal["text", "number", "boolean", "date", "markdown", "link"]
 
+_LeaderboardNameString = Annotated[
+    str, Field(pattern=_LEADERBOARD_NAME_PATTERN), AfterValidator(_reject_line_breaks)
+]
+_PackageString = Annotated[
+    str, Field(pattern=_PACKAGE_PATTERN), AfterValidator(_reject_line_breaks)
+]
+_ColumnIdString = Annotated[
+    str, Field(pattern=_COLUMN_ID_PATTERN), AfterValidator(_reject_line_breaks)
+]
+_AccessorString = Annotated[
+    str, Field(pattern=_ACCESSOR_PATTERN), AfterValidator(_reject_line_breaks)
+]
+
 
 class LeaderboardColumnConfig(_StrictModel):
     """Strict Python mirror of one leaderboard column input."""
 
-    id: str = Field(min_length=1, pattern=_COLUMN_ID_PATTERN)
+    id: _ColumnIdString = Field(min_length=1)
     header: str = Field(min_length=1)
-    accessor: str = Field(pattern=_ACCESSOR_PATTERN)
+    accessor: _AccessorString
     type: _COLUMN_TYPES
-    display_accessor: str | None = Field(default=None, pattern=_ACCESSOR_PATTERN)
+    display_accessor: _AccessorString | None = None
     display_type: _COLUMN_TYPES | None = None
     align: Literal["left", "center", "right"] | None = None
     description: str | None = None
     enable_sorting: bool | None = None
 
 
+def _reject_duplicate_column_ids(
+    value: list[LeaderboardColumnConfig],
+) -> list[LeaderboardColumnConfig]:
+    ids = [column.id for column in value]
+    if len(ids) != len(set(ids)):
+        raise ValueError("columns contain duplicate column ids")
+    return value
+
+
+_ColumnConfigs = Annotated[
+    list[LeaderboardColumnConfig], AfterValidator(_reject_duplicate_column_ids)
+]
+
+
 class LeaderboardRankRuleConfig(_StrictModel):
     """Strict Python mirror of one leaderboard ranking rule input."""
 
-    accessor: str = Field(pattern=_ACCESSOR_PATTERN)
+    accessor: _AccessorString
     direction: Literal["asc", "desc"]
     nulls: Literal["first", "last"] | None = None
 
@@ -146,14 +196,14 @@ class LeaderboardRankRuleConfig(_StrictModel):
 class LeaderboardCreateConfig(_StrictModel):
     """Strict config for ``harbor hub leaderboard create``."""
 
-    package: str | None = Field(default=None, pattern=_PACKAGE_PATTERN)
+    package: _PackageString | None = None
     package_id: UUID | None = None
-    name: str = Field(max_length=100, pattern=_LEADERBOARD_NAME_PATTERN)
+    name: _LeaderboardNameString = Field(max_length=100)
     title: str = Field(min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=5_000)
     metadata_schema: dict[str, Any] = Field(default_factory=dict)
     metrics_schema: dict[str, Any] = Field(default_factory=dict)
-    columns: list[LeaderboardColumnConfig] = Field(default_factory=list)
+    columns: _ColumnConfigs = Field(default_factory=list)
     rank_by: list[LeaderboardRankRuleConfig] = Field(default_factory=list)
     visibility: Literal["public", "private"] = "private"
     dataset_version_ids: set[UUID] = Field(default_factory=set)
@@ -172,11 +222,10 @@ class LeaderboardDefinitionUpdateConfig(_StrictModel):
     """Strict config file for a partial leaderboard definition update."""
 
     leaderboard_id: UUID | None = Field(default=None, exclude=True)
-    package: str | None = Field(default=None, pattern=_PACKAGE_PATTERN, exclude=True)
-    name: str | None = Field(
+    package: _PackageString | None = Field(default=None, exclude=True)
+    name: _LeaderboardNameString | None = Field(
         default=None,
         max_length=100,
-        pattern=_LEADERBOARD_NAME_PATTERN,
         exclude=True,
     )
     expected_updated_at: _AwareTimestamp | None = Field(default=None, exclude=True)
@@ -184,7 +233,7 @@ class LeaderboardDefinitionUpdateConfig(_StrictModel):
     description: str | None = Field(default=None, max_length=5_000)
     metadata_schema: dict[str, Any] | None = None
     metrics_schema: dict[str, Any] | None = None
-    columns: list[LeaderboardColumnConfig] | None = None
+    columns: _ColumnConfigs | None = None
     rank_by: list[LeaderboardRankRuleConfig] | None = None
     visibility: Literal["public", "private"] | None = None
     dataset_version_ids: set[UUID] = Field(default_factory=set)
@@ -206,7 +255,7 @@ class LeaderboardRowPatch(_StrictModel):
     id: UUID | None = None
     expected_updated_at: _AwareTimestamp | None = None
     metadata: dict[str, Any] | None = None
-    metrics: dict[str, Any] | None = None
+    metrics: _FiniteMetrics | None = None
     status: Literal["display", "hide"] | None = None
 
     @field_validator("metadata", "metrics", "status")
@@ -233,7 +282,7 @@ class LeaderboardRowCreate(_StrictModel):
     """One new leaderboard row and its optional trial provenance."""
 
     metadata: dict[str, Any] = Field(default_factory=dict)
-    metrics: dict[str, Any] = Field(default_factory=dict)
+    metrics: _FiniteMetrics = Field(default_factory=dict)
     status: Literal["display", "hide"] = "display"
     trial_ids: list[UUID] = Field(default_factory=list)
 

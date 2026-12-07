@@ -8,6 +8,8 @@ renders rows using the board's own ranking and column configuration.
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -298,15 +300,50 @@ def _run[R](coro: Coroutine[Any, Any, R], *, debug: bool) -> R:
         raise SystemExit(1) from None
 
 
+_CONFIG_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _read_config_text(path: Path) -> str:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError("not a regular file")
+        if file_stat.st_size > _CONFIG_MAX_BYTES:
+            raise ValueError("file exceeds the 16 MiB limit")
+
+        chunks: list[bytes] = []
+        remaining = _CONFIG_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+
+        contents = b"".join(chunks)
+        if len(contents) > _CONFIG_MAX_BYTES:
+            raise ValueError("file exceeds the 16 MiB limit")
+        return contents.decode("utf-8")
+    finally:
+        os.close(descriptor)
+
+
 def _load_config(path: Path) -> dict[str, Any]:
     """Load a leaderboard definition from YAML or JSON (YAML is a superset)."""
     import yaml
 
     try:
-        loaded = yaml.safe_load(path.read_text())
+        text = _read_config_text(path)
     except FileNotFoundError:
         console.print(f"[red]Error:[/red] config file not found: {path}")
         raise SystemExit(1) from None
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]Error:[/red] could not read {path}: {exc}")
+        raise SystemExit(1) from None
+
+    try:
+        loaded = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         console.print(f"[red]Error:[/red] could not parse {path}: {exc}")
         raise SystemExit(1) from None
