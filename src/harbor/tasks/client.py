@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import errno
 import os
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 from collections.abc import Callable, Mapping
 from functools import cached_property
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -32,6 +36,49 @@ from harbor_client import AsyncHarborAPIClient
 
 TaskIdType = GitTaskId | LocalTaskId | PackageTaskId
 _GIT_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
+_MAX_TAR_ENTRIES = 100_000
+_MAX_TAR_BYTES = 2 * 1024**3
+
+
+def _git_command_args(*args: str | Path) -> tuple[str | Path, ...]:
+    if args[0] == "git":
+        return ("git", "-c", "core.hooksPath=/dev/null", *args[1:])
+    return args
+
+
+def _package_segment(part: str) -> str:
+    if part in {"", ".", ".."} or re.search(r"[/\\\x00]", part) or Path(part).anchor:
+        raise ValueError(f"Unsafe package path segment: {part!r}")
+    return part
+
+
+def _package_target(base: Path, relative: Path) -> Path:
+    target = base / relative
+    if target.resolve() != base.resolve() / relative:
+        raise ValueError(f"Unsafe package cache path: {target}")
+    return target
+
+
+def _publish_package(staged: Path, target: Path) -> None:
+    try:
+        staged.replace(target)
+        return
+    except OSError as error:
+        if sys.platform not in ("linux", "darwin") or error.errno not in (
+            errno.EEXIST,
+            errno.ENOTEMPTY,
+        ):
+            raise
+    # rename cannot overwrite a nonempty directory. Swap both names in one syscall.
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(staged), os.fsencode(target)
+    if sys.platform == "darwin":
+        status = libc.renamex_np(src, dst, 2)  # RENAME_SWAP
+    else:
+        status = libc.renameat2(-100, src, -100, dst, 2)  # AT_FDCWD, RENAME_EXCHANGE
+    if status != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
 
 
 def _is_resolved_git_commit_id(git_commit_id: str | None) -> bool:
@@ -82,7 +129,7 @@ class TaskClient:
         input: bytes | None = None,
     ) -> None:
         process = await asyncio.create_subprocess_exec(
-            *[str(a) for a in args],
+            *_git_command_args(*args),
             stdin=asyncio.subprocess.PIPE if input else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -100,7 +147,7 @@ class TaskClient:
         cwd: Path | None = None,
     ) -> str:
         process = await asyncio.create_subprocess_exec(
-            *[str(a) for a in args],
+            *_git_command_args(*args),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
@@ -143,21 +190,37 @@ class TaskClient:
         )
 
         process = await asyncio.create_subprocess_exec(
-            "git",
-            "lfs",
-            "pull",
-            f"--include={lfs_include}",
+            *_git_command_args("git", "lfs", "pull", f"--include={lfs_include}"),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=repo_dir,
         )
         await process.communicate()
 
-    def _materialize_task_tree(self, source_root: Path, target_path: Path) -> None:
+    def _materialize_task_tree(
+        self,
+        source_root: Path,
+        target_path: Path,
+        *,
+        max_depth: int = 128,
+        max_entries: int = 100_000,
+    ) -> None:
         """Copy an immutable task snapshot, materializing contained relative links."""
         source_root = source_root.resolve(strict=True)
 
-        def copy_entry(path: Path, destination: Path, active_dirs: set[Path]) -> None:
+        active_dirs: set[Path] = set()
+        stack = [(source_root, target_path, False)]
+        entries = 1
+        while stack:
+            path, destination, leaving = stack.pop()
+            if leaving:
+                shutil.copystat(path, destination)
+                active_dirs.remove(path)
+                continue
+            if len(active_dirs) > max_depth:
+                raise ValueError("Git task exceeds the depth limit")
+            if entries > max_entries:
+                raise ValueError("Git task exceeds the entry limit")
             relative_path = path.relative_to(source_root)
             if path.is_symlink() and path.readlink().anchor:
                 raise ValueError(f"Git task links must be relative: {relative_path}")
@@ -177,17 +240,17 @@ class TaskClient:
                 if resolved in active_dirs:
                     raise ValueError(f"Cyclic Git task directory: {relative_path}")
                 destination.mkdir()
-                for child in resolved.iterdir():
-                    copy_entry(
-                        child, destination / child.name, active_dirs | {resolved}
-                    )
-                shutil.copystat(resolved, destination)
+                active_dirs.add(resolved)
+                stack.append((resolved, destination, True))
+                children = sorted(islice(resolved.iterdir(), max_entries - entries + 1))
+                entries += len(children)
+                stack.extend(
+                    (p, destination / p.name, False) for p in reversed(children)
+                )
             elif stat.S_ISREG(mode):
                 shutil.copy2(resolved, destination)
             else:
                 raise ValueError(f"Unsupported Git task entry: {relative_path}")
-
-        copy_entry(source_root, target_path, set())
 
     def _copy_task_source_to_target(
         self, source_path: Path, target_path: Path, *, repo_dir: Path
@@ -260,6 +323,10 @@ class TaskClient:
                     task_download_config
                 )
 
+        for value in chain((git_url,), commit_task_download_configs):
+            if not value or value.startswith("-") or "\x00" in value:
+                raise ValueError(f"Invalid Git argument: {value!r}")
+
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_dir = Path(temp_dir)
 
@@ -282,7 +349,7 @@ class TaskClient:
             _clone_args: list[str | Path] = ["git", "clone"]
             if "huggingface.co" not in git_url:
                 _clone_args.append("--filter=blob:none")
-            _clone_args += ["--depth", "1", "--no-checkout", git_url, temp_dir]
+            _clone_args += ["--depth", "1", "--no-checkout", "--", git_url, temp_dir]
             await self._run_git(*_clone_args)
 
             # Use --stdin to avoid command line length limits on Windows (~8192 chars)
@@ -413,6 +480,10 @@ class TaskClient:
                 if on_task_download_start is not None:
                     on_task_download_start(task_id)
 
+                org, name = (
+                    _package_segment(task_id.org),
+                    _package_segment(task_id.name),
+                )
                 if (
                     not export
                     and not overwrite
@@ -420,7 +491,9 @@ class TaskClient:
                     and re.fullmatch(r"sha256:[0-9a-f]{64}", task_id.ref)
                 ):
                     content_hash = task_id.ref.removeprefix("sha256:")
-                    target_dir = base_dir / task_id.org / task_id.name / content_hash
+                    target_dir = _package_target(
+                        base_dir, Path(org, name, content_hash)
+                    )
                     if target_dir.is_dir():
                         result = TaskDownloadResult(
                             path=target_dir,
@@ -434,10 +507,9 @@ class TaskClient:
                         return
 
                 resolved = await self._resolve_package_version(task_id)
-                target_dir = (
-                    base_dir / task_id.name
-                    if export
-                    else base_dir / task_id.org / task_id.name / resolved.content_hash
+                digest = _package_segment(resolved.content_hash)
+                target_dir = _package_target(
+                    base_dir, Path(name) if export else Path(org, name, digest)
                 )
 
                 if target_dir.exists() and not overwrite:
@@ -453,7 +525,8 @@ class TaskClient:
                     return
 
                 t0 = time.monotonic()
-                with tempfile.TemporaryDirectory() as tmp:
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=target_dir.parent) as tmp:
                     archive_file = Path(tmp) / ARCHIVE_FILENAME
                     await download_package_artifact(
                         storage,
@@ -466,12 +539,21 @@ class TaskClient:
                         ),
                     )
 
-                    if target_dir.exists():
-                        shutil.rmtree(target_dir)
-                    target_dir.mkdir(parents=True, exist_ok=True)
+                    staged = Path(tmp) / "task"
+                    staged.mkdir()
 
-                    with tarfile.open(archive_file, "r:gz") as tar:
-                        tar.extractall(path=target_dir, filter="data")
+                    with tarfile.open(archive_file, "r:gz", errorlevel=2) as tar:
+                        total = 0
+                        for count, member in enumerate(tar, 1):
+                            total += member.size
+                            if count > _MAX_TAR_ENTRIES:
+                                raise ValueError("Package archive entry limit exceeded")
+                            if member.size < 0 or total > _MAX_TAR_BYTES:
+                                raise ValueError("Invalid package archive size")
+                        tar.extractall(
+                            path=staged, members=tar.getmembers(), filter="data"
+                        )
+                    _publish_package(staged, target_dir)
 
                 elapsed = time.monotonic() - t0
 
@@ -656,6 +738,10 @@ class TaskClient:
                 raise ValueError(
                     "Export mode requires unique task names, but duplicate package "
                     "task names were found. Use --cache to download with content hashes."
+                )
+            if collisions := set(git_names) & set(package_names):
+                raise ValueError(
+                    f"Export mode requires unique git and package task names: {sorted(collisions)}"
                 )
 
         # Batch download each type
