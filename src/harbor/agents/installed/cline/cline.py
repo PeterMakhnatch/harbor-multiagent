@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import shlex
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +23,7 @@ from harbor.agents.agent_auth_resolution import (
     parse_model_name,
     ProviderAccess,
 )
-from harbor.agents.installed.cline.trajectory import convert_messages_to_trajectory
+from .trajectory import SessionMetrics, convert_messages_to_trajectory
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
@@ -967,9 +968,16 @@ class ClineCli(BaseInstalledAgent):
     def _find_session_messages_file(self) -> Path | None:
         """Locate the single Cline session messages.json under logs_dir/sessions/."""
         sessions_dir = self.logs_dir / "sessions"
-        if not sessions_dir.is_dir():
+        # Only descend through real directories below the trusted logs root.
+        if sessions_dir.is_symlink() or not sessions_dir.is_dir():
             return None
-        candidates = list(sessions_dir.glob("*/*.messages.json"))
+        candidates = [
+            p
+            for d in sessions_dir.glob("*")
+            if not d.is_symlink() and d.is_dir()
+            for p in d.glob("*.messages.json")
+            if not p.is_symlink() and p.is_file()
+        ]
         if not candidates:
             return None
         try:
@@ -977,7 +985,11 @@ class ClineCli(BaseInstalledAgent):
         except OSError:
             return None
 
-    def _write_trajectory(self) -> None:
+    @override
+    def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        with suppress(OSError):
+            trajectory_path.unlink(missing_ok=True)
         session_file = self._find_session_messages_file()
         if session_file is None:
             self.logger.warning(
@@ -988,11 +1000,14 @@ class ClineCli(BaseInstalledAgent):
             return
 
         try:
-            messages_doc = json.loads(session_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            messages_doc = json.loads(
+                session_file.read_text(encoding="utf-8", errors="replace")
+            )
+        except (OSError, RuntimeError, ValueError):
             self.logger.exception("Failed to read Cline session file %s", session_file)
             return
 
+        self._populate_usage_from_session(context, messages_doc)
         try:
             trajectory = convert_messages_to_trajectory(
                 messages_doc,
@@ -1003,36 +1018,27 @@ class ClineCli(BaseInstalledAgent):
             self.logger.exception("Failed to convert Cline messages to ATIF trajectory")
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
-        trajectory_path.write_text(
-            format_trajectory_json(trajectory.to_json_dict()), encoding="utf-8"
-        )
+        try:
+            with trajectory_path.open("x", encoding="utf-8") as f:
+                f.write(format_trajectory_json(trajectory.to_json_dict()))
+        except OSError:
+            self.logger.exception("Failed to write Cline trajectory")
+            return
         self.logger.info("Wrote ATIF trajectory to %s", trajectory_path)
 
-    def _populate_usage_from_session(self, context: AgentContext) -> None:
+    def _populate_usage_from_session(self, context: AgentContext, doc: Any) -> None:
         """Sum assistant-message metrics from the session and write to context.
 
         Decoupled from trajectory conversion so usage lands even if the
         converter trips on an odd content-block edge case.
         """
-        session_file = self._find_session_messages_file()
-        if session_file is None:
-            return
-        try:
-            doc = json.loads(session_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-
         if not isinstance(doc, dict):
             return
         messages = doc.get("messages")
         if not isinstance(messages, list):
             return
 
-        prompt = 0
-        completion = 0
-        cached = 0
-        cost = 0.0
+        usage = SessionMetrics()
         saw_any = False
 
         for msg in messages:
@@ -1042,27 +1048,15 @@ class ClineCli(BaseInstalledAgent):
             if not isinstance(metrics, dict):
                 continue
             saw_any = True
-            if isinstance(metrics.get("inputTokens"), int):
-                prompt += metrics["inputTokens"]
-            if isinstance(metrics.get("outputTokens"), int):
-                completion += metrics["outputTokens"]
-            if isinstance(metrics.get("cacheReadTokens"), int):
-                cached += metrics["cacheReadTokens"]
-            c = metrics.get("cost")
-            if isinstance(c, (int, float)) and not isinstance(c, bool):
-                cost += float(c)
+            usage.add(metrics)
 
         if not saw_any:
             return
+        prompt, completion, cached, cost = usage.totals()
         context.n_input_tokens = prompt
         context.n_output_tokens = completion
         context.n_cache_tokens = cached
         context.cost_usd = cost
-
-    @override
-    def populate_context_post_run(self, context: AgentContext) -> None:
-        self._write_trajectory()
-        self._populate_usage_from_session(context)
 
     def _build_register_skills_command(self) -> str | None:
         """Return a shell command that copies skills to Cline's skills directory."""
