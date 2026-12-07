@@ -558,3 +558,62 @@ async def test_paste_staging_commands_fit_modal_arg_limit(tmux_session):
         wrapped = f"su agent -s /bin/bash -c {shlex.quote(command)}"
         assert len("bash") + len("-c") + len(wrapped) <= 2**16
     assert _decode_pasted_payload(commands) == long_key
+
+
+async def test_start_and_system_detection_bound_exec_and_transfer(tmux_session, monkeypatch, temp_dir):
+    monkeypatch.setattr(tmux_session, "_attempt_tmux_installation", AsyncMock())
+    monkeypatch.setattr(tmux_session, "send_keys", AsyncMock())
+    tmux_session._remote_asciinema_recording_path = temp_dir / "recording.cast"
+    transfer_timeouts = []
+    real_wait_for = asyncio.wait_for
+
+    async def record_wait_for(awaitable, timeout):
+        transfer_timeouts.append(timeout)
+        return await real_wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", record_wait_for)
+    tmux_session.environment.exec = AsyncMock(return_value=ExecResult(return_code=0))
+    tmux_session.environment.upload_file = AsyncMock(side_effect=TimeoutError())
+    with pytest.raises(RuntimeError, match="Timed out uploading"):
+        await tmux_session.start()
+    assert transfer_timeouts == [tmux_session._FILE_TRANSFER_TIMEOUT_SEC]
+    assert [c.kwargs["timeout_sec"] for c in tmux_session.environment.exec.await_args_list] == [30, 10]
+    tmux_session.environment.exec = AsyncMock(side_effect=RuntimeError("unavailable"))
+    await tmux_session._detect_system_info()
+    calls = tmux_session.environment.exec.await_args_list
+    assert len(calls) == 10 and all(c.kwargs["timeout_sec"] == 10 for c in calls)
+
+
+@pytest.mark.parametrize("outcome", [TimeoutError(), RuntimeError("timed out after 10s"), ExecResult(return_code=124)])
+async def test_session_alive_bounds_and_converts_timeouts(tmux_session, outcome):
+    tmux_session.environment.exec = AsyncMock(side_effect=[outcome])
+    assert not await tmux_session.is_session_alive()
+    assert tmux_session.environment.exec.await_args.kwargs["timeout_sec"] == 10
+
+
+async def test_send_capture_bounds_and_paste_cleanup_resilience(tmux_session):
+    tmux_session.environment.exec = AsyncMock(return_value=ExecResult(return_code=0))
+    await tmux_session.send_keys("echo hi")
+    assert tmux_session.environment.exec.await_args.kwargs["timeout_sec"] == 30
+    await tmux_session.capture_pane()
+    assert tmux_session.environment.exec.await_args.kwargs["timeout_sec"] == 30
+    tmux_session.environment.exec.side_effect = TimeoutError()
+    with pytest.raises(RuntimeError, match="Timed out sending"):
+        await tmux_session.send_keys("echo hi")
+    tmux_session.environment.exec.side_effect = [ExecResult(return_code=124)]
+    with pytest.raises(RuntimeError, match="Timed out capturing"):
+        await tmux_session.capture_pane()
+    long_key = "x" * (tmux_session._TMUX_SEND_KEYS_MAX_COMMAND_LENGTH * 2)
+    tmux_session.environment.exec = AsyncMock(side_effect=[ExecResult(return_code=1, stderr="bad"), TimeoutError()])
+    with pytest.raises(RuntimeError, match="failed to send non-blocking keys"):
+        await tmux_session._paste_key(long_key, "non-blocking")
+    calls = tmux_session.environment.exec.await_args_list
+    assert calls[0].kwargs["timeout_sec"] == tmux_session._SEND_KEYS_TIMEOUT_SEC
+    assert calls[-1].kwargs["timeout_sec"] == tmux_session._PROBE_TIMEOUT_SEC
+
+
+async def test_blocking_wait_uses_margin_and_converts_timeout(tmux_session):
+    tmux_session.environment.exec = AsyncMock(side_effect=[ExecResult(return_code=0), RuntimeError("timed out after 32s")])
+    with pytest.raises(TimeoutError, match="timed out after 1.2 seconds"):
+        await tmux_session._send_blocking_keys(["echo hi"], max_timeout_sec=1.2)
+    assert tmux_session.environment.exec.await_args_list[-1].kwargs["timeout_sec"] == 32

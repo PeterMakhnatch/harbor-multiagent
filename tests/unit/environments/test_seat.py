@@ -1,5 +1,6 @@
 """SeatEnvironment points the docker environment at one Compose service."""
 
+import asyncio
 import shlex
 import subprocess
 import sys
@@ -258,6 +259,30 @@ async def test_seat_output_streams_through_its_own_callbacks(project, seat):
         await seat.exec("echo hello")
 
     assert seen == ["hello\n"]
+
+
+async def test_seat_cleanup_timeout_and_error_handling(project, seat, caplog):
+    service_exec = AsyncMock(
+        side_effect=[
+            TimeoutError(),
+            RuntimeError("Command timed out after 30 seconds"),
+            ExecResult(return_code=124),
+        ]
+    )
+    project.service_exec = service_exec
+    for _ in range(3):
+        await seat.kill_exec_processes()
+    assert all(
+        call.kwargs["timeout_sec"] == 30 for call in service_exec.call_args_list
+    )
+    warning = "Seat 'maya': timed out killing exec processes after 30s; continuing."
+    assert caplog.messages == [warning] * 3
+
+    for error in (RuntimeError("boom"), asyncio.CancelledError()):
+        service_exec.side_effect = error
+        with pytest.raises(type(error)) as raised:
+            await seat.kill_exec_processes()
+        assert raised.value is error
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX sh")
