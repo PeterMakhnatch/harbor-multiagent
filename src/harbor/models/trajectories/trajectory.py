@@ -1,12 +1,82 @@
 """Trajectory model for ATIF (Agent Trajectory Interchange Format)."""
 
+from collections import deque
+from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    ModelWrapValidatorHandler,
+    field_validator,
+    model_validator,
+)
 
 from harbor.models.trajectories.agent import Agent
 from harbor.models.trajectories.final_metrics import FinalMetrics
 from harbor.models.trajectories.step import Step
+from harbor.models.trajectories.subagent_trajectory_ref import (
+    _validate_identifier,
+    _validate_reference,
+)
+
+
+_MAX_EMBEDDED_DEPTH = 16
+
+
+def _embedded_children(value: Any) -> list[Any] | tuple[Any, ...] | deque[Any] | None:
+    if isinstance(value, Trajectory):
+        children = value.subagent_trajectories
+    elif isinstance(value, Mapping):
+        children = value.get("subagent_trajectories")
+    else:
+        return None
+    if children is None:
+        return ()
+    return children if isinstance(children, (list, tuple, deque)) else None
+
+
+def _validate_embedded_depth(root: Any) -> bool:
+    root_children = _embedded_children(root)
+    if root_children is None:
+        return False
+    if not root_children:
+        return True
+
+    stack = [(root, iter(root_children))]
+    active = {id(root)}
+    deepest_seen: dict[int, int] = {}
+    complete = True
+    while stack:
+        parent, children = stack[-1]
+        for child in children:
+            if not isinstance(child, (Mapping, Trajectory)):
+                complete = False
+                continue
+            depth = len(stack)
+            child_id = id(child)
+            if child_id in active:
+                raise ValueError("cycle in subagent_trajectories")
+            if depth > _MAX_EMBEDDED_DEPTH:
+                raise ValueError(
+                    f"subagent_trajectories exceed maximum depth {_MAX_EMBEDDED_DEPTH}"
+                )
+            if deepest_seen.get(child_id, -1) >= depth:
+                continue
+            child_children = _embedded_children(child)
+            if child_children is None:
+                complete = False
+                continue
+            if not child_children:
+                continue
+            deepest_seen[child_id] = depth
+            active.add(child_id)
+            stack.append((child, iter(child_children)))
+            break
+        else:
+            stack.pop()
+            active.remove(id(parent))
+    return complete
 
 
 class Trajectory(BaseModel):
@@ -105,6 +175,24 @@ class Trajectory(BaseModel):
     )
 
     model_config = {"extra": "forbid"}
+
+    _validate_identifiers = field_validator("trajectory_id", "session_id")(
+        _validate_identifier
+    )
+    _validate_continuation = field_validator("continued_trajectory_ref")(
+        _validate_reference
+    )
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def validate_embedded_depth(
+        cls, value: Any, handler: ModelWrapValidatorHandler["Trajectory"]
+    ) -> "Trajectory":
+        complete = _validate_embedded_depth(value)
+        trajectory = handler(value)
+        if not complete and trajectory is not value:
+            _validate_embedded_depth(trajectory)
+        return trajectory
 
     def to_json_dict(self, exclude_none: bool = True) -> dict[str, Any]:
         """Export trajectory to a dictionary suitable for JSON serialization.
