@@ -101,12 +101,18 @@ async def test_log_context_streams_phase_output_to_callback(
     trial._log_callbacks = []
     trial.add_log_callback(capture)
 
-    with trial._log_context("agent", env, step_name="step-one"):
+    with trial._log_context("agent", env, step_name="step-one", seat_name="maya"):
         await env.exec("agent output")
     # The scope is exited, so later output is no longer streamed.
     await env.exec("after")
+    with trial._log_context("agent", env):
+        await env.exec("default output")
 
     assert [
-        (entry.phase, entry.stream, entry.text, entry.step_name) for entry in entries
-    ] == [("agent", "stdout", "agent output\n", "step-one")]
+        (entry.phase, entry.stream, entry.text, entry.step_name, entry.seat_name)
+        for entry in entries
+    ] == [
+        ("agent", "stdout", "agent output\n", "step-one", "maya"),
+        ("agent", "stdout", "default output\n", None, None),
+    ]
     assert entries[0].trial_id == trial.id

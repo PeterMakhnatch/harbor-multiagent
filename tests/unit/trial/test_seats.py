@@ -80,6 +80,9 @@ class ScriptedAgent(BaseAgent):
     async def setup(self, environment: BaseEnvironment) -> None:
         assert isinstance(environment, SeatEnvironment)
         note("setup", environment.service)
+        callback = environment._output_callback()
+        if callback is not None:
+            await callback("setup\n", "stdout")
         if self.fail == "setup":
             await asyncio.Event().wait()
 
@@ -90,6 +93,9 @@ class ScriptedAgent(BaseAgent):
         seat = environment.service
         note("run", seat, instruction)
         self.logger.info("working")
+        callback = environment._output_callback()
+        if callback is not None:
+            await callback("run\n", "stdout")
         await environment.exec(f"echo {seat} is working")
         for key, value in self.extra_env.items():
             (self.logs_dir / "log.txt").write_text(f"{key}={value}\n")
@@ -1004,8 +1010,17 @@ async def test_each_seat_logs_under_its_own_name(tmp_path: Path):
             verifier=VerifierConfig(disable=True),
         )
     )
+    entries = []
+
+    async def capture(entry):
+        entries.append(entry)
+
+    trial.add_log_callback(capture)
     await trial.run()
 
+    assert {(entry.phase, entry.seat_name) for entry in entries} == {
+        (phase, seat.name) for seat in trial.seats for phase in ("agent_setup", "agent")
+    }
     for seat in trial.seats:
         assert seat.agent.logger.name.startswith(
             f"{trial.logger.name}.seats.{seat.name}."

@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
 
-from harbor.models.trial.result import TrialResult
+from harbor.models.trial.result import AgentInfo, TrialResult
 
 Rewards = dict[str, float | int]
 TrialRewardsMap = dict[str, Rewards | None]
@@ -126,39 +126,44 @@ class JobStats(BaseModel):
             self.n_cancelled_trials = n_cancelled_trials
         self.n_retries = n_retries
 
+    def _evals_keys_for_trial(self, trial_result: TrialResult) -> list[str]:
+        seats = trial_result.seat_results or []
+        infos: list[AgentInfo] = [s.agent_info for s in seats if s.agent_info]
+        if not seats or len(infos) < len(seats):
+            infos.insert(0, trial_result.agent_info)
+        source = trial_result.source or "adhoc"
+        keys = (
+            self.format_agent_evals_key(
+                info.name, info.model_info.name if info.model_info else None, source
+            )
+            for info in infos
+        )
+        return list(dict.fromkeys(keys))
+
     def increment(self, trial_result: TrialResult) -> None:
         self.n_completed_trials += 1
-
-        agent_name = trial_result.agent_info.name
-        model_name = (
-            trial_result.agent_info.model_info.name
-            if trial_result.agent_info.model_info
-            else None
-        )
-        dataset_name = trial_result.source or "adhoc"
-
-        evals_key = self.format_agent_evals_key(agent_name, model_name, dataset_name)
-        eval_stats = self.evals.setdefault(evals_key, AgentDatasetStats())
-
-        if (
-            trial_result.reward_valid
-            and trial_result.verifier_result is not None
-            and trial_result.verifier_result.rewards is not None
-        ):
-            eval_stats.n_trials += 1
-            for key, value in trial_result.verifier_result.rewards.items():
-                reward_stats = eval_stats.reward_stats.setdefault(key, {})
-                reward_stats.setdefault(value, []).append(trial_result.trial_name)
 
         exception_types = {
             error.exception_type for error in trial_result.recorded_exceptions()
         }
-        for exception_type in sorted(exception_types):
-            eval_stats.exception_stats.setdefault(exception_type, []).append(
-                trial_result.trial_name
-            )
+        for evals_key in self._evals_keys_for_trial(trial_result):
+            eval_stats = self.evals.setdefault(evals_key, AgentDatasetStats())
+            if (
+                trial_result.reward_valid
+                and trial_result.verifier_result is not None
+                and trial_result.verifier_result.rewards is not None
+            ):
+                eval_stats.n_trials += 1
+                for key, value in trial_result.verifier_result.rewards.items():
+                    reward_stats = eval_stats.reward_stats.setdefault(key, {})
+                    reward_stats.setdefault(value, []).append(trial_result.trial_name)
+            for exception_type in sorted(exception_types):
+                eval_stats.exception_stats.setdefault(exception_type, []).append(
+                    trial_result.trial_name
+                )
+            if exception_types:
+                eval_stats.n_errors += 1
         if exception_types:
-            eval_stats.n_errors += 1
             self.n_errored_trials += 1
             if "CancelledError" in exception_types:
                 self.n_cancelled_trials += 1
@@ -176,37 +181,32 @@ class JobStats(BaseModel):
     def remove_trial(self, trial_result: TrialResult) -> None:
         """Remove a trial's contributions from stats."""
         self.n_completed_trials -= 1
-
-        agent_name = trial_result.agent_info.name
-        model_name = (
-            trial_result.agent_info.model_info.name
-            if trial_result.agent_info.model_info
-            else None
-        )
-        dataset_name = trial_result.source or "adhoc"
-        evals_key = self.format_agent_evals_key(agent_name, model_name, dataset_name)
-        eval_stats = self.evals.setdefault(evals_key, AgentDatasetStats())
-
-        if (
-            trial_result.reward_valid
-            and trial_result.verifier_result is not None
-            and trial_result.verifier_result.rewards is not None
-        ):
-            eval_stats.n_trials -= 1
-            for key, value in trial_result.verifier_result.rewards.items():
-                trial_list = eval_stats.reward_stats.get(key, {}).get(value, [])
-                if trial_result.trial_name in trial_list:
-                    trial_list.remove(trial_result.trial_name)
+        if self.n_completed_trials <= 0:
+            self.n_input_tokens = self.n_cache_tokens = self.n_output_tokens = None
+            self.cost_usd = None
 
         exception_types = {
             error.exception_type for error in trial_result.recorded_exceptions()
         }
-        for exception_type in exception_types:
-            trial_list = eval_stats.exception_stats.get(exception_type, [])
-            if trial_result.trial_name in trial_list:
-                trial_list.remove(trial_result.trial_name)
+        for evals_key in self._evals_keys_for_trial(trial_result):
+            eval_stats = self.evals.setdefault(evals_key, AgentDatasetStats())
+            if (
+                trial_result.reward_valid
+                and trial_result.verifier_result is not None
+                and trial_result.verifier_result.rewards is not None
+            ):
+                eval_stats.n_trials -= 1
+                for key, value in trial_result.verifier_result.rewards.items():
+                    trial_list = eval_stats.reward_stats.get(key, {}).get(value, [])
+                    if trial_result.trial_name in trial_list:
+                        trial_list.remove(trial_result.trial_name)
+            for exception_type in exception_types:
+                trial_list = eval_stats.exception_stats.get(exception_type, [])
+                if trial_result.trial_name in trial_list:
+                    trial_list.remove(trial_result.trial_name)
+            if exception_types:
+                eval_stats.n_errors -= 1
         if exception_types:
-            eval_stats.n_errors -= 1
             self.n_errored_trials -= 1
             if "CancelledError" in exception_types:
                 self.n_cancelled_trials -= 1
