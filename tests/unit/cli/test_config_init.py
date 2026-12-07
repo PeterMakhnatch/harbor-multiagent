@@ -352,3 +352,197 @@ def test_legacy_full_flag_does_not_change_config(tmp_path, command):
     assert yaml.safe_load(outputs[0].read_text()) == yaml.safe_load(
         outputs[1].read_text()
     )
+
+
+@pytest.mark.parametrize("command", ["job", "trial"])
+def test_unknown_format_is_rejected(tmp_path, command):
+    output = tmp_path / "config.yaml"
+    args = [command, "init", str(output), "--format", "toml"]
+    if command == "trial":
+        args.extend(["-p", "path/to/task"])
+    result = runner.invoke(app, args, env={"COLUMNS": "240"})
+    assert result.exit_code == 2
+    assert "--format" in result.output
+    assert "choose yaml, yml, or json" in result.output
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("fmt", ["YAML", "YmL", "JsOn"])
+def test_format_is_case_insensitive(tmp_path, fmt):
+    output = tmp_path / f"config-{fmt}.conf"
+    _run(
+        "job",
+        "init",
+        str(output),
+        "-n",
+        "8",
+        "--format",
+        fmt,
+    )
+    text = output.read_text()
+    if fmt.lower() == "json":
+        data = json.loads(text)
+    else:
+        assert not text.lstrip().startswith("{")
+        data = yaml.safe_load(text)
+    assert data["n_concurrent_trials"] == 8
+
+
+@pytest.mark.parametrize(
+    ("suffix", "fmt", "expected"),
+    [
+        (".json", "YAML", "json"),
+        (".yaml", "JSON", "yaml"),
+        (".yml", "JSON", "yaml"),
+        (".JSON", "yaml", "json"),
+        (".conf", "JsOn", "json"),
+    ],
+)
+def test_suffix_and_format_interaction(tmp_path, suffix, fmt, expected):
+    output = tmp_path / f"config{suffix}"
+    _run("job", "init", str(output), "-n", "8", "--format", fmt)
+    text = output.read_text()
+    if expected == "json":
+        data = json.loads(text)
+    else:
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(text)
+        data = yaml.safe_load(text)
+    assert data["n_concurrent_trials"] == 8
+
+
+@pytest.mark.parametrize(
+    "agent",
+    [
+        "../../etc/passwd",
+        r"..\\..\\outside",
+        "bad\x00name\nwith\x1bcontrols\x7f\u0085",
+        "/absolute/path",
+    ],
+)
+def test_default_name_sanitizes_hostile_agent_names(agent):
+    from harbor.cli.config_init import _default_name
+
+    output = _default_name(agent, stem="job", fmt="yaml")
+    assert output.parent == Path(".")
+    assert output.name.startswith("job-")
+    assert output.name.endswith(".yaml")
+    assert "/" not in output.name
+    assert "\\" not in output.name
+    assert ".." not in output.name
+    assert all(ord(char) >= 32 and not 127 <= ord(char) <= 159 for char in output.name)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_directory_output_is_rejected(tmp_path, force):
+    output = tmp_path / "config.yaml"
+    output.mkdir()
+    args = ["job", "init", str(output)]
+    if force:
+        args.append("--force")
+    result = runner.invoke(app, args, env={"COLUMNS": "240"})
+    assert result.exit_code == 2
+    assert "is a directory" in result.output
+    assert list(output.iterdir()) == []
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_output_symlink_is_rejected_without_touching_target(tmp_path, force):
+    target = tmp_path / "target.yaml"
+    target.write_text("original\n")
+    output = tmp_path / "config.yaml"
+    output.symlink_to(target)
+    args = ["job", "init", str(output)]
+    if force:
+        args.append("--force")
+    result = runner.invoke(app, args, env={"COLUMNS": "240"})
+    assert result.exit_code == 2
+    assert "is a symlink" in result.output
+    assert output.is_symlink()
+    assert target.read_text() == "original\n"
+    assert set(tmp_path.iterdir()) == {target, output}
+
+
+def test_explicit_parent_symlink_is_rejected(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(outside, target_is_directory=True)
+    output = linked / "nested" / "config.yaml"
+    result = runner.invoke(app, ["job", "init", str(output), "--force"])
+    assert result.exit_code == 2
+    assert "symlinked parent" in result.output
+    assert list(outside.iterdir()) == []
+
+
+def test_default_configs_symlink_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "configs").symlink_to(outside, target_is_directory=True)
+    result = runner.invoke(app, ["job", "init", "--force"], env={"COLUMNS": "240"})
+    assert result.exit_code == 2
+    assert "symlinked parent" in result.output
+    assert list(outside.iterdir()) == []
+
+
+def test_explicit_parent_traversal_is_rejected(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    output = root / "nested" / ".." / "config.yaml"
+    result = runner.invoke(app, ["job", "init", str(output), "--force"])
+    assert result.exit_code == 2
+    assert "parent traversal" in result.output
+    assert list(root.iterdir()) == []
+
+
+def test_no_force_message_is_unchanged(tmp_path):
+    output = tmp_path / "config.yaml"
+    output.write_text("original\n")
+    result = runner.invoke(app, ["job", "init", str(output)], env={"COLUMNS": "240"})
+    assert result.exit_code == 2
+    assert f"{output} exists. Pass --force to overwrite." in result.output
+    assert output.read_text() == "original\n"
+
+
+def test_force_atomically_replaces_output_without_temporaries(tmp_path, monkeypatch):
+    from harbor.cli import config_init
+
+    output = tmp_path / "config.yaml"
+    real_replace = config_init.os.replace
+    replacements = []
+
+    def checked_replace(source, destination):
+        source, destination = Path(source), Path(destination)
+        assert source.parent == output.parent
+        assert source != output
+        assert source.exists()
+        assert destination == output
+        replacements.append(source)
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(config_init.os, "replace", checked_replace)
+    for attempts in (2, 3):
+        _run("job", "init", str(output), "-k", str(attempts), "--force")
+    assert yaml.safe_load(output.read_text())["n_attempts"] == 3
+    assert len(replacements) == 2
+    assert len(set(replacements)) == 2
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_failed_atomic_replace_preserves_output_and_removes_temporary(
+    tmp_path, monkeypatch
+):
+    from harbor.cli import config_init
+
+    output = tmp_path / "config.yaml"
+    _run("job", "init", str(output), "-k", "2")
+
+    def fail_replace(_source, _destination):
+        raise OSError("injected replace failure")
+
+    monkeypatch.setattr(config_init.os, "replace", fail_replace)
+    result = runner.invoke(app, ["job", "init", str(output), "-k", "3", "--force"])
+    assert result.exit_code != 0
+    assert yaml.safe_load(output.read_text())["n_attempts"] == 2
+    assert list(tmp_path.iterdir()) == [output]
