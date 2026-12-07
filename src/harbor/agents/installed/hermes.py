@@ -1,4 +1,5 @@
 import json
+import os
 import shlex
 from dataclasses import replace
 import uuid
@@ -91,6 +92,53 @@ def _hermes_provider(
             else "openai"
         )
     return provider
+
+
+def _nonneg_int(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _extract_text_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            text
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(text := part.get("text"), str)
+        )
+    return str(content) if content else ""
+
+
+def _extract_tool_calls(raw_tool_calls: Any) -> list[ToolCall]:
+    calls: list[ToolCall] = []
+    if not isinstance(raw_tool_calls, list):
+        return calls
+    for tc in raw_tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        func = tc.get("function")
+        if not isinstance(func, dict):
+            func = {}
+        args = func.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except (json.JSONDecodeError, RecursionError):
+                pass
+        call_id, name = tc.get("id"), func.get("name")
+        calls.append(
+            ToolCall(
+                tool_call_id=call_id
+                if isinstance(call_id, str)
+                else str(uuid.uuid4())[:8],
+                function_name=name if isinstance(name, str) else "unknown",
+                arguments=args if isinstance(args, dict) else {"raw": args},
+            )
+        )
+    return calls
 
 
 class HermesOptions(InstalledAgentOptions):
@@ -428,12 +476,13 @@ class Hermes(BaseInstalledAgent):
                 continue
             try:
                 parsed = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 continue
             # Session export format: single object with a messages array
             if isinstance(parsed, dict) and "messages" in parsed:
-                messages.extend(parsed["messages"])
-            else:
+                if isinstance(items := parsed["messages"], list):
+                    messages.extend(m for m in items if isinstance(m, dict))
+            elif isinstance(parsed, dict):
                 messages.append(parsed)
 
         if not messages:
@@ -450,62 +499,32 @@ class Hermes(BaseInstalledAgent):
             role = msg.get("role", "")
 
             if role == "user":
-                content = msg.get("content", "")
-                if isinstance(content, list):
-                    content = " ".join(
-                        p.get("text", "") for p in content if p.get("type") == "text"
-                    )
+                content = _extract_text_content(msg.get("content"))
                 if content:
-                    steps.append(
-                        Step(step_id=step_id, source="user", message=str(content))
-                    )
+                    steps.append(Step(step_id=step_id, source="user", message=content))
                     step_id += 1
 
             elif role == "assistant":
-                content = msg.get("content", "")
-                if isinstance(content, list):
-                    content = " ".join(
-                        p.get("text", "") for p in content if p.get("type") == "text"
-                    )
-                content = str(content) if content else ""
-
-                raw_tool_calls = msg.get("tool_calls")
-                if raw_tool_calls:
-                    tool_calls: list[ToolCall] = []
-                    for tc in raw_tool_calls:
-                        func = tc.get("function", {})
-                        args = func.get("arguments", "")
-                        if isinstance(args, str):
-                            try:
-                                args = json.loads(args)
-                            except json.JSONDecodeError:
-                                args = {"raw": args}
-                        tool_calls.append(
-                            ToolCall(
-                                tool_call_id=tc.get("id", str(uuid.uuid4())[:8]),
-                                function_name=func.get("name", "unknown"),
-                                arguments=args,
-                            )
-                        )
-
+                content = _extract_text_content(msg.get("content"))
+                tool_calls = _extract_tool_calls(msg.get("tool_calls"))
+                if tool_calls:
                     # Collect subsequent tool response messages
                     obs_results: list[ObservationResult] = []
                     while (
-                        i + 1 < len(messages) and messages[i + 1].get("role") == "tool"
+                        i + 1 < len(messages)
+                        and isinstance(messages[i + 1], dict)
+                        and messages[i + 1].get("role") == "tool"
                     ):
                         i += 1
                         tool_msg = messages[i]
-                        tool_content = tool_msg.get("content", "")
-                        if isinstance(tool_content, list):
-                            tool_content = " ".join(
-                                p.get("text", "")
-                                for p in tool_content
-                                if p.get("type") == "text"
-                            )
+                        call_id = tool_msg.get("tool_call_id")
                         obs_results.append(
                             ObservationResult(
-                                source_call_id=tool_msg.get("tool_call_id"),
-                                content=str(tool_content) if tool_content else None,
+                                source_call_id=call_id
+                                if isinstance(call_id, str)
+                                else None,
+                                content=_extract_text_content(tool_msg.get("content"))
+                                or None,
                             )
                         )
 
@@ -525,10 +544,14 @@ class Hermes(BaseInstalledAgent):
                     step_id += 1
 
                 # Extract token usage if present
-                usage = msg.get("usage", {})
-                if usage:
-                    prompt_token_values.append(usage.get("prompt_tokens", 0))
-                    completion_token_values.append(usage.get("completion_tokens", 0))
+                usage = msg.get("usage")
+                if isinstance(usage, dict):
+                    if (prompt := _nonneg_int(usage.get("prompt_tokens"))) is not None:
+                        prompt_token_values.append(prompt)
+                    if (
+                        output := _nonneg_int(usage.get("completion_tokens"))
+                    ) is not None:
+                        completion_token_values.append(output)
 
             i += 1
 
@@ -561,7 +584,7 @@ class Hermes(BaseInstalledAgent):
         for line in export_output.splitlines():
             try:
                 record = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 continue
             if isinstance(record, dict) and isinstance(record.get("id"), str):
                 return record["id"]
@@ -571,14 +594,34 @@ class Hermes(BaseInstalledAgent):
     # Post-run context population
     # ------------------------------------------------------------------
 
+    def _contained_file(self, path: Path) -> Path | None:
+        try:
+            target = path.resolve(strict=True)
+            if target.is_relative_to(self.logs_dir.resolve()) and target.is_file():
+                return target
+        except (OSError, RuntimeError):
+            pass
+        return None
+
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        session_path = self.logs_dir / "hermes-session.jsonl"
-        if not session_path.exists():
+        atif_path = self.logs_dir / "trajectory.json"
+        try:
+            if atif_path.is_symlink() or atif_path.is_file():
+                atif_path.unlink()
+        except OSError as e:
+            self.logger.debug(f"Error removing stale ATIF trajectory: {e}")
+
+        session_path = self._contained_file(self.logs_dir / "hermes-session.jsonl")
+        if session_path is None:
             return
 
         session_id = str(uuid.uuid4())
-        jsonl_text = session_path.read_text()
+        try:
+            jsonl_text = session_path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, UnicodeError) as e:
+            self.logger.debug(f"Error reading Hermes session: {e}")
+            return
         native_session_id = self._extract_native_session_id(jsonl_text)
 
         try:
@@ -589,8 +632,6 @@ class Hermes(BaseInstalledAgent):
 
         if trajectory:
             try:
-                atif_path = self.logs_dir / "trajectory.json"
-                atif_path.write_text(json.dumps(trajectory.to_json_dict(), indent=2))
                 if trajectory.final_metrics:
                     prompt_tokens = trajectory.final_metrics.total_prompt_tokens or 0
                     completion_tokens = (
@@ -618,7 +659,13 @@ class Hermes(BaseInstalledAgent):
                         prompt_tokens,
                         completion_tokens,
                     )
-            except Exception as e:
+                flags = (
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                )
+                fd = os.open(atif_path, flags, 0o644)
+                with os.fdopen(fd, "w", encoding="utf-8") as output:
+                    json.dump(trajectory.to_json_dict(), output, indent=2)
+            except OSError as e:
                 self.logger.debug(f"Error writing ATIF trajectory: {e}")
 
     # ------------------------------------------------------------------
