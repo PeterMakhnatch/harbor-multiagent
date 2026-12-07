@@ -16,8 +16,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _run(command: str) -> None:
-    subprocess.run(["bash", "-c", command], check=True)
+def _run(command: str, cwd: Path | None = None) -> None:
+    subprocess.run(["bash", "-c", command], check=True, cwd=cwd)
 
 
 @pytest.mark.unit
@@ -137,6 +137,81 @@ def test_pinned_wrapper_replaces_stale_symlink_without_overwriting_its_target(
     assert not destination.is_symlink()
     assert stale_target.read_text() == "// stale\n"
     assert result.stdout.strip() == f"interp:{target} hello"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        pytest.param("single'quote", id="single-quote"),
+        pytest.param('double"quote', id="double-quote"),
+        pytest.param("dollar-$HOME", id="dollar"),
+        pytest.param("backtick-`touch injected-backtick`", id="backtick"),
+        pytest.param("space path", id="space"),
+        pytest.param(r"back\slash", id="backslash"),
+        pytest.param("semi;touch injected-semicolon", id="semicolon"),
+        pytest.param(
+            "substitution-$(touch injected-substitution)", id="command-substitution"
+        ),
+    ],
+)
+def test_pinned_wrapper_treats_hostile_paths_and_arguments_literally(
+    tmp_path: Path, fragment: str
+) -> None:
+    interpreter = tmp_path / f"node-{fragment}"
+    interpreter.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+    interpreter.chmod(0o755)
+    target = tmp_path / f"target-{fragment}.js"
+    target.write_text("// entry\n")
+    destination = tmp_path / f"wrapper-{fragment}"
+
+    _run(
+        pinned_bin_wrapper_command(str(interpreter), str(target), str(destination)),
+        cwd=tmp_path,
+    )
+    arguments = [
+        "prompt",
+        "hello world",
+        r"back\slash argument",
+        "$(touch injected-argument-substitution)",
+        "`touch injected-argument-backtick`",
+    ]
+    result = subprocess.run(
+        [str(destination), *arguments],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+
+    assert result.stdout.splitlines() == [str(target), *arguments]
+    assert list(tmp_path.glob("injected-*")) == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("argument", ["interpreter", "target", "dest"])
+@pytest.mark.parametrize("bad_char", ["\x00", "\r", "\n"], ids=["nul", "cr", "lf"])
+def test_pinned_wrapper_rejects_invalid_path_characters(
+    argument: str, bad_char: str
+) -> None:
+    values = {"interpreter": "node", "target": "target.js", "dest": "wrapper"}
+    values[argument] = f"bad{bad_char}path"
+
+    with pytest.raises(ValueError, match=argument):
+        pinned_bin_wrapper_command(**values)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("argument", ["source", "dest"])
+@pytest.mark.parametrize("bad_char", ["\x00", "\r", "\n"], ids=["nul", "cr", "lf"])
+def test_safe_symlink_rejects_invalid_path_characters(
+    argument: str, bad_char: str
+) -> None:
+    values = {"source": "node", "dest": "wrapper"}
+    values[argument] = f"bad{bad_char}path"
+
+    with pytest.raises(ValueError, match=argument):
+        safe_bin_symlink_command(**values)
 
 
 def _node_bootstrap_marker(tmp_path: Path, version: str | None) -> Path:
