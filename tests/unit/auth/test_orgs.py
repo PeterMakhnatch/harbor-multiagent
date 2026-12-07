@@ -3,6 +3,7 @@
 import httpx
 import pytest
 
+from harbor.auth.errors import AuthenticationError
 from harbor.auth.orgs import Organization, list_organizations
 from harbor_client.validation import ContractError
 from tests.unit.api_fixtures import API_FIXTURE_ID
@@ -58,9 +59,23 @@ async def test_lists_sorted_memberships_and_retains_dates(monkeypatch, patch_tra
     assert requests[0].headers["authorization"] == "Bearer test-key"
 
 
+@pytest.mark.parametrize("field", ["name", "role"])
+@pytest.mark.parametrize("value", ["bad\x00", "bad\n", "bad\x1f", "bad\x7f", " ", 1])
+def test_organization_rejects_invalid_auth_fields(field, value):
+    fields = {"name": "alpha", "role": "member", field: value}
+    with pytest.raises(AuthenticationError, match=f"Organization {field}"):
+        Organization(**fields)
+
+
+def test_organization_preserves_valid_name():
+    name = "Mixed_Case-É"
+    assert Organization(name=name, role="member").name == name
+
+
 @pytest.mark.asyncio
-async def test_membership_wire_contract_rejects_unknown_roles(
-    monkeypatch, patch_transport
+@pytest.mark.parametrize("name", ["bad\x00", "bad\n", "bad\x1f", "bad\x7f", " "])
+async def test_membership_rejects_invalid_organization_name(
+    monkeypatch, patch_transport, name
 ):
     monkeypatch.setattr(
         "harbor.api.client.resolve_api_key", lambda: ("test-key", "file")
@@ -69,7 +84,29 @@ async def test_membership_wire_contract_rejects_unknown_roles(
         lambda request: httpx.Response(
             200,
             json={
-                "items": [_membership("bad", role="invalid")],
+                "items": [_membership(name)],
+                "next_cursor": None,
+                "prev_cursor": None,
+            },
+        )
+    )
+    with pytest.raises(AuthenticationError, match="Organization name"):
+        await list_organizations()
+
+
+@pytest.mark.parametrize("role", ["invalid", "member\n", "owner\x7f"])
+@pytest.mark.asyncio
+async def test_membership_wire_contract_rejects_unknown_roles(
+    monkeypatch, patch_transport, role
+):
+    monkeypatch.setattr(
+        "harbor.api.client.resolve_api_key", lambda: ("test-key", "file")
+    )
+    patch_transport(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "items": [_membership("bad", role=role)],
                 "next_cursor": None,
                 "prev_cursor": None,
             },
