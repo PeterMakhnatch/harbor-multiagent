@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from jinja2 import Template
+from jinja2.exceptions import TemplateError
 from pydantic import BaseModel
 
 
@@ -47,7 +48,62 @@ class Colors:
     END = "\033[0m"
 
 
-_ADAPTER_ID_PATTERN = r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+_ADAPTER_ID_PATTERN = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+_MAX_BENCHMARK_NAME_LENGTH = 200
+_MAX_ADAPTER_ID_LENGTH = 64
+_MAX_INPUT_LENGTH = 4096
+_MAX_CONFIG_BYTES = 64 * 1024
+_MAX_TEMPLATE_BYTES = 1024 * 1024
+
+
+def _has_control_characters(value: str) -> bool:
+    return any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)
+
+
+def _validate_benchmark_name(name: str) -> None:
+    if not name.strip():
+        raise ValueError("Benchmark name must not be blank")
+    if len(name) > _MAX_BENCHMARK_NAME_LENGTH:
+        raise ValueError(
+            f"Benchmark name must be at most {_MAX_BENCHMARK_NAME_LENGTH} characters"
+        )
+    if _has_control_characters(name):
+        raise ValueError("Benchmark name must not contain control characters")
+
+
+def _is_valid_adapter_id(adapter_id: str) -> bool:
+    return (
+        len(adapter_id) <= _MAX_ADAPTER_ID_LENGTH
+        and re.fullmatch(_ADAPTER_ID_PATTERN, adapter_id) is not None
+    )
+
+
+def _validate_adapter_id(adapter_id: str) -> None:
+    if not _is_valid_adapter_id(adapter_id):
+        raise ValueError(
+            "Adapter ID must be 1-64 lowercase letters/digits with optional dashes "
+            "and must not start/end with a dash"
+        )
+
+
+def _read_text_bounded(path: Path, max_bytes: int, description: str) -> str:
+    try:
+        with path.open("rb") as file:
+            data = file.read(max_bytes + 1)
+    except OSError as error:
+        raise ValueError(f"Could not read {description}: {path}") from error
+    if len(data) > max_bytes:
+        raise ValueError(f"{description} exceeds the {max_bytes}-byte limit: {path}")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{description} is not valid UTF-8: {path}") from error
+
+
+def _safe_terminal_text(text: str) -> str:
+    return "".join(
+        char for char in text if char in "\n\t" or not _has_control_characters(char)
+    )
 
 
 def _to_adapter_id_from_vanilla(benchmark_name: str) -> str:
@@ -89,6 +145,7 @@ class AdapterWizard:
 
         if not self._adapters_dir.exists():
             self._adapters_dir.mkdir(parents=True, exist_ok=True)
+        self._adapters_dir = self._adapters_dir.resolve()
 
         self._wizard_config = WizardConfig()
         # Reuse the same config path as the task wizard, if present
@@ -96,10 +153,13 @@ class AdapterWizard:
         if config_path.exists():
             try:
                 self._wizard_config = WizardConfig.model_validate_json(
-                    config_path.read_text()
+                    _read_text_bounded(config_path, _MAX_CONFIG_BYTES, "Wizard config")
                 )
             except Exception as e:
-                print(f"Warning: Could not load wizard config: {e}")
+                self._print_with_color(
+                    f"Warning: Could not load wizard config: {e}",
+                    color=Colors.YELLOW,
+                )
                 # Ignore config errors and use defaults
                 self._wizard_config = WizardConfig()
 
@@ -148,6 +208,11 @@ class AdapterWizard:
         ]
 
     def run(self) -> None:
+        if self._name is not None:
+            _validate_benchmark_name(self._name)
+        if self._adapter_id is not None:
+            _validate_adapter_id(self._adapter_id)
+
         # Check if all required params are provided via CLI (non-interactive mode)
         all_required_provided = self._name is not None and self._adapter_id is not None
 
@@ -176,18 +241,28 @@ class AdapterWizard:
             if prop_value is not None:
                 continue
 
-            func(color)
+            try:
+                func(color)
+            except (OSError, TemplateError, ValueError) as error:
+                if stage != AdapterWizardStage.CREATE_FILES:
+                    raise
+                self._print_with_color(
+                    f"Could not create adapter: {error}", color=Colors.RED
+                )
+                raise SystemExit(1) from error
             print()
 
-    def _color(self, text: str, color: str) -> str:
-        return f"{color}{text}{Colors.END}"
-
     def _print_with_color(self, *args, color: str, **kwargs) -> None:
-        colored_args = [f"{color}{arg}{Colors.END}" for arg in args]
+        colored_args = [
+            f"{color}{_safe_terminal_text(str(arg))}{Colors.END}" for arg in args
+        ]
         print(*colored_args, **kwargs)
 
     def _input_with_color(self, text: str, color: str) -> str:
-        return input(f"{color}{text}{Colors.END}")
+        value = input(f"{color}{_safe_terminal_text(text)}{Colors.END}")
+        if len(value) > _MAX_INPUT_LENGTH:
+            raise ValueError(f"Input must be at most {_MAX_INPUT_LENGTH} characters")
+        return value
 
     def _show_welcome(self, color: str) -> None:
         self._print_with_color(
@@ -258,7 +333,7 @@ class AdapterWizard:
             color=Colors.CYAN,
             end="\n\n",
         )
-        input(self._color("Press Enter to continue...", Colors.YELLOW))
+        self._input_with_color("Press Enter to continue...", Colors.YELLOW)
         print()
 
         # Components
@@ -279,7 +354,7 @@ class AdapterWizard:
             sep="\n",
             end="\n\n",
         )
-        input(self._color("Press Enter to continue...", Colors.YELLOW))
+        self._input_with_color("Press Enter to continue...", Colors.YELLOW)
         print()
 
         # What are adapters
@@ -292,7 +367,7 @@ class AdapterWizard:
             sep="",
             end="\n\n",
         )
-        input(self._color("Press Enter to continue...", Colors.YELLOW))
+        self._input_with_color("Press Enter to continue...", Colors.YELLOW)
         print()
 
         # Community
@@ -308,8 +383,10 @@ class AdapterWizard:
                 "Vanilla benchmark name (e.g., SWE-bench, MLEBench, QuixBugs): ",
                 color,
             ).strip()
-            if not entered:
-                self._print_with_color("Benchmark name is required.", color=Colors.RED)
+            try:
+                _validate_benchmark_name(entered)
+            except ValueError as error:
+                self._print_with_color(str(error), color=Colors.RED)
                 continue
             self._name = entered
 
@@ -327,16 +404,12 @@ class AdapterWizard:
             ).strip()
             self._adapter_id = derived if not use_default else use_default
 
-        while self._adapter_id is None or not re.match(
-            _ADAPTER_ID_PATTERN, self._adapter_id
-        ):
-            if self._adapter_id is not None and not re.match(
-                _ADAPTER_ID_PATTERN, self._adapter_id
-            ):
+        while self._adapter_id is None or not _is_valid_adapter_id(self._adapter_id):
+            if self._adapter_id is not None:
                 self._print_with_color(
                     (
-                        "Adapter ID must be lowercase letters/digits with optional dashes "
-                        "and not start/end with a dash."
+                        "Adapter ID must be 1-64 lowercase letters/digits with optional "
+                        "dashes and not start/end with a dash."
                     ),
                     color=Colors.RED,
                 )
@@ -372,6 +445,8 @@ class AdapterWizard:
     def _create_files(self, color: str) -> None:
         if self._name is None or self._adapter_id is None:
             raise ValueError("Missing required fields to create adapter files")
+        _validate_benchmark_name(self._name)
+        _validate_adapter_id(self._adapter_id)
 
         cli_dir = Path(__file__).parent
         template_adapter_dir = cli_dir / "template-adapter"
@@ -381,6 +456,16 @@ class AdapterWizard:
             )
 
         target_dir = self._adapters_dir / self._adapter_id
+        if target_dir.is_symlink():
+            raise ValueError("Adapter directory must not be a symbolic link")
+        resolved_target = target_dir.resolve(strict=False)
+        if (
+            target_dir.parent != self._adapters_dir
+            or resolved_target.parent != self._adapters_dir
+        ):
+            raise ValueError(
+                "Adapter directory must be a direct child of adapters root"
+            )
         if target_dir.exists():
             self._print_with_color(
                 f"Adapter directory already exists: {target_dir.resolve()}",
@@ -439,7 +524,9 @@ class AdapterWizard:
         ):
             src_file = template_adapter_dir / filename
             if src_file.exists():
-                raw = src_file.read_text()
+                raw = _read_text_bounded(
+                    src_file, _MAX_TEMPLATE_BYTES, f"Template {src_file.name}"
+                )
                 rendered = Template(raw).render(**jinja_context)
                 (target_dir / filename).write_text(rendered)
 
@@ -451,7 +538,9 @@ class AdapterWizard:
         for filename in ("adapter.py", "main.py"):
             src_file = template_adapter_dir / f"{filename}.tmpl"
             if src_file.exists():
-                rendered = src_file.read_text()
+                rendered = _read_text_bounded(
+                    src_file, _MAX_TEMPLATE_BYTES, f"Template {src_file.name}"
+                )
                 for sentinel, value in py_substitutions.items():
                     rendered = rendered.replace(sentinel, value)
                 (src_pkg_dir / filename).write_text(rendered)
@@ -459,24 +548,39 @@ class AdapterWizard:
         # Copy task-template/ directory into src/<pkg_name>/task-template/
         task_template_src = template_adapter_dir / "task-template"
         if task_template_src.exists():
+            for source_file in task_template_src.rglob("*"):
+                if source_file.is_file():
+                    _read_text_bounded(
+                        source_file, _MAX_TEMPLATE_BYTES, "Task template file"
+                    )
             task_template_dst = src_pkg_dir / "task-template"
             shutil.copytree(task_template_src, task_template_dst, dirs_exist_ok=True)
             task_toml = task_template_dst / "task.toml"
             if task_toml.exists():
                 task_toml.write_text(
-                    Template(task_toml.read_text()).render(**jinja_context)
+                    Template(
+                        _read_text_bounded(
+                            task_toml, _MAX_TEMPLATE_BYTES, "Template task.toml"
+                        )
+                    ).render(**jinja_context)
                 )
 
         # Emit a YAML job config at <target_dir>/<adapter_id>-oracle.yaml.
         yaml_tmpl = template_adapter_dir / "adapter-oracle.yaml.tmpl"
         if yaml_tmpl.exists():
-            rendered_yaml = Template(yaml_tmpl.read_text()).render(**jinja_context)
+            rendered_yaml = Template(
+                _read_text_bounded(
+                    yaml_tmpl, _MAX_TEMPLATE_BYTES, "Template adapter-oracle.yaml.tmpl"
+                )
+            ).render(**jinja_context)
             (target_dir / f"run_{adapter_id}.yaml").write_text(rendered_yaml)
 
         # Rename the project to harbor-<id>-adapter and point the console script at <pkg>.main:main
         pyproject = target_dir / "pyproject.toml"
         if pyproject.exists():
-            text = pyproject.read_text()
+            text = _read_text_bounded(
+                pyproject, _MAX_CONFIG_BYTES, "Generated pyproject.toml"
+            )
             standardized_name = f"harbor-{adapter_id}-adapter"
             default_name_line = f'name = "{adapter_id}"'
             fixed_name_line = f'name = "{standardized_name}"'
