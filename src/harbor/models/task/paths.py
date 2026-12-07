@@ -1,3 +1,6 @@
+import io
+import os
+import stat
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -9,6 +12,34 @@ from harbor.utils.scripts import discover_script
 
 if TYPE_CHECKING:
     from harbor.models.task.config import TaskOS
+
+
+_MAX_METADATA_BYTES = 4 * 1024 * 1024
+
+
+def read_task_metadata(path: Path) -> str:
+    def check_file(info: os.stat_result) -> None:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Task metadata must be a regular file: {path}")
+        if info.st_size > _MAX_METADATA_BYTES:
+            raise ValueError(f"Task metadata must not exceed 4 MiB: {path}")
+
+    check_file(path.stat())
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        check_file(info)
+        with open(fd, "rb", closefd=False) as file:
+            data = file.read(info.st_size + 1)
+    finally:
+        os.close(fd)
+    if len(data) > info.st_size:
+        raise ValueError(
+            f"Task metadata size changed while reading (4 MiB limit): {path}"
+        )
+    with io.TextIOWrapper(io.BytesIO(data)) as text:
+        return text.read()
 
 
 class TaskPaths:
@@ -59,7 +90,26 @@ class TaskPaths:
 
     def seat_instruction_path(self, seat: str) -> Path:
         """Path to a seat's instructions/<seat>.md file."""
-        return self.task_dir / "instructions" / f"{seat}.md"
+        if (
+            not seat.strip()
+            or seat in {".", ".."}
+            or any(separator in seat for separator in ("/", "\\", ":"))
+            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in seat)
+        ):
+            raise ValueError(
+                f"Invalid seat name {seat!r}: expected a single filename component"
+            )
+        instructions_dir = self.task_dir / "instructions"
+        resolved_dir = instructions_dir.resolve()
+        path = instructions_dir / f"{seat}.md"
+        resolved_path = path.resolve()
+        if (
+            not resolved_dir.is_relative_to(self.task_dir)
+            or not resolved_path.is_relative_to(resolved_dir)
+            or resolved_path == resolved_dir
+        ):
+            raise ValueError(f"Seat input paths must stay within instructions: {path}")
+        return path
 
     @property
     def trajectory_path(self) -> Path:
@@ -241,7 +291,10 @@ class TaskPaths:
     def has_configured_steps(self) -> bool:
         """True if task.toml declares a non-empty [[steps]] array."""
         try:
-            config = tomllib.loads(self.config_path.read_text())
-        except (OSError, tomllib.TOMLDecodeError):
+            path = self.config_path.resolve()
+            if not path.is_relative_to(self.task_dir):
+                return False
+            config = tomllib.loads(read_task_metadata(path))
+        except (OSError, ValueError, RuntimeError):
             return False
         return bool(config.get("steps"))

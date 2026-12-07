@@ -3,6 +3,7 @@ from pathlib import Path
 
 from pathspec import GitIgnoreSpec
 
+from harbor.models.task.paths import read_task_metadata
 from harbor.utils.file_selection import FileSelection, select_files
 from harbor.utils.path_safety import validate_input_tree
 
@@ -28,11 +29,14 @@ class TaskFileFilter:
             return self._ignore_specs[directory]
         ignore_path = directory / self.IGNORE_FILENAME
         validate_input_tree(ignore_path, self.task_dir)
-        if (
-            ignore_path.exists() or ignore_path.is_symlink()
-        ) and not ignore_path.is_file():
-            raise ValueError(f"Ignore rules must be a regular file: {ignore_path}")
-        patterns = ignore_path.read_text().splitlines() if ignore_path.exists() else []
+        try:
+            patterns = read_task_metadata(ignore_path).splitlines()
+        except (FileNotFoundError, NotADirectoryError):
+            if ignore_path.is_symlink():
+                raise ValueError(
+                    f"Ignore rules must be a regular file: {ignore_path}"
+                ) from None
+            patterns = []
         spec = GitIgnoreSpec.from_lines(patterns)
         self._ignore_specs[directory] = spec
         return spec
@@ -70,21 +74,25 @@ class TaskFileFilter:
 
     def is_excluded(self, path: Path) -> bool:
         """Match a task path and any task-internal symlink target."""
-        path = Path(os.path.abspath(path))
-        if not path.is_relative_to(self.task_dir):
+        logical_path = Path(os.path.abspath(path))
+        if logical_path.is_relative_to(self.task_dir):
+            if self._matches(logical_path):
+                return True
+        elif ".." not in path.parts:
             return False
-        if self._matches(path):
-            return True
         resolved = path.resolve()
         return (
-            resolved != path
+            resolved != logical_path
             and resolved.is_relative_to(self.task_dir)
             and self._matches(resolved)
         )
 
     def require_included(self, path: Path) -> None:
         if self.is_excluded(path):
-            relative_path = Path(os.path.abspath(path)).relative_to(self.task_dir)
+            logical_path = Path(os.path.abspath(path))
+            if not logical_path.is_relative_to(self.task_dir):
+                logical_path = path.resolve()
+            relative_path = logical_path.relative_to(self.task_dir)
             raise ValueError(
                 f"Required task input is excluded by {self.IGNORE_FILENAME}: "
                 f"{relative_path.as_posix()}"
@@ -92,8 +100,16 @@ class TaskFileFilter:
 
     def select(self, source_dir: Path) -> FileSelection:
         """Validate and select a task input tree."""
-        source_dir = Path(os.path.abspath(source_dir))
-        if not source_dir.is_relative_to(self.task_dir):
+        logical_path = Path(os.path.abspath(source_dir))
+        if not logical_path.is_relative_to(self.task_dir):
             raise ValueError(f"Input paths must stay within the task: {source_dir}")
-        validate_input_tree(source_dir, self.task_dir, exclude=self.is_excluded)
-        return select_files(source_dir, exclude=self.is_excluded)
+        if ".." in source_dir.parts:
+            resolved = source_dir.resolve()
+            if not resolved.is_relative_to(self.task_dir):
+                raise ValueError(f"Input paths must stay within the task: {source_dir}")
+            if resolved != logical_path.resolve():
+                raise ValueError(
+                    f"Input paths must not change targets during normalization: {source_dir}"
+                )
+        validate_input_tree(logical_path, self.task_dir, exclude=self.is_excluded)
+        return select_files(logical_path, exclude=self.is_excluded)
