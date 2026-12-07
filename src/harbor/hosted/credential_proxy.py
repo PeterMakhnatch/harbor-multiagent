@@ -4,7 +4,27 @@ from __future__ import annotations
 
 import re
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_serializer
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictStr,
+    field_serializer,
+    field_validator,
+)
+
+
+def _reject_ascii_controls(value: str) -> str:
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in value):
+        raise ValueError("ASCII control characters are not allowed")
+    return value
+
+
+def _validate_match_value(value: str) -> str:
+    _reject_ascii_controls(value)
+    if not value.strip():
+        raise ValueError("value must not be empty or whitespace-only")
+    return value
 
 
 class _ProxyModel(BaseModel):
@@ -16,6 +36,11 @@ class _ProxyModel(BaseModel):
 class CredentialProxyPathMatch(_ProxyModel):
     starts_with: StrictStr = Field(alias="startsWith")
 
+    @field_validator("starts_with")
+    @classmethod
+    def validate_starts_with(cls, value: str) -> str:
+        return _validate_match_value(value)
+
 
 class CredentialProxyMatch(_ProxyModel):
     path: CredentialProxyPathMatch | None = Field(
@@ -24,6 +49,14 @@ class CredentialProxyMatch(_ProxyModel):
     method: list[StrictStr] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+    @field_validator("method")
+    @classmethod
+    def validate_methods(cls, methods: list[str] | None) -> list[str] | None:
+        if methods is not None:
+            for method in methods:
+                _validate_match_value(method)
+        return methods
 
 
 class CredentialProxyHeaderTransform(_ProxyModel):
@@ -34,6 +67,14 @@ class CredentialProxyHeaderTransform(_ProxyModel):
             "The Hub validates header names, values, and secret references."
         ),
     )
+
+    @field_validator("headers")
+    @classmethod
+    def validate_headers(cls, headers: dict[str, str]) -> dict[str, str]:
+        for name, template in headers.items():
+            _reject_ascii_controls(name)
+            _reject_ascii_controls(template)
+        return headers
 
     @field_serializer("headers")
     def serialize_headers(self, headers: dict[str, str]) -> dict[str, str]:
