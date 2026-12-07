@@ -241,3 +241,86 @@ async def test_chat_rollout_details_mixed_extra():
     assert extra["field_a"] == ["val1", None]
     # routed_experts present in both turns
     assert extra["routed_experts"] == [[[0, 1]], [[2, 3]]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field", ["prompt_tokens", "completion_tokens", "cache_tokens", "cost_usd"]
+)
+@pytest.mark.parametrize(
+    "invalid_value",
+    [True, False, -1, float("nan"), float("inf"), float("-inf"), "10", None],
+)
+async def test_chat_ignores_invalid_usage_fields(field, invalid_value):
+    usage_values = {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "cache_tokens": 3,
+        "cost_usd": 0.25,
+    }
+    usage_values[field] = invalid_value
+    chat = Chat(
+        model=FakeLLM(
+            responses=[
+                LLMResponse(
+                    content="response",
+                    usage=UsageInfo.model_construct(**usage_values),
+                )
+            ]
+        )
+    )
+
+    await chat.chat("hello")
+
+    usage_values[field] = 0.0 if field == "cost_usd" else 0
+    assert chat.total_input_tokens == usage_values["prompt_tokens"]
+    assert chat.total_output_tokens == usage_values["completion_tokens"]
+    assert chat.total_cache_tokens == usage_values["cache_tokens"]
+    assert chat.total_cost == usage_values["cost_usd"]
+    assert isinstance(chat.total_input_tokens, int)
+    assert isinstance(chat.total_output_tokens, int)
+    assert isinstance(chat.total_cache_tokens, int)
+
+
+@pytest.mark.asyncio
+async def test_chat_accumulates_only_valid_usage_across_calls():
+    fake_llm = FakeLLM(
+        responses=[
+            LLMResponse(
+                content="first",
+                usage=UsageInfo(
+                    prompt_tokens=1,
+                    completion_tokens=2,
+                    cache_tokens=3,
+                    cost_usd=0.1,
+                ),
+            ),
+            LLMResponse(
+                content="second",
+                usage=UsageInfo.model_construct(
+                    prompt_tokens=float("nan"),
+                    completion_tokens=7,
+                    cache_tokens=-4,
+                    cost_usd=0.2,
+                ),
+            ),
+            LLMResponse(
+                content="third",
+                usage=UsageInfo.model_construct(
+                    prompt_tokens=8,
+                    completion_tokens=True,
+                    cache_tokens=6,
+                    cost_usd="invalid",
+                ),
+            ),
+        ]
+    )
+    chat = Chat(model=fake_llm)
+
+    for prompt in ["first", "second", "third"]:
+        await chat.chat(prompt)
+
+    assert chat.total_input_tokens == 9
+    assert chat.total_output_tokens == 9
+    assert chat.total_cache_tokens == 9
+    assert chat.total_cost == pytest.approx(0.3)
