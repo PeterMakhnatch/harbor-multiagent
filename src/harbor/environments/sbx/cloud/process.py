@@ -6,7 +6,9 @@ import asyncio
 import base64
 import binascii
 import codecs
-from collections.abc import Awaitable, Callable
+import math
+import re
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, Literal
@@ -29,7 +31,7 @@ from .http import (
 from .http import retry as retry_safe_request
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class Command:
     command: str
     cwd: str | None = None
@@ -44,11 +46,53 @@ class CreationOutcome:
     uncertain: bool = False
 
 
+def _validate_text(value: object, field_name: str) -> None:
+    if not isinstance(value, str) or re.search(r"[\x00\ud800-\udfff]", value):
+        raise ValueError(f"Process {field_name} must be a UTF-8 string without NUL")
+
+
+def _validate_timeout(timeout: object) -> None:
+    if timeout is None:
+        return
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+        try:
+            if math.isfinite(timeout) and timeout > 0:
+                return
+        except OverflowError:
+            pass
+    raise ValueError("Process timeout must be a finite positive number or None")
+
+
+def _validate_command(command: Command) -> None:
+    _validate_text(command.command, "command")
+    if command.cwd is not None:
+        _validate_text(command.cwd, "cwd")
+    if command.env is not None:
+        if not isinstance(command.env, Mapping):
+            raise ValueError("Process env must be a mapping of strings")
+        for key, value in command.env.items():
+            _validate_text(key, "env key")
+            if not key or "=" in key:
+                raise ValueError(
+                    "Process env keys must be nonempty and not contain '='"
+                )
+            _validate_text(value, "env value")
+    if command.user is not None:
+        if isinstance(command.user, str):
+            _validate_text(command.user, "user")
+        elif not isinstance(command.user, int) or isinstance(command.user, bool):
+            raise ValueError("Process user must be a string or integer")
+    _validate_timeout(command.timeout_sec)
+
+
 def _uint64(value: object, field_name: str) -> int:
     if type(value) is int:
         number = value
     elif isinstance(value, str) and value.isascii() and value.isdigit():
-        number = int(value)
+        digits = value.lstrip("0")
+        if len(digits) > 20:
+            raise ValueError(f"Process output {field_name} is outside uint64 range")
+        number = int(digits or "0")
     else:
         raise ValueError(f"Process output {field_name} must be an exact uint64")
     if not 0 <= number <= 2**64 - 1:
@@ -59,6 +103,7 @@ def _uint64(value: object, field_name: str) -> int:
 def _process_path(name: object) -> str:
     if not isinstance(name, str):
         raise ValueError("Process response is missing its resource name")
+    _validate_text(name, "resource name")
     return resource_path(name, "processes")
 
 
@@ -82,22 +127,29 @@ class Capture:
         sequence = _uint64(chunk.get("streamSequence"), "streamSequence")
         if sequence == 0:
             raise ValueError("Output chunk streamSequence must be positive")
-        if sequence <= self.sequence:
-            return
         stream = chunk.get("stream")
         if stream not in ("stdout", "stderr"):
             raise RuntimeError("Unexpected output stream for a non-PTY command")
         encoded = chunk.get("data", "")
         if not isinstance(encoded, str):
             raise ValueError("Process output data must be a base64 string")
+        if sequence <= self.cursor or sequence == self.sequence:
+            return
+        if sequence < self.sequence:
+            raise RuntimeError("Process output streamSequence moved backwards")
+        remaining = self.limit - len(self.stdout) - len(self.stderr)
+        if len(encoded) > 4 * ((remaining + 2) // 3):
+            raise RuntimeError("Command exceeded configured max_output_bytes")
         try:
             # ProtoJSON accepts padded/unpadded standard and URL-safe base64.
             # Normalize explicitly; Python 3.15 deprecates mixed-alphabet decoding.
+            if encoded.endswith("=") and (len(encoded) % 4 or encoded.endswith("===")):
+                raise ValueError("Invalid base64 padding")
             encoded = encoded.replace("-", "+").replace("_", "/")
             data = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
-        except (binascii.Error, ValueError) as error:
-            raise ValueError("Process output data is not valid base64") from error
-        if len(self.stdout) + len(self.stderr) + len(data) > self.limit:
+        except (binascii.Error, ValueError):
+            raise ValueError("Process output data is not valid base64") from None
+        if len(data) > remaining:
             raise RuntimeError("Command exceeded configured max_output_bytes")
         target = self.stdout if stream == "stdout" else self.stderr
         target.extend(data)
@@ -131,6 +183,7 @@ class Capture:
 
 
 def request(command: Command, session: str) -> dict[str, Any]:
+    _validate_command(command)
     return {
         "cmd": [
             "bash",
@@ -201,12 +254,8 @@ async def consume(clients: Clients, process_id: str, capture: Capture) -> ExecRe
             not isinstance(chunk, dict) for chunk in chunks
         ):
             raise ValueError("Process output chunks must be an array of objects")
-        for chunk in chunks:
-            await capture.accept(chunk)
         cursor = _uint64(output.get("nextResumeFrom", 0), "nextResumeFrom")
-        if cursor != capture.sequence or cursor < capture.cursor:
-            raise RuntimeError("Output resume cursor does not match received output")
-        capture.cursor = cursor
+        code = None
         if "exited" in output:
             exited = output["exited"]
             if not isinstance(exited, dict):
@@ -215,6 +264,12 @@ async def consume(clients: Clients, process_id: str, capture: Capture) -> ExecRe
             code = exited.get("exitCode", 0)
             if type(code) is not int or not -(2**31) <= code < 2**31:
                 raise ValueError("Process exitCode must be an int32")
+        for chunk in chunks:
+            await capture.accept(chunk)
+        if cursor != capture.sequence or cursor < capture.cursor:
+            raise RuntimeError("Output resume cursor does not match received output")
+        capture.cursor = cursor
+        if code is not None:
             await capture.flush()
             return capture.result(code)
 
@@ -366,15 +421,17 @@ async def execute(
     output_callback: OutputCallback | None = None,
 ) -> ExecResult:
     session = str(uuid4())
+    body = request(command, session)
     creation: asyncio.Task[dict[str, Any]] | None = None
     outcome = CreationOutcome()
     timeout = command.timeout_sec
     if timeout is None:
         timeout = clients.options.command_timeout
+        _validate_timeout(timeout)
     try:
         async with asyncio.timeout(timeout):
             creation = asyncio.create_task(
-                create_process(clients, command, session, outcome)
+                _create_process(clients, body, session, outcome)
             )
             try:
                 process = await asyncio.shield(creation)
@@ -419,8 +476,20 @@ async def create_process(
     session: str,
     outcome: CreationOutcome | None = None,
 ) -> dict[str, Any]:
-    body = request(command, session)
-    outcome = outcome if outcome is not None else CreationOutcome()
+    return await _create_process(
+        clients,
+        request(command, session),
+        session,
+        outcome if outcome is not None else CreationOutcome(),
+    )
+
+
+async def _create_process(
+    clients: Clients,
+    body: dict[str, Any],
+    session: str,
+    outcome: CreationOutcome,
+) -> dict[str, Any]:
 
     async def create(runtime: EndpointClient) -> dict[str, Any]:
         try:
