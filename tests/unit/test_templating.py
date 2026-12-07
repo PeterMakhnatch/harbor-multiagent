@@ -1,3 +1,6 @@
+import errno
+import os
+import signal
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -10,6 +13,7 @@ from harbor.trial.simulated_user import (
     DEFAULT_USER_PROMPT_TEMPLATE,
     render_user_prompt,
 )
+from harbor.utils import templating
 from harbor.utils.templating import render_prompt_template
 
 pytestmark = pytest.mark.unit
@@ -134,3 +138,113 @@ def test_sandbox_error_identifies_template(tmp_path, render_template):
             "{{ bridge_instructions | default('') }}{{ instruction.__class__.__name__ }}"
         )
     assert str(tmp_path / "prompt.j2") in str(exc_info.value)
+
+
+def test_prompt_template_accepts_regular_symlink(tmp_path):
+    target = tmp_path / "target.j2"
+    target.write_bytes("é {{ instruction }}".encode("utf-8"))
+    path = tmp_path / "prompt.j2"
+    path.symlink_to(target.name)
+
+    assert render_prompt_template(path, "Task") == "é Task"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX file descriptors")
+@pytest.mark.parametrize("kind", ["directory", "device"])
+def test_prompt_template_rejects_nonregular_file_and_closes_fd(
+    tmp_path, monkeypatch, kind
+):
+    path = tmp_path if kind == "directory" else Path(os.devnull)
+    original_open = os.open
+    opened_fds = []
+
+    def tracked_open(*args, **kwargs):
+        fd = original_open(*args, **kwargs)
+        opened_fds.append(fd)
+        return fd
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", tracked_open)
+        with pytest.raises(ValueError, match="not a regular file"):
+            render_prompt_template(path, "Task")
+
+    (fd,) = opened_fds
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        os.close(fd)
+        pytest.fail("The rejected file descriptor is still open")
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="requires POSIX alarms")
+def test_prompt_template_rejects_fifo(tmp_path):
+    path = tmp_path / "prompt.fifo"
+    os.mkfifo(path)
+
+    def blocked(*_):
+        raise AssertionError("Prompt validation blocked on FIFO")
+
+    handler = signal.signal(signal.SIGALRM, blocked)
+    signal.alarm(2)
+    try:
+        with pytest.raises(ValueError, match="not a regular file"):
+            render_prompt_template(path, "Task")
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, handler)
+
+
+@pytest.mark.parametrize("dangling_symlink", [False, True])
+def test_prompt_template_missing_file_message(tmp_path, dangling_symlink):
+    path = tmp_path / "prompt.j2"
+    if dangling_symlink:
+        path.symlink_to("missing.j2")
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        render_prompt_template(path, "Task")
+
+    assert str(exc_info.value) == f"Template file not found: {path}"
+
+
+def test_prompt_template_requires_valid_utf8(tmp_path):
+    path = tmp_path / "prompt.j2"
+    path.write_bytes(b"\xff {{ instruction }}")
+
+    with pytest.raises(ValueError, match="UTF-8") as exc_info:
+        render_prompt_template(path, "Task")
+
+    assert str(path) in str(exc_info.value)
+
+
+def test_prompt_template_size_limit_is_inclusive_and_counts_bytes(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "prompt.j2"
+    source = "é {{ instruction }}".encode("utf-8")
+    monkeypatch.setattr(templating, "MAX_PROMPT_TEMPLATE_BYTES", len(source))
+    path.write_bytes(source)
+    assert render_prompt_template(path, "Task") == "é Task"
+
+    path.write_bytes(source + b" ")
+    with pytest.raises(ValueError, match="exceeds maximum size"):
+        render_prompt_template(path, "Task")
+
+
+def test_prompt_template_rejects_growth_after_fstat(tmp_path, monkeypatch):
+    path = tmp_path / "prompt.j2"
+    source = b"{{ instruction }}"
+    path.write_bytes(source)
+    monkeypatch.setattr(templating, "MAX_PROMPT_TEMPLATE_BYTES", len(source))
+    original_fstat = os.fstat
+
+    def fstat_then_grow(fd):
+        result = original_fstat(fd)
+        with path.open("ab") as stream:
+            stream.write(b" ")
+        return result
+
+    monkeypatch.setattr(os, "fstat", fstat_then_grow)
+    with pytest.raises(ValueError, match="exceeds maximum size"):
+        render_prompt_template(path, "Task")

@@ -1,5 +1,6 @@
 import functools
 import json
+import math
 import os
 import re
 import shlex
@@ -28,7 +29,25 @@ from harbor.utils.env import (
     parse_bool_env_value,
     redact_sensitive_value,
 )
-from harbor.utils.templating import render_prompt_template
+from harbor.utils.templating import read_bounded_regular_file, render_prompt_template
+
+MAX_LOAD_TRAJECTORY_BYTES = 64 * 1024 * 1024
+MAX_ERROR_CLASSIFICATION_CHARS = 512 * 1024
+
+
+def _stage_private_text(directory: str, filename: str, content: str) -> Path:
+    if (
+        not isinstance(filename, str)
+        or filename in ("", ".", "..")
+        or any(char in filename for char in ("/", "\\", "\0"))
+        or Path(filename).name != filename
+    ):
+        raise ValueError(f"Invalid filename: {filename!r}")
+    path = Path(directory) / filename
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(content)
+    return path
 
 
 class NonZeroAgentExitCodeError(RuntimeError):
@@ -277,6 +296,8 @@ def _coerce_value(
     kwarg_name: str,
 ) -> Any:
     """Coerce a value to the specified type, raising ValueError on failure."""
+    if type in ("str", "int") and isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Invalid value for '{kwarg_name}': expected a finite value")
     match type:
         case "str":
             if isinstance(value, bool):
@@ -1015,13 +1036,28 @@ class BaseInstalledAgent(BaseAgent, ABC):
             f"stdout: {self._truncate_output(result.stdout)}\n"
             f"stderr: {self._truncate_output(result.stderr)}"
         )
-        output = f"{result.stdout or ''}\n{result.stderr or ''}"
+        stdout = str(result.stdout or "")
+        stderr = str(result.stderr or "")
         # Soft Claude divert continues the run; never ASR from free-text needles
         # alone (explanatory content can mention Usage Policy / filter phrases).
-        skip_asr = (
-            "model_refusal_fallback" in output
-            and "model_refusal_no_fallback" not in output
+        skip_asr = any(
+            "model_refusal_fallback" in stream for stream in (stdout, stderr)
+        ) and not any(
+            "model_refusal_no_fallback" in stream for stream in (stdout, stderr)
         )
+        if len(stdout) + 1 + len(stderr) <= MAX_ERROR_CLASSIFICATION_CHARS:
+            output = f"{stdout}\n{stderr}"
+        else:
+            head_len = MAX_ERROR_CLASSIFICATION_CHARS // 4
+            tail_len = MAX_ERROR_CLASSIFICATION_CHARS - head_len
+            head = stdout[:head_len]
+            if len(head) < head_len:
+                head += "\n" + stderr[: head_len - len(head) - 1]
+            tail = stderr[-tail_len:]
+            if len(tail) < tail_len:
+                start = len(stdout) - (tail_len - len(tail) - 1)
+                tail = stdout[start:] + "\n" + tail
+            output = f"{head}\n{tail}"
         last_match: (
             tuple[int, re.Pattern[str], type[NonZeroAgentExitCodeError]] | None
         ) = None
@@ -1137,8 +1173,7 @@ class BaseInstalledAgent(BaseAgent, ABC):
     ) -> None:
         """Upload rendered agent configuration with private file permissions."""
         with tempfile.TemporaryDirectory(prefix="harbor-agent-config-") as temp_dir:
-            local_path = Path(temp_dir) / filename
-            local_path.write_text(content)
+            local_path = _stage_private_text(temp_dir, filename, content)
             await environment.upload_file(local_path, remote_path)
 
         if environment.default_user is not None:
@@ -1236,7 +1271,8 @@ class BaseInstalledAgent(BaseAgent, ABC):
             if not self.capabilities.load_atif_trajectory:
                 return None
             try:
-                return Trajectory.model_validate_json(path.read_text())
+                data = read_bounded_regular_file(path, MAX_LOAD_TRAJECTORY_BYTES)
+                return Trajectory.model_validate_json(data.decode("utf-8"))
             except FileNotFoundError as exc:
                 raise ValueError(f"load_trajectory file not found: {path}") from exc
             except (OSError, UnicodeError, ValueError) as exc:
@@ -1313,8 +1349,7 @@ class BaseInstalledAgent(BaseAgent, ABC):
             session_id = self._atif_session_id(trajectory)
             filename, content = self.atif_to_native_trajectory(trajectory, session_id)
             with tempfile.TemporaryDirectory() as tmp_dir:
-                source = Path(tmp_dir) / filename
-                source.write_text(content)
+                source = _stage_private_text(tmp_dir, filename, content)
                 await self._upload_load_trajectory(environment, source)
             return session_id
         source = self.load_trajectory

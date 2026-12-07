@@ -22,6 +22,12 @@ class TestCoerceValue:
     def test_str_from_float(self):
         assert _coerce_value(1.5, "str", None, "k") == "1.5"
 
+    @pytest.mark.parametrize("kind", ["str", "int"])
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_rejects_non_finite_float(self, kind, value):
+        with pytest.raises(ValueError, match="finite"):
+            _coerce_value(value, kind, None, "k")
+
     def test_str_rejects_bool(self):
         with pytest.raises(ValueError, match="expected str, got bool"):
             _coerce_value(True, "str", None, "k")
