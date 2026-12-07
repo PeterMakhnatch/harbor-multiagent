@@ -8,8 +8,10 @@ differences.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -27,6 +29,18 @@ class ContainerRuntime:
     supports_compose_wait: bool = True
     supports_compose_cp: bool = True
     supports_compose_project_directory: bool = True
+
+    def __post_init__(self) -> None:
+        for name, command in (("engine", self.engine), ("compose", self.compose)):
+            if not command or any(
+                not isinstance(arg, str)
+                or not arg.strip()
+                or re.search(r"[\x00-\x1f\x7f-\x9f]", arg)
+                for arg in command
+            ):
+                raise ValueError(
+                    f"{name} must contain non-blank command elements without control characters"
+                )
 
     def engine_cmd(self, *args: str) -> list[str]:
         return [*self.engine, *args]
@@ -48,6 +62,26 @@ DOCKER_RUNTIME = ContainerRuntime(
 
 _Which = Callable[[str], str | None]
 _Run = Callable[..., subprocess.CompletedProcess[bytes]]
+_MAX_HELP_BYTES = 64 * 1024
+
+
+def _run_bounded(
+    argv: list[str], *, capture_output: bool, timeout: float
+) -> subprocess.CompletedProcess[bytes]:
+    assert capture_output
+    with (
+        tempfile.TemporaryFile() as stdout_file,
+        tempfile.TemporaryFile() as stderr_file,
+    ):
+        result = subprocess.run(
+            argv, stdout=stdout_file, stderr=stderr_file, timeout=timeout
+        )
+        stdout_file.seek(0)
+        stdout = stdout_file.read(_MAX_HELP_BYTES + 1)
+        stderr_file.seek(0)
+        result.stdout = stdout
+        result.stderr = stderr_file.read(_MAX_HELP_BYTES + 1 - len(stdout))
+        return result
 
 
 def _run_help(
@@ -56,14 +90,18 @@ def _run_help(
     run: _Run,
 ) -> bytes:
     try:
-        result = run(
-            argv,
-            capture_output=True,
-            timeout=10,
-        )
-    except Exception:
+        result = run(argv, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
         return b""
-    return (result.stdout or b"") + (result.stderr or b"")
+    stdout = result.stdout or b""
+    stderr = result.stderr or b""
+    if (
+        len(stdout) + len(stderr) > _MAX_HELP_BYTES
+        or b"\x00" in stdout
+        or b"\x00" in stderr
+    ):
+        return b""
+    return b"\n".join((stdout, stderr))
 
 
 def _help_mentions(argv: list[str], flag: str, *, run: _Run) -> bool:
@@ -83,7 +121,7 @@ def _podman_compose_1x(compose: tuple[str, ...]) -> ContainerRuntime:
 def resolve_podman_runtime(
     *,
     which: _Which = shutil.which,
-    run: _Run = subprocess.run,
+    run: _Run = _run_bounded,
 ) -> ContainerRuntime:
     """Pick a Podman compose frontend and advertise its dialect flags.
 
