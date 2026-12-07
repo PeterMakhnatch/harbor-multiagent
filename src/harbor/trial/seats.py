@@ -38,6 +38,7 @@ from harbor.trial.hooks import TrialEvent
 from harbor.trial.network_policy import resolve_trial_network_plan
 from harbor.trial.single_step import SingleStepTrial
 from harbor.trial.sync_trajectory import sync_trajectory
+from harbor.utils.env import resolve_env_vars
 from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
 
 
@@ -62,12 +63,15 @@ def check_launch(config: TrialConfig, task: Task) -> None:
     """Raise ValueError before any environment starts if this trial config
     cannot run the task, naming every problem in one message."""
     seats = set(task.config.agents)
+    required = {name for name, seat in task.config.agents.items() if not seat.optional}
     filled = {participant.seat for participant in config.participants}
     problems = []
-    if missing := sorted(seats - filled):
+    if missing := sorted(required - filled):
         problems.append(f"seats without a participant: {missing}")
     if unknown := sorted(filled - seats):
         problems.append(f"participants for seats the task does not have: {unknown}")
+    if not any(task.config.agents[name].under_test for name in filled & seats):
+        problems.append("at least one filled seat must be under_test")
     if config.agent != AgentConfig():
         problems.append("agent is set; a seat task takes participants")
     if config.user_agent is not None:
@@ -139,6 +143,8 @@ class SeatsTrial(SingleStepTrial):
         participants = {p.seat: p for p in self.config.participants}
         self.seats = []
         for name, seat_config in self.task.config.agents.items():
+            if name not in participants:
+                continue
             participant = participants[name]
             paths = TrialPaths(trial_dir=self.paths.trial_dir / "seats" / name)
             paths.agent_dir.mkdir(parents=True, exist_ok=True)
@@ -185,7 +191,30 @@ class SeatsTrial(SingleStepTrial):
     def _init_agent_environment(self) -> None:
         """Calls Trial._init_agent_environment, then makes a SeatEnvironment per
         seat on the project it created."""
-        super()._init_agent_environment()
+        if any(seat.optional for seat in self.task.config.agents.values()):
+            environment = self.task.config.environment
+            profiles = resolve_env_vars(
+                {"COMPOSE_PROFILES": environment.env.get("COMPOSE_PROFILES", "")}
+            )["COMPOSE_PROFILES"]
+            active_optional = [
+                seat.name
+                for seat in self.seats
+                if self.task.config.agents[seat.name].optional
+            ]
+            merged = dict.fromkeys(
+                [p.strip() for p in profiles.split(",") if p.strip()] + active_optional
+            )
+            self.task.config.environment = environment.model_copy(
+                update={
+                    "env": {**environment.env, "COMPOSE_PROFILES": ",".join(merged)}
+                }
+            )
+            try:
+                super()._init_agent_environment()
+            finally:
+                self.task.config.environment = environment
+        else:
+            super()._init_agent_environment()
         for seat in self.seats:
             seat.environment = SeatEnvironment(
                 self.agent_environment,

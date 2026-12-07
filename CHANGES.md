@@ -5,6 +5,15 @@ merged up to `2ea52267` (v0.26.0 plus 34 commits), plus multi-agent tasks:
 several Harbor agents in one environment, each in its own Compose service
 (its seat). See [docs-mintlify/tasks/multi-agent.mdx](docs-mintlify/tasks/multi-agent.mdx).
 
+## Optional seats
+
+Upstream Harbor runs one agent; this fork requires a participant per seat by
+default. A task can set `optional = true` on a seat to run different numbers
+of agents without duplicating the task. Only filled seats run and appear in
+`seat_results`, and at least one must be under test. The tradeoff is that
+the task must put an optional service in a matching Compose profile to keep
+its container from starting when the seat is empty.
+
 ## Harbor files touched
 
 | File | Why |

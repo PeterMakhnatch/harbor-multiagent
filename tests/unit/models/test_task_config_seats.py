@@ -14,6 +14,7 @@ timeout_sec = 600
 
 [agents.raj]
 under_test = false
+optional = true
 mcp_servers = [{ name = "notes", transport = "streamable-http", url = "https://notes.example.com/mcp" }]
 """
 
@@ -56,6 +57,8 @@ def test_seats_parse_with_graded_default_and_mcp():
     assert list(config.agents) == ["maya", "raj"]
     assert config.agents["maya"].under_test is True
     assert config.agents["raj"].under_test is False
+    assert config.agents["maya"].optional is False
+    assert config.agents["raj"].optional is True
     assert [server.name for server in config.agents["raj"].mcp_servers] == ["notes"]
 
 

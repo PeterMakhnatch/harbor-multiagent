@@ -17,7 +17,7 @@ Each agent runs in its own container, with its own harness, model, instruction a
 - The task's `environment/docker-compose.yaml` holds the environment's services plus one service per agent.
 - `task.toml` names each agent's service in an `[agents.<service>]` table.
 - Each agent reads its own `instructions/<service>.md`.
-- A trial or job config fills each agent's service with a participant: an ordinary Harbor agent config plus `seat`, the service it runs in.
+- A trial or job config fills seats with participants: ordinary Harbor agent configs plus `seat`, the service each one runs in.
 
 The service an agent runs in is its **seat**. The word appears in `participants[].seat` and in `seat_results`.
 
@@ -60,18 +60,19 @@ timeout_sec = 120.0
 under_test = false
 ```
 
-Each `[agents.<service>]` table takes two optional keys:
+Each `[agents.<service>]` table takes these optional keys:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `under_test` | `true` | The run lasts until every agent under test has ended. Agents with `under_test = false` are supporting agents: they never hold the run open, and Harbor cancels them when it ends. Scoring is unaffected. |
+| `optional` | `false` | The trial may omit this seat. Harbor only sets up, runs and records seats with participants. |
 | `mcp_servers` | `[]` | MCP servers for this agent only, declared as `[[agents.<service>.mcp_servers]]` with the same fields as [`[[environment.mcp_servers]]`](/tasks/environment#mcps). They are added to the task-wide list for that agent. |
 
-At least one agent must be under test. In the example, p1 is under test and p2 supports it, so the run ends when p1 ends.
+At least one filled seat must be under test. In the example, p1 is under test and p2 supports it, so the run ends when p1 ends.
 
 `[agent] timeout_sec` is one agent timeout shared by every agent. Trial and job timeout multipliers apply to it as usual. Without it, the run lasts until every agent under test has ended.
 
-The order of the tables is the agents' order. `agent_info` in `result.json` is the first agent under test, and the trial's error is taken from the agent errors in this order (see [When an agent fails](#when-an-agent-fails)).
+The order of the tables is the agents' order. `agent_info` in `result.json` is the first filled seat under test, and the trial's error is taken from the agent errors in this order (see [When an agent fails](#when-an-agent-fails)).
 
 ## Instructions
 
@@ -118,6 +119,17 @@ networks:
 
 Both agents run the same image as the user `player`, wait for `main` to be healthy, and reach the world as `world`.
 
+To make `p2` optional, set `optional = true` under `[agents.p2]` and give its Compose service a profile with the same name:
+
+```yaml
+services:
+  p2:
+    <<: *player
+    profiles: ["p2"]
+```
+
+Harbor appends the names of filled optional seats to `COMPOSE_PROFILES` from `[environment.env]`. Keep seat profiles out of the task's configured profiles, including the `*` wildcard, so their services stay off when omitted. A service without `profiles` starts normally even if its seat is empty. The remaining agents and the verifier must also work without the omitted service or its logs.
+
 ### An agent's container
 
 - It keeps running: Harbor runs the agent inside it with `docker compose exec`. Use `command: ["sleep", "infinity"]` or a long-running process of its own.
@@ -151,7 +163,7 @@ volumes:
 
 ## Participants
 
-A trial config fills each agent's service with a participant. A participant is an ordinary Harbor agent config, with the same fields as [`agents[]`](https://harborframework.com/docs/jobs/configs#agents) in a job config, plus `seat`.
+A trial config selects participants for the task's seats. A participant is an ordinary Harbor agent config, with the same fields as [`agents[]`](https://harborframework.com/docs/jobs/configs#agents) in a job config, plus `seat`.
 
 ```yaml title="trial config"
 task:
@@ -195,7 +207,7 @@ participants:
     model_name: anthropic/claude-opus-5-5
 ```
 
-Every service in `task.toml` needs exactly one participant. Participants are matched to services by name, in any order. The task, not the config, says which agents are under test. A config with `participants` leaves out `agent`.
+Every required seat needs exactly one participant; an optional seat takes zero or one. Participants are matched to services by name, in any order. The task, not the config, says which agents are under test. A config with `participants` leaves out `agent`.
 
 ### Jobs
 
