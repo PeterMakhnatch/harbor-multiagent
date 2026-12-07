@@ -1,11 +1,14 @@
+import re
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 from harbor.models.task.step_name import validate_step_name
 
 if TYPE_CHECKING:
     from harbor.models.task.config import TaskOS
+
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 @dataclass(frozen=True)
@@ -231,13 +234,44 @@ class TrialPaths:
         host path), e.g. ``("db", "/var/log/x.log")`` → ``artifacts/var/log/x.log``.
         On collision between two services exporting the same path, collection
         keeps the first and warns (see ArtifactHandler.download_artifacts). The
-        ``service`` parameter is retained for call-site compatibility but no
-        longer affects placement.
+        ``service`` is retained for call-site compatibility and validated even
+        though it no longer affects placement.
         """
         # Local import to avoid a circular dependency at module load time.
         from harbor.models.task.artifacts import source_host_path
+        from harbor.models.task.config import _validate_compose_service_name
 
-        return source_host_path(self.artifacts_dir, source)
+        if not service or _validate_compose_service_name(service) != service:
+            raise ValueError(f"Invalid artifact service: {service!r}")
+
+        path = source_host_path(
+            self.artifacts_dir, self._validated_artifact_source(source)
+        )
+        if path == self.artifacts_dir or not path.is_relative_to(self.artifacts_dir):
+            raise ValueError(f"Artifact source must map beneath artifacts/: {source!r}")
+        return self._output_path(path, "Artifact")
+
+    def _validated_artifact_source(self, source: str) -> str:
+        drive_absolute = re.match(r"^[A-Za-z]:[/\\]", source) is not None
+        if _CONTROL_CHARACTERS.search(source) or (
+            "\\" in source and not drive_absolute
+        ):
+            raise ValueError(f"Invalid artifact source: {source!r}")
+
+        normalized = source.replace("\\", "/") if drive_absolute else source
+        if drive_absolute:
+            parts = normalized.removesuffix("/").split("/")[1:]
+        else:
+            parts = source.removeprefix("/").removesuffix("/").split("/")
+        for part in parts:
+            if not part.strip() or part in (".", "..") or PureWindowsPath(part).drive:
+                raise ValueError(f"Invalid artifact source: {source!r}")
+            if isinstance(self.trial_dir, PureWindowsPath):
+                try:
+                    validate_step_name(part)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid artifact source: {source!r}") from exc
+        return normalized
 
     @property
     def artifacts_manifest_path(self) -> Path:
@@ -315,11 +349,25 @@ class TrialPaths:
 
     def _step_path(self, step_name: str, *parts: str) -> Path:
         validate_step_name(step_name)
-        relative_path = Path("steps", step_name, *parts)
-        path = self.trial_dir / relative_path
+        if _CONTROL_CHARACTERS.search(step_name):
+            raise ValueError(f"Invalid step name {step_name!r}: control characters")
+        return self._output_path(self.steps_dir.joinpath(step_name, *parts), "Step")
+
+    def _output_path(self, path: Path, kind: str) -> Path:
+        relative_path = path.relative_to(self.trial_dir)
+        current = self.trial_dir
+        for part in relative_path.parts:
+            current /= part
+            if current.is_symlink():
+                raise ValueError(
+                    f"{kind} output paths must not traverse symlinks: {path}"
+                )
         # A symlinked trial root is supported; preserve the layout below it.
-        if path.resolve() != self.trial_dir.resolve() / relative_path:
-            raise ValueError(f"Step output paths must not traverse symlinks: {path}")
+        if (
+            not relative_path.parts
+            or path.resolve() != self.trial_dir.resolve() / relative_path
+        ):
+            raise ValueError(f"{kind} output paths must not traverse symlinks: {path}")
         return path
 
     def step_agent_dir(self, step_name: str) -> Path:
