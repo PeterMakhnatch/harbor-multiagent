@@ -34,6 +34,22 @@ class EmptyDatasetError(Exception):
         super().__init__(f"Dataset '{dataset_ref}' contains no tasks")
 
 
+def _validate_registry_text(value: str, *, field: str) -> None:
+    if not value or value.isspace():
+        raise ValueError(f"{field} cannot be empty")
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError(f"{field} cannot contain whitespace or control characters")
+
+
+def _parse_dataset_reference(name: str) -> tuple[str, str | None]:
+    dataset_name, separator, version = name.partition("@")
+    _validate_registry_text(dataset_name, field="Dataset name")
+    if separator:
+        _validate_registry_text(version, field="Dataset version")
+        return dataset_name, version
+    return dataset_name, None
+
+
 def resolve_version(versions: list[str]) -> str:
     """
     Resolve the best version from a list of versions.
@@ -45,6 +61,9 @@ def resolve_version(versions: list[str]) -> str:
     """
     if not versions:
         raise ValueError("No versions available")
+
+    for version in versions:
+        _validate_registry_text(version, field="Dataset version")
 
     if "head" in versions:
         return "head"

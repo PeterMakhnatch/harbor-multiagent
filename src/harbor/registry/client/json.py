@@ -9,7 +9,12 @@ from harbor.models.registry import (
     DatasetSummary,
     Registry,
 )
-from harbor.registry.client.base import BaseRegistryClient, resolve_version
+from harbor.registry.client.base import (
+    BaseRegistryClient,
+    _parse_dataset_reference,
+    _validate_registry_text,
+    resolve_version,
+)
 
 
 class JsonRegistryClient(BaseRegistryClient):
@@ -23,15 +28,23 @@ class JsonRegistryClient(BaseRegistryClient):
             raise ValueError("Only one of url or path can be provided")
 
         if self._url is not None:
+            _validate_registry_text(self._url, field="Registry URL")
             self._registry = Registry.from_url(self._url)
         elif self._path is not None:
             self._registry = Registry.from_path(self._path)
         else:
             self._registry = Registry.from_url(DEFAULT_REGISTRY_URL)
 
+        seen: set[tuple[str, str]] = set()
+        for dataset in self._registry.datasets:
+            key = (dataset.name, dataset.version)
+            if key in seen:
+                raise ValueError(f"Duplicate dataset {dataset.name}@{dataset.version}")
+            seen.add(key)
+
     @property
     def dataset_specs(self) -> dict[str, dict[str, DatasetSpec]]:
-        datasets = defaultdict(dict)
+        datasets: dict[str, dict[str, DatasetSpec]] = defaultdict(dict)
         for dataset in self._registry.datasets:
             datasets[dataset.name][dataset.version] = dataset
         return datasets
@@ -61,10 +74,8 @@ class JsonRegistryClient(BaseRegistryClient):
 
     @override
     async def _get_dataset_metadata(self, name: str) -> DatasetMetadata:
-        if "@" in name:
-            dataset_name, version = name.split("@", 1)
-        else:
-            dataset_name = name
+        dataset_name, version = _parse_dataset_reference(name)
+        if version is None:
             versions = self._get_dataset_versions(dataset_name)
             version = resolve_version(versions)
 
