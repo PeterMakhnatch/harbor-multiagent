@@ -37,6 +37,12 @@ class LLMResponse:
     extra: dict[str, Any] | None = None
 
 
+class LLMRequestTimeoutError(Exception):
+    """Raised when an individual LLM request exceeds its configured deadline."""
+
+    pass
+
+
 class ContextLengthExceededError(Exception):
     """Raised when the LLM response indicates the context length was exceeded."""
 
