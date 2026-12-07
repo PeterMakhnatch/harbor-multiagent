@@ -1,6 +1,10 @@
 import asyncio
 import json
 import logging
+import os
+import re
+import shlex
+import signal
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -17,12 +21,14 @@ from harbor.agents.installed.opencode import OpenCode
 from harbor.agents.protocols import ACPAgentMixin
 from harbor.agents.nop import NopAgent
 from harbor.bridges.acp import (
+    ACPX_CONFIG_FILENAME,
     ACP_TARGET_AGENT_KEY,
     DEFAULT_ACP_PROMPT,
     ACPBridge,
     build_acpx_config,
     extract_target_usage,
     install_acpx,
+    write_acpx_config,
 )
 from harbor.bridges.base import BaseBridge
 from harbor.environments.base import ExecResult
@@ -39,6 +45,8 @@ from harbor.models.trial.config import (
 )
 from harbor.trial.simulated_user import (
     DEFAULT_USER_PERSONA,
+    load_user_persona,
+    load_user_prompt_template,
     render_user_prompt,
     validate_user_agent_version_pin,
     validate_user_prompt_template,
@@ -61,6 +69,165 @@ def _user_config(**bridge_kwargs) -> UserAgentConfig:
         name="claude-code",
         bridge=BridgeConfig(kind=BridgeKind.ACP, **bridge_kwargs),
     )
+
+
+@pytest.fixture(
+    params=[
+        "directory",
+        pytest.param(
+            "fifo",
+            marks=pytest.mark.skipif(
+                not hasattr(os, "mkfifo") or not hasattr(signal, "SIGALRM"),
+                reason="Requires POSIX FIFOs and alarm",
+            ),
+        ),
+        pytest.param(
+            "device",
+            marks=pytest.mark.skipif(
+                not Path("/dev/null").exists(), reason="Requires /dev/null"
+            ),
+        ),
+        "oversized",
+        "invalid_utf8",
+    ]
+)
+def invalid_prompt_file(request, tmp_path, monkeypatch):
+    valid = (
+        '{"inputTokens": 4, "é": '
+        '"{{ instruction }} {{ bridge_instructions }}"}'
+    ).encode("utf-8")
+    monkeypatch.setattr("harbor.bridges.acp.MAX_BRIDGE_FILE_BYTES", len(valid))
+    monkeypatch.setattr(
+        "harbor.trial.simulated_user.MAX_USER_PROMPT_FILE_BYTES", len(valid)
+    )
+    path = tmp_path / "input"
+    if request.param == "directory":
+        path.mkdir()
+    elif request.param == "fifo":
+        # The alarm also makes a regression to a blocking open fail promptly.
+        os.mkfifo(path)
+
+        def fail_on_blocking_read(signum, frame):
+            raise AssertionError(f"Blocked while reading FIFO: {path}")
+
+        previous = signal.signal(signal.SIGALRM, fail_on_blocking_read)
+        signal.alarm(3)
+        try:
+            yield path
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+        return
+    elif request.param == "device":
+        path = Path("/dev/null")
+    elif request.param == "oversized":
+        path.write_bytes(valid + b" ")
+    else:
+        path.write_bytes(valid.replace("é".encode("utf-8"), b"\xff"))
+    yield path
+
+
+@pytest.mark.unit
+class TestBoundedFileReads:
+    @pytest.mark.parametrize("kind", ["prompt", "config"])
+    def test_bridge_rejects_invalid_file(self, kind, invalid_prompt_file, tmp_path):
+        config = BridgeConfig(kind=BridgeKind.ACP)
+        if kind == "prompt":
+            config.prompt_path = invalid_prompt_file
+        else:
+            config.kwargs["acpx_config_path"] = invalid_prompt_file
+        with pytest.raises(ValueError):
+            ACPBridge(config, GeminiCli(logs_dir=tmp_path))
+
+    @pytest.mark.parametrize("loader", [load_user_prompt_template, load_user_persona])
+    def test_user_rejects_invalid_file(self, loader, invalid_prompt_file):
+        with pytest.raises(ValueError):
+            loader(invalid_prompt_file)
+
+    def test_trajectory_ignores_invalid_file(self, invalid_prompt_file, tmp_path):
+        bridge = ACPBridge(
+            BridgeConfig(kind=BridgeKind.ACP), GeminiCli(logs_dir=tmp_path)
+        )
+        context = AgentContext(metadata={"existing": True})
+        bridge.enrich_context(context, invalid_prompt_file)
+        assert context.metadata == {"existing": True}
+
+    def test_files_at_byte_limit_are_accepted(self, tmp_path, monkeypatch):
+        content = '{"inputTokens": 4, "note": "é {{ instruction }} {{ bridge_instructions }}"}'
+        encoded = content.encode("utf-8")
+        monkeypatch.setattr("harbor.bridges.acp.MAX_BRIDGE_FILE_BYTES", len(encoded))
+        monkeypatch.setattr(
+            "harbor.trial.simulated_user.MAX_USER_PROMPT_FILE_BYTES", len(encoded)
+        )
+        path = tmp_path / "input"
+        path.write_bytes(encoded)
+        bridge = ACPBridge(
+            BridgeConfig(
+                kind=BridgeKind.ACP,
+                prompt_path=path,
+                kwargs={"acpx_config_path": path},
+            ),
+            GeminiCli(logs_dir=tmp_path),
+        )
+        assert bridge.prompt() == content
+        assert bridge._acpx_overrides == json.loads(content)
+        assert load_user_prompt_template(path) == content
+        assert load_user_persona(path) == content
+        context = AgentContext()
+        bridge.enrich_context(context, path)
+        assert context.metadata == {"acp_target_usage": json.loads(content)}
+
+    @pytest.mark.parametrize(
+        ("loader", "message"),
+        [
+            (load_user_prompt_template, "User prompt template not found"),
+            (load_user_persona, "User persona not found"),
+        ],
+    )
+    def test_missing_user_file_preserves_error_message(self, loader, message, tmp_path):
+        path = tmp_path / "missing"
+        with pytest.raises(FileNotFoundError, match=f"^{re.escape(f'{message}: {path}')}$"):
+            loader(path)
+
+    def test_missing_bridge_files_raise(self, tmp_path):
+        path = tmp_path / "missing"
+        agent = GeminiCli(logs_dir=tmp_path)
+        with pytest.raises(FileNotFoundError):
+            ACPBridge(BridgeConfig(kind=BridgeKind.ACP, prompt_path=path), agent)
+        message = f"ACPX config path given but file not found: {path}"
+        with pytest.raises(FileNotFoundError, match=f"^{re.escape(message)}$"):
+            ACPBridge(
+                BridgeConfig(kind=BridgeKind.ACP, kwargs={"acpx_config_path": path}),
+                agent,
+            )
+
+    @pytest.mark.parametrize("content", ['[{"inputTokens": 4}]', '{"inputTokens": 4'])
+    def test_config_rejects_and_trajectory_ignores_bad_json(self, content, tmp_path):
+        path = tmp_path / "input.json"
+        path.write_text(content)
+        agent = GeminiCli(logs_dir=tmp_path)
+        with pytest.raises(ValueError):
+            ACPBridge(
+                BridgeConfig(kind=BridgeKind.ACP, kwargs={"acpx_config_path": path}),
+                agent,
+            )
+        bridge = ACPBridge(BridgeConfig(kind=BridgeKind.ACP), agent)
+        context = AgentContext()
+        bridge.enrich_context(context, path)
+        assert context.metadata is None
+
+    def test_trajectory_ignores_missing_file_and_symlink(self, tmp_path):
+        target = tmp_path / "target.json"
+        target.write_text('{"inputTokens": 4}')
+        link = tmp_path / "link.json"
+        link.symlink_to(target)
+        bridge = ACPBridge(
+            BridgeConfig(kind=BridgeKind.ACP), GeminiCli(logs_dir=tmp_path)
+        )
+        for path in (tmp_path / "missing", link):
+            context = AgentContext()
+            bridge.enrich_context(context, path)
+            assert context.metadata is None
 
 
 @pytest.mark.unit
@@ -250,6 +417,41 @@ class TestACPXInstall:
 
         assert result.returncode == 1
         assert result.stderr.strip() == "Missing ACPX prerequisite: bash"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stdout", [None, "", " \n\t"])
+    async def test_reports_empty_install_output(self, stdout):
+        environment = MagicMock()
+        environment.exec = AsyncMock(
+            side_effect=[
+                SimpleNamespace(return_code=0, stdout="", stderr=""),
+                SimpleNamespace(return_code=0, stdout=stdout, stderr=""),
+            ]
+        )
+        with pytest.raises(RuntimeError, match="Could not locate node/ACPX binaries"):
+            await install_acpx(environment)
+
+    @pytest.mark.asyncio
+    async def test_config_write_failure_is_not_masked_by_echo(self, tmp_path):
+        (tmp_path / ACPX_CONFIG_FILENAME).mkdir()
+        environment = MagicMock()
+
+        async def exec_side_effect(*, command):
+            result = subprocess.run(
+                ["/bin/sh", "-c", command],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return SimpleNamespace(
+                return_code=result.returncode, stdout=result.stdout, stderr=result.stderr
+            )
+
+        environment.exec = AsyncMock(side_effect=exec_side_effect)
+        with pytest.raises(RuntimeError, match="Failed to write"):
+            await write_acpx_config(environment, {"timeout": 100})
 
 
 @pytest.mark.unit
@@ -657,6 +859,29 @@ class TestACPExportAndUsage:
         export_command = environment.exec.await_args_list[1].args[0]
         assert export_command.endswith("--output /logs/agent/bridge-trajectory.json")
 
+    @pytest.mark.asyncio
+    async def test_export_passes_literal_output_path(self, tmp_path):
+        bridge = ACPBridge(
+            BridgeConfig(kind=BridgeKind.ACP), GeminiCli(logs_dir=tmp_path)
+        )
+        environment = MagicMock()
+        environment.is_path_mounted.return_value = False
+        environment.exec = AsyncMock(
+            return_value=SimpleNamespace(return_code=0, stderr="")
+        )
+        environment.download_file = AsyncMock()
+        output_path = tmp_path / "bridge 'draft' [copy].json"
+        container_path = f"/logs/agent/{output_path.name}"
+        await bridge.export_trajectory(environment, output_path)
+        assert shlex.split(environment.exec.await_args_list[1].args[0]) == [
+            "acpx",
+            "sessions",
+            "export",
+            "--output",
+            container_path,
+        ]
+        environment.download_file.assert_awaited_once_with(container_path, output_path)
+
     def test_context_enrichment(self, tmp_path: Path):
         path = tmp_path / "bridge-trajectory.json"
         path.write_text(json.dumps({"usage": {"inputTokens": 4}}))
@@ -667,6 +892,38 @@ class TestACPExportAndUsage:
         bridge.enrich_context(context, path)
         assert context.metadata == {"acp_target_usage": {"inputTokens": 4}}
         assert extract_target_usage({"events": []}) is None
+
+    def test_usage_depth_limit_is_inclusive(self, monkeypatch):
+        monkeypatch.setattr("harbor.bridges.acp.MAX_USAGE_DEPTH", 3)
+        usage = {"inputTokens": 1}
+        deep = {"inputTokens": 3}
+        for _ in range(2000):
+            deep = [deep]
+        session = {"events": [[deep, usage, [{"inputTokens": 2}]]]}
+        assert extract_target_usage(session) is usage
+
+    @pytest.mark.parametrize("limit, expected", [(5, 1), (6, 2)])
+    def test_usage_node_limit_counts_scalars(self, monkeypatch, limit, expected):
+        monkeypatch.setattr("harbor.bridges.acp.MAX_USAGE_NODES", limit)
+        session = {"events": [{"inputTokens": 1}, None, {"inputTokens": 2}]}
+        assert extract_target_usage(session) == {"inputTokens": expected}
+
+    def test_usage_skips_cycles_and_continues_to_siblings(self, monkeypatch):
+        monkeypatch.setattr("harbor.bridges.acp.MAX_USAGE_NODES", 5)
+        cycle = []
+        session = {"events": cycle}
+        usage = {"outputTokens": 8}
+        cycle.extend([session, cycle, usage])
+        assert extract_target_usage(session) is usage
+
+    def test_usage_revisits_dag_nodes_in_depth_first_order(self):
+        shared = {"inputTokens": 1}
+        session = {"events": [shared, {"inputTokens": 2}, {"nested": shared}]}
+        assert extract_target_usage(session) is shared
+
+    @pytest.mark.parametrize("value", [None, 7, "inputTokens"])
+    def test_usage_non_container_returns_none(self, value):
+        assert extract_target_usage(value) is None
 
 
 @pytest.mark.unit
