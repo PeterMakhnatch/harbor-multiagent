@@ -7,6 +7,7 @@ import pytest
 
 from harbor.agents.installed.base import ApiRateLimitError, NonZeroAgentExitCodeError
 from harbor.agents.installed.vibe import ApiConnectionError, Vibe, _to_toml
+from harbor.models.agent.context import AgentContext
 
 
 class TestVibeConfig:
@@ -751,8 +752,6 @@ class TestVibeTrajectory:
         }
         self._write_session(temp_dir, messages, metadata)
 
-        from harbor.models.agent.context import AgentContext
-
         context = AgentContext()
         agent.populate_context_post_run(context)
 
@@ -862,8 +861,6 @@ class TestVibeTrajectory:
             {"role": "assistant", "content": "hello"},
         ]
         self._write_session(temp_dir, messages, metadata={})
-
-        from harbor.models.agent.context import AgentContext
 
         context = AgentContext()
         agent.populate_context_post_run(context)
@@ -1022,6 +1019,226 @@ class TestVibeTrajectory:
 
         # No parent link: only the most recent session is converted.
         assert agent._get_session_chain() == [new]
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "vibe-home",
+            "vibe-home/logs/session",
+            "vibe-home/logs/session/session_1",
+            "vibe-home/logs/session/session_1/messages.jsonl",
+        ],
+    )
+    def test_escaping_session_paths_cannot_supply_a_trajectory(self, tmp_path, entry):
+        logs = tmp_path / "logs"
+        agent = Vibe(logs_dir=logs, model_name="custom-model")
+        session = self._write_session(logs, [{"role": "user", "content": "outside"}])
+        path = logs / entry
+        outside = path.rename(tmp_path / "outside")
+        path.symlink_to(outside, target_is_directory=outside.is_dir())
+        artifact = logs / "trajectory.json"
+        artifact.write_text("stale")
+
+        assert agent._get_session_chain() == []
+        assert agent._read_messages(session) == []
+        agent.populate_context_post_run(AgentContext())
+        assert not artifact.exists()
+
+    def test_symlinked_session_inside_logs_is_not_a_candidate(self, tmp_path):
+        session = self._write_session(tmp_path, [{"role": "user", "content": "hi"}])
+        moved = session.rename(tmp_path / "other")
+        session.symlink_to(moved, target_is_directory=True)
+        agent = Vibe(logs_dir=tmp_path, model_name="custom-model")
+
+        assert agent._get_session_chain() == []
+
+    def test_non_regular_messages_file_is_not_a_candidate(self, tmp_path):
+        import os
+
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("requires FIFO support")
+        agent = Vibe(logs_dir=tmp_path, model_name="custom-model")
+        session = self._write_session(tmp_path, [])
+        messages = session / "messages.jsonl"
+        messages.unlink()
+        os.mkfifo(messages)
+
+        assert agent._get_session_chain() == []
+
+    def test_external_metadata_is_ignored_without_losing_messages(self, tmp_path):
+        logs = tmp_path / "logs"
+        agent = Vibe(logs_dir=logs, model_name="custom-model")
+        session = self._write_session(logs, [{"role": "user", "content": "hi"}])
+        outside = tmp_path / "outside"
+        outside.write_text('{"session_id":"outside","stats":{"session_cost":123}}')
+        (session / "meta.json").symlink_to(outside)
+
+        trajectory = agent._convert_sessions_to_trajectory(agent._get_session_chain())
+        assert trajectory is not None
+        assert trajectory.session_id == session.name
+        assert [s.message for s in trajectory.steps] == ["hi"]
+        assert trajectory.final_metrics.total_cost_usd is None
+
+    def test_invalid_utf8_replaced_in_metadata_and_messages(self, temp_dir):
+        session = self._write_session(temp_dir, [])
+        (session / "meta.json").write_bytes(b'{"session_id":"id-\xff"}')
+        (session / "messages.jsonl").write_bytes(b'{"role":"user","content":"hi \xff"}')
+        agent = Vibe(logs_dir=temp_dir, model_name="custom-model")
+
+        trajectory = agent._convert_sessions_to_trajectory(agent._get_session_chain())
+        assert trajectory is not None
+        assert trajectory.session_id == "id-\ufffd"
+        assert trajectory.steps[0].message == "hi \ufffd"
+
+    @pytest.mark.parametrize(
+        ("invalid", "config"),
+        [
+            (["bad"], ["bad"]),
+            ({"bad": 1}, {"active_model": ["bad"]}),
+            ("", {"active_model": ""}),
+        ],
+    )
+    def test_invalid_session_metadata_uses_fallbacks(self, temp_dir, invalid, config):
+        agent = Vibe(logs_dir=temp_dir, model_name="custom-model")
+        session = self._write_session(
+            temp_dir,
+            [{"role": "assistant", "content": "ok"}],
+            {"session_id": invalid, "parent_session_id": invalid, "config": config},
+        )
+
+        trajectory = agent._convert_sessions_to_trajectory(agent._get_session_chain())
+        assert trajectory is not None
+        assert trajectory.session_id == session.name
+        assert (
+            trajectory.agent.model_name
+            == trajectory.steps[0].model_name
+            == "custom-model"
+        )
+
+    def test_malformed_tool_calls_do_not_hide_valid_results(self, temp_dir):
+        agent = Vibe(logs_dir=temp_dir, model_name="custom-model")
+        session = self._write_session(
+            temp_dir,
+            [
+                {"role": "assistant", "content": "start", "tool_calls": {"bad": 1}},
+                {
+                    "role": "assistant",
+                    "content": "call",
+                    "tool_calls": [
+                        "bad",
+                        {"function": ["bad"]},
+                        {"id": ["bad"], "function": {"name": {"bad": 1}}},
+                        {"id": "ok", "function": {"name": "echo"}},
+                    ],
+                },
+                *(
+                    {"role": "tool", "tool_call_id": bad, "content": "ignore"}
+                    for bad in (["bad"], {"bad": 1}, "")
+                ),
+                {"role": "tool", "tool_call_id": "ok", "content": "hello"},
+            ],
+        )
+
+        trajectory = agent._convert_sessions_to_trajectory([session])
+        assert trajectory is not None
+        start, call = trajectory.steps
+        assert start.message == "start" and start.tool_calls is None
+        assert [(tc.tool_call_id, tc.function_name) for tc in call.tool_calls] == [
+            ("", ""),
+            ("ok", "echo"),
+        ]
+        assert [(r.source_call_id, r.content) for r in call.observation.results] == [
+            ("ok", "hello")
+        ]
+
+    @pytest.mark.parametrize(
+        "invalid", [False, True, -1, float("nan"), float("inf"), "1"]
+    )
+    def test_invalid_usage_is_unknown_even_with_pricing(self, temp_dir, invalid):
+        agent = Vibe(
+            logs_dir=temp_dir,
+            model_name="custom-model",
+            extra_env={"VIBE_INPUT_PRICE": "1", "VIBE_OUTPUT_PRICE": "1"},
+        )
+        stats = dict.fromkeys(
+            ("session_prompt_tokens", "session_completion_tokens", "session_cost"),
+            invalid,
+        )
+        self._write_session(
+            temp_dir, [{"role": "user", "content": "hi"}], {"stats": stats}
+        )
+
+        context = AgentContext()
+        agent.populate_context_post_run(context)
+        trajectory = json.loads((temp_dir / "trajectory.json").read_text())
+        assert trajectory["final_metrics"] == {"total_steps": 1}
+        assert (
+            context.n_input_tokens
+            is context.n_output_tokens
+            is context.cost_usd
+            is None
+        )
+
+    def test_invalid_metrics_do_not_discard_valid_zero(self, temp_dir):
+        agent = Vibe(logs_dir=temp_dir, model_name="custom-model")
+        metrics = agent._build_final_metrics(
+            {
+                "stats": {
+                    "session_prompt_tokens": 0,
+                    "session_completion_tokens": 1.0,
+                    "session_cost": 10**400,
+                }
+            },
+            1,
+        )
+
+        assert metrics.total_prompt_tokens == 0
+        assert metrics.total_completion_tokens is None
+        assert metrics.total_cost_usd is None
+
+    @pytest.mark.parametrize("corrupt", [False, True], ids=["missing", "corrupt"])
+    def test_unusable_run_removes_stale_trajectory(self, temp_dir, corrupt):
+        agent = Vibe(logs_dir=temp_dir, model_name="custom-model")
+        if corrupt:
+            session = self._write_session(temp_dir, [])
+            (session / "messages.jsonl").write_text("{")
+        artifact = temp_dir / "trajectory.json"
+        artifact.write_text("stale")
+
+        agent.populate_context_post_run(AgentContext())
+        assert not artifact.exists()
+
+    def test_exclusive_write_preserves_other_file_and_sets_context(
+        self, tmp_path, monkeypatch
+    ):
+        logs = tmp_path / "logs"
+        agent = Vibe(logs_dir=logs, model_name="custom-model")
+        stats = {
+            "session_prompt_tokens": 10,
+            "session_completion_tokens": 2,
+            "session_cost": 0.25,
+        }
+        self._write_session(logs, [{"role": "user", "content": "hi"}], {"stats": stats})
+        outside = tmp_path / "other"
+        outside.write_text("unchanged")
+        artifact = logs / "trajectory.json"
+        get_chain = agent._get_session_chain
+
+        def link_before_conversion():
+            artifact.symlink_to(outside)
+            return get_chain()
+
+        monkeypatch.setattr(agent, "_get_session_chain", link_before_conversion)
+        context = AgentContext()
+        agent.populate_context_post_run(context)
+
+        assert artifact.is_symlink()
+        assert outside.read_text() == "unchanged"
+        assert (context.n_input_tokens, context.n_output_tokens, context.cost_usd) == (
+            10,
+            2,
+            0.25,
+        )
 
 
 class TestTomlWriter:
