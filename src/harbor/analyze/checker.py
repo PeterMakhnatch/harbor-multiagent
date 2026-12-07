@@ -7,11 +7,15 @@ directory of tasks is checked concurrently. Reward 1.0 means a valid check was
 produced.
 """
 
+import heapq
 import json
+import os
+import re
 import shutil
 import tempfile
 import tomllib
 from collections import defaultdict
+from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -35,6 +39,24 @@ PROMPTS_DIR = Path(harbor.analyze.__file__).parent / "prompts"
 CHECK_TASK_TEMPLATE_DIR = Path(harbor.analyze.__file__).parent / "check-task-template"
 
 RESULT_FILENAME = "check-result.json"
+MULTI_AGENT_CHECK_RUBRIC_PATH = PROMPTS_DIR / "check-multiagent-rubric.toml"
+
+_MAX_DISCOVERED = 64
+_SEAT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+
+
+@dataclass(frozen=True, slots=True)
+class TaskArtifactLayout:
+    """Seats and isolation-relevant files of a task; paths are task-relative."""
+
+    is_multi_agent: bool
+    seats: tuple[str, ...]
+    seat_instructions: dict[str, str]
+    compose_files: tuple[str, ...]
+    dockerfiles: tuple[str, ...]
+    verifier_environment_mode: str | None
+    verifier_network_mode: str | None
+    has_dockerignore: bool
 
 
 async def run_checks(
@@ -141,6 +163,161 @@ def _resolve_task_dirs(
     return dirs
 
 
+def _seat_names(value: Any) -> list[str]:
+    """Seat names from a table keyed by seat, or a list of names or named tables."""
+    items = value if isinstance(value, (dict, list)) else ()
+    names = (item.get("name") if isinstance(item, dict) else item for item in items)
+    return [name for name in names if isinstance(name, str)]
+
+
+def discover_task_artifacts(task_dir: Path) -> TaskArtifactLayout:
+    """Describe a task's seats and isolation files without validating the task.
+
+    A missing or malformed task.toml yields no declared seats, and only files
+    that resolve inside the task are reported.
+    """
+    root = task_dir.resolve()
+
+    def contained(path: Path) -> bool:
+        return path.is_file() and path.resolve().is_relative_to(root)
+
+    def find(*patterns: str) -> tuple[str, ...]:
+        found = (
+            path.relative_to(task_dir).as_posix()
+            for pattern in patterns
+            for path in task_dir.glob(pattern)
+            if contained(path)
+        )
+        return tuple(heapq.nsmallest(_MAX_DISCOVERED, found))
+
+    config: dict[str, Any] = {}
+    config_path = task_dir / "task.toml"
+    if contained(config_path):
+        try:
+            config = tomllib.loads(config_path.read_text())
+        except (OSError, ValueError):
+            pass
+    metadata = config.get("metadata")
+    verifier = config.get("verifier")
+
+    def verifier_mode(key: str) -> str | None:
+        value = verifier.get(key) if isinstance(verifier, dict) else None
+        return value if isinstance(value, str) else None
+
+    # [agents.<service>] is this fork's seat table; the others are tolerated spellings.
+    declared = (
+        config.get("agents"),
+        config.get("seats"),
+        metadata.get("seats") if isinstance(metadata, dict) else None,
+    )
+    instructions = {
+        PurePosixPath(file).parent.name: file for file in find("seats/*/instruction.md")
+    }
+    instructions |= {
+        PurePosixPath(file).stem: file for file in find("instructions/*.md")
+    }
+    names = {*instructions, *(n for value in declared for n in _seat_names(value))}
+    seats = tuple(heapq.nsmallest(_MAX_DISCOVERED, filter(_SEAT_NAME.fullmatch, names)))
+    return TaskArtifactLayout(
+        # A bare seat count of 1 declares a single-agent task.
+        is_multi_agent=bool(seats) or any(v and v != 1 for v in declared),
+        seats=seats,
+        seat_instructions={s: instructions[s] for s in seats if s in instructions},
+        compose_files=find(
+            "environment/docker-compose*.yml", "environment/docker-compose*.yaml"
+        ),
+        dockerfiles=find(
+            "environment/Dockerfile*", "environment/*/Dockerfile*", "tests/Dockerfile*"
+        ),
+        verifier_environment_mode=verifier_mode("environment_mode"),
+        verifier_network_mode=verifier_mode("network_mode"),
+        has_dockerignore=contained(task_dir / "environment" / ".dockerignore")
+        or contained(task_dir / ".dockerignore"),
+    )
+
+
+def _render_multi_agent_section(layout: TaskArtifactLayout, task_path: str) -> str:
+    """Point the reviewer at each seat's instruction and the isolation files."""
+
+    def listed(files: tuple[str, ...]) -> str:
+        return ", ".join(f"{task_path}/{file}" for file in files) or "none found"
+
+    lines = [
+        "<multi_agent_layout>",
+        "This is a multi-seat task: several agents each work from their own seat. "
+        "Review every seat's instruction and the files below, not only "
+        "instruction.md.",
+    ]
+    for seat in layout.seats:
+        instruction = layout.seat_instructions.get(seat)
+        lines.append(
+            f"- Seat {seat} instruction: {listed((instruction,) if instruction else ())}"
+        )
+    lines += [
+        f"- Compose files: {listed(layout.compose_files)}",
+        f"- Dockerfiles: {listed(layout.dockerfiles)}",
+        f"- Verifier environment mode: {layout.verifier_environment_mode or 'not set'}",
+        f"- Verifier network mode: {layout.verifier_network_mode or 'not set'}",
+        f"- .dockerignore: {'present' if layout.has_dockerignore else 'missing'}",
+        "</multi_agent_layout>",
+    ]
+    return "\n" + "\n".join(lines) + "\n"
+
+
+def _validate_task_tree(
+    task_dir: Path, max_depth: int = 64, max_entries: int = 1_000_000
+) -> None:
+    """Raise ValueError unless copytree, which follows symlinks, can stage the task.
+
+    Rejects symlinks that are broken or resolve outside the task, directory
+    symlinks that lead back into a directory being traversed, and trees past
+    the depth or entry bounds. ``.git`` is skipped, as it is when copying.
+    """
+    root = task_dir.resolve()
+    # (real directory, depth, real directories whose symlinks led here)
+    stack: list[tuple[Path, int, tuple[Path, ...]]] = [(root, 0, ())]
+    n_entries = 0
+    while stack:
+        directory, depth, crossed = stack.pop()
+        if depth > max_depth:
+            raise ValueError(
+                f"Task '{task_dir}' nests deeper than {max_depth} directories."
+            )
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name == ".git":
+                    continue
+                n_entries += 1
+                if n_entries > max_entries:
+                    raise ValueError(
+                        f"Task '{task_dir}' has more than {max_entries} entries."
+                    )
+                if not entry.is_symlink():
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((Path(entry.path), depth + 1, crossed))
+                    continue
+                link = os.path.relpath(entry.path, root)
+                try:
+                    target = Path(entry.path).resolve(strict=True)
+                except (OSError, RuntimeError) as e:
+                    raise ValueError(
+                        f"Task '{task_dir}' has a broken symlink: {link}"
+                    ) from e
+                if not target.is_relative_to(root):
+                    raise ValueError(
+                        f"Task '{task_dir}' has a symlink that resolves outside "
+                        f"the task: {link} -> {target}"
+                    )
+                if not target.is_dir():
+                    continue
+                if any(d.is_relative_to(target) for d in (*crossed, directory)):
+                    raise ValueError(
+                        f"Task '{task_dir}' has a directory symlink cycle: "
+                        f"{link} -> {target}"
+                    )
+                stack.append((target, depth + 1, (*crossed, directory)))
+
+
 def assemble_check_task(
     task_dir: Path,
     rubric: Rubric,
@@ -151,6 +328,7 @@ def assemble_check_task(
     """Assemble the wrapper task: a prebuilt-image task (no Dockerfile) that
     uploads the task under review to the workdir and validates the agent's result.
     """
+    _validate_task_tree(task_dir)
     if dest.exists():
         shutil.rmtree(dest)
     paths = TaskPaths(dest)
@@ -182,14 +360,21 @@ def assemble_check_task(
     )
     task_path = str(PurePosixPath(workdir) / "task")
 
+    layout = discover_task_artifacts(review_dir)
+    section = (
+        _render_multi_agent_section(layout, task_path) if layout.is_multi_agent else ""
+    )
     rendered = template.format_map(
         defaultdict(
             str,
             file_tree=_build_file_tree(review_dir),
             criteria_guidance=build_criteria_guidance(rubric),
             task_path=task_path,
+            multi_agent_section=section,
         )
     )
+    if section and "{multi_agent_section}" not in template:
+        rendered = f"{rendered.rstrip()}\n\n{section.strip()}"
     output_section = (
         (PROMPTS_DIR / "check-output.txt")
         .read_text()
@@ -301,7 +486,14 @@ def _extract_check_result(
     )
     result_path = paths.artifacts_dir / RESULT_FILENAME
 
-    if (rewards or {}).get("reward") != 1 or not result_path.exists():
+    reward = (rewards or {}).get("reward")
+    # bool is an int subclass (True == 1); only a numeric 1 is a passing reward.
+    passed = (
+        not isinstance(reward, bool)
+        and reward == 1
+        and getattr(trial_result, "reward_valid", True)
+    )
+    if not passed or not result_path.exists():
         reasons = (
             paths.test_stdout_path.read_text().strip()
             if paths.test_stdout_path.exists()
@@ -320,9 +512,10 @@ def _extract_check_result(
 
 
 def _build_file_tree(task_dir: Path) -> str:
-    lines = [
-        path.relative_to(task_dir).as_posix()
+    files = (
+        path.relative_to(task_dir)
         for path in sorted(task_dir.rglob("*"))
         if path.is_file()
-    ]
+    )
+    lines = [file.as_posix() for file in files if ".git" not in file.parts]
     return "\n".join(lines) if lines else "No files found"
