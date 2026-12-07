@@ -1,10 +1,29 @@
 import json
+import keyword
 import tomllib
+import unicodedata
 from enum import Enum
 from pathlib import Path
+from typing import Annotated
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+
+def _text(value: str, allowed: str = "\n\r\t") -> str:
+    if not value.strip() or any(
+        unicodedata.category(char) == "Cc" and char not in allowed for char in value
+    ):
+        raise ValueError("text must be nonblank and contain no control characters")
+    return value
+
+
+def _identifier(value: str) -> str:
+    if not value.isidentifier() or value.startswith("_"):
+        raise ValueError("invalid criterion identifier")
+    if keyword.iskeyword(value) or hasattr(BaseModel, value):
+        raise ValueError("invalid or reserved identifier")
+    return value
 
 
 class CheckOutcome(str, Enum):
@@ -14,30 +33,43 @@ class CheckOutcome(str, Enum):
 
 
 class QualityCheckModel(BaseModel):
-    explanation: str
+    model_config = ConfigDict(extra="forbid")
+    explanation: Annotated[str, AfterValidator(_text)]
     outcome: CheckOutcome
 
 
 class RubricCriterion(BaseModel):
-    name: str
-    description: str
-    guidance: str
+    model_config = ConfigDict(extra="forbid")
+    name: Annotated[str, AfterValidator(_identifier)]
+    description: Annotated[str, AfterValidator(_text)]
+    guidance: Annotated[str, AfterValidator(_text)]
 
 
 class Rubric(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     criteria: list[RubricCriterion]
+
+    @model_validator(mode="after")
+    def validate_unique_names(self):
+        if len({c.name for c in self.criteria}) != len(self.criteria):
+            raise ValueError("criterion names must be unique")
+        return self
 
 
 class QualityCheckResult(BaseModel):
-    checks: dict[str, QualityCheckModel] = Field(default_factory=dict)
-    cost_usd: float | None = None
-    task_name: str | None = None
-    error: str | None = None
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    checks: dict[Annotated[str, AfterValidator(_identifier)], QualityCheckModel] = (
+        Field(default_factory=dict)
+    )
+    cost_usd: float | None = Field(default=None, strict=True, ge=0, allow_inf_nan=False)
+    task_name: Annotated[str, AfterValidator(lambda s: _text(s, ""))] | None = None
+    error: Annotated[str, AfterValidator(_text)] | None = None
 
 
 class CheckReport(BaseModel):
     """Result of checking one or more tasks (one QualityCheckResult per task)."""
 
+    model_config = ConfigDict(extra="forbid")
     results: list[QualityCheckResult]
 
     @property
