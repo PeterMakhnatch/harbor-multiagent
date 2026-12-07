@@ -4,9 +4,12 @@ Devin CLI is installed via ``curl -fsSL https://cli.devin.ai/install.sh | bash``
 """
 
 import json
+import math
+import os
 import shlex
 import sqlite3
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, override
 
 from harbor.agents.agent_auth_resolution import require_credential_env
@@ -31,6 +34,22 @@ from harbor.models.trajectories import (
 )
 from harbor.models.trial.paths import EnvironmentPaths
 from harbor.utils.trajectory_utils import format_trajectory_json
+
+
+def _finite_number(value: object) -> float | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _token_count(value: object, default: int | None = None) -> int | None:
+    if value is None:
+        return default
+    return value if type(value) is int and value >= 0 else None
 
 
 class Devin(BaseInstalledAgent):
@@ -228,16 +247,34 @@ class Devin(BaseInstalledAgent):
                 ),
             )
 
+    def _contained_db_path(self) -> Path | None:
+        db_path = self.logs_dir / "sessions.db"
+        try:
+            logs_root = self.logs_dir.resolve()
+            resolved = db_path.resolve(strict=True)
+            if not resolved.is_relative_to(logs_root) or not resolved.is_file():
+                return None
+            for base in {db_path, resolved}:
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sidecar = base.with_name(base.name + suffix)
+                    if sidecar.is_symlink() or sidecar.exists():
+                        target = sidecar.resolve(strict=True)
+                        if not target.is_relative_to(logs_root) or not target.is_file():
+                            return None
+        except (OSError, RuntimeError):
+            return None
+        return resolved
+
     def _load_messages_from_db(
         self,
     ) -> tuple[list[tuple[dict[str, Any], int | None]], str] | None:
         """Load chat messages (with timestamps) and session ID from the
         Devin CLI session database."""
-        db_path = self.logs_dir / "sessions.db"
-        if not db_path.exists():
+        db_path = self._contained_db_path()
+        if db_path is None:
             return None
 
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
         try:
             # Get the most recent session.
             row = conn.execute(
@@ -247,6 +284,8 @@ class Devin(BaseInstalledAgent):
             if not row:
                 return None
             session_id, main_chain_id = row
+            if not isinstance(session_id, str) or not session_id:
+                return None
 
             rows = conn.execute(
                 "SELECT node_id, parent_node_id, chat_message, created_at "
@@ -256,10 +295,18 @@ class Devin(BaseInstalledAgent):
         finally:
             conn.close()
 
-        nodes = {
-            node_id: (parent_id, json.loads(chat_message), created_at)
-            for node_id, parent_id, chat_message, created_at in rows
-        }
+        nodes = {}
+        for node_id, parent_id, chat_message, created_at in rows:
+            if not isinstance(chat_message, str):
+                continue
+            try:
+                msg = json.loads(chat_message)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(msg, dict):
+                nodes[node_id] = (parent_id, msg, created_at)
+        if not nodes:
+            return None
 
         # The Devin CLI DB stores messages as a forest that can contain
         # abandoned branches. Walk the main chain through parent links to
@@ -267,7 +314,13 @@ class Devin(BaseInstalledAgent):
         if main_chain_id in nodes:
             chain: list[tuple[dict[str, Any], int | None]] = []
             current_id: int | None = main_chain_id
-            while current_id is not None and current_id in nodes:
+            visited: set[Any] = set()
+            while (
+                current_id is not None
+                and current_id in nodes
+                and current_id not in visited
+            ):
+                visited.add(current_id)
                 parent_id, msg, created_at = nodes[current_id]
                 chain.append((msg, created_at))
                 current_id = parent_id
@@ -278,48 +331,66 @@ class Devin(BaseInstalledAgent):
 
     def _load_session_costs(self, session_id: str) -> dict[str, float]:
         """Read cumulative cost totals from the session's metadata JSON."""
-        db_path = self.logs_dir / "sessions.db"
         try:
-            conn = sqlite3.connect(str(db_path))
+            db_path = self._contained_db_path()
+            if db_path is None:
+                return {}
+            conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
             try:
                 row = conn.execute(
                     "SELECT metadata FROM sessions WHERE id = ?1", (session_id,)
                 ).fetchone()
             finally:
                 conn.close()
-            if not row or not row[0]:
+            if not row or not isinstance(row[0], str):
                 return {}
             metadata = json.loads(row[0])
-        except (sqlite3.Error, json.JSONDecodeError) as exc:
+            if not isinstance(metadata, dict):
+                return {}
+        except (sqlite3.Error, OSError, TypeError, ValueError, RecursionError) as exc:
             self.logger.debug(f"Failed to load session costs: {exc}")
             return {}
         costs: dict[str, float] = {}
         for key in ("total_acu_cost", "total_credit_cost"):
-            if isinstance(metadata.get(key), (int, float)):
-                costs[key] = metadata[key]
+            if (cost := _finite_number(metadata.get(key))) is not None and cost >= 0:
+                costs[key] = cost
         return costs
 
     @staticmethod
     def _step_metrics(msg: dict[str, Any]) -> Metrics | None:
         """Build per-step token metrics from the message's provider-reported
         usage (``metadata.metrics``)."""
-        metrics = (msg.get("metadata") or {}).get("metrics")
-        if not isinstance(metrics, dict) or "output_tokens" not in metrics:
+        raw_meta = msg.get("metadata")
+        metrics = raw_meta.get("metrics") if isinstance(raw_meta, dict) else None
+        if not isinstance(metrics, dict):
             return None
-        input_tokens = metrics.get("input_tokens") or 0
-        cache_read = metrics.get("cache_read_tokens") or 0
-        cache_creation = metrics.get("cache_creation_tokens") or 0
+        output = _token_count(metrics.get("output_tokens"))
+        input_tokens = _token_count(metrics.get("input_tokens"), 0)
+        cache_read = _token_count(metrics.get("cache_read_tokens"), 0)
+        cache_creation = _token_count(metrics.get("cache_creation_tokens"), 0)
+        if (
+            output is None
+            or input_tokens is None
+            or cache_read is None
+            or cache_creation is None
+        ):
+            return None
         return Metrics(
             prompt_tokens=input_tokens + cache_read + cache_creation,
-            completion_tokens=metrics.get("output_tokens"),
-            cached_tokens=cache_read or None,
+            completion_tokens=output,
+            cached_tokens=cache_read if cache_read > 0 else None,
         )
 
     @staticmethod
-    def _format_timestamp(created_at: int | None) -> str | None:
-        if created_at is None:
+    def _format_timestamp(created_at: object) -> str | None:
+        timestamp = _finite_number(created_at)
+        if timestamp is None:
             return None
-        return datetime.fromtimestamp(created_at, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            instant = datetime.fromtimestamp(timestamp, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+        return instant.isoformat(timespec="seconds").replace("+00:00", "Z")
 
     def _messages_to_trajectory(
         self,
@@ -334,8 +405,10 @@ class Devin(BaseInstalledAgent):
         # them as observations on the preceding assistant step.
         tool_results: dict[str, str] = {}
         for msg, _ in messages:
-            if msg.get("role") == "tool" and msg.get("tool_call_id"):
-                tool_results[msg["tool_call_id"]] = str(msg.get("content") or "")
+            if isinstance(msg, dict) and msg.get("role") == "tool":
+                call_id = msg.get("tool_call_id")
+                if isinstance(call_id, str) and call_id:
+                    tool_results[call_id] = str(msg.get("content") or "")
 
         steps: list[Step] = []
         step_id = 0
@@ -345,6 +418,8 @@ class Devin(BaseInstalledAgent):
         seen_request_ids: set[str] = set()
 
         for msg, created_at in messages:
+            if not isinstance(msg, dict):
+                continue
             role = msg.get("role", "")
             content = msg.get("content") or ""
             text = content if isinstance(content, str) else str(content)
@@ -356,10 +431,15 @@ class Devin(BaseInstalledAgent):
             if role == "assistant":
                 step_id += 1
                 tool_calls_raw = msg.get("tool_calls")
+                if not isinstance(tool_calls_raw, list):
+                    tool_calls_raw = []
 
                 metrics = self._step_metrics(msg)
-                request_id = (msg.get("metadata") or {}).get("request_id")
-                if metrics and request_id:
+                raw_meta = msg.get("metadata")
+                request_id = (
+                    raw_meta.get("request_id") if isinstance(raw_meta, dict) else None
+                )
+                if metrics and isinstance(request_id, str) and request_id:
                     if request_id in seen_request_ids:
                         metrics = None
                     else:
@@ -381,14 +461,18 @@ class Devin(BaseInstalledAgent):
 
                 atif_tool_calls: list[ToolCall] = []
                 obs_results: list[ObservationResult] = []
-                for tc in tool_calls_raw or []:
+                for tc in tool_calls_raw:
                     if not isinstance(tc, dict):
                         continue
                     # Devin CLI stores tool calls as {id, name, arguments};
                     # fall back to OpenAI-style {id, function: {name, arguments}}.
-                    fn = tc.get("function") or {}
+                    fn = tc.get("function")
+                    if not isinstance(fn, dict):
+                        fn = {}
                     call_id = tc.get("id", "")
                     name = tc.get("name") or fn.get("name", "")
+                    call_id = call_id if isinstance(call_id, str) else ""
+                    name = name if isinstance(name, str) else ""
                     raw_args = tc.get("arguments", fn.get("arguments", {}))
                     try:
                         arguments = (
@@ -396,7 +480,7 @@ class Devin(BaseInstalledAgent):
                             if isinstance(raw_args, str)
                             else raw_args
                         )
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         arguments = {"raw": raw_args}
                     if not isinstance(arguments, dict):
                         arguments = {"value": arguments}
@@ -456,10 +540,11 @@ class Devin(BaseInstalledAgent):
         costs = self._load_session_costs(session_id)
         credit_cost = costs.get("total_credit_cost")
         acu_cost = costs.get("total_acu_cost")
-        if credit_cost:
-            cost_usd = credit_cost
+        if credit_cost is not None and (credit_cost > 0 or acu_cost is None):
+            cost_usd: float | None = credit_cost
         elif acu_cost is not None:
-            cost_usd = acu_cost * self.USD_PER_ACU
+            computed = acu_cost * self.USD_PER_ACU
+            cost_usd = computed if math.isfinite(computed) else None
         else:
             cost_usd = None
 
@@ -484,9 +569,15 @@ class Devin(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        try:
+            if trajectory_path.is_symlink() or trajectory_path.is_file():
+                trajectory_path.unlink()
+        except OSError as exc:
+            self.logger.debug(f"Failed to remove stale trajectory: {exc}")
         try:
             result = self._load_messages_from_db()
-        except (sqlite3.Error, json.JSONDecodeError) as exc:
+        except (sqlite3.Error, json.JSONDecodeError, OSError, ValueError) as exc:
             self.logger.debug(f"Failed to load messages from DB: {exc}")
             return
         if not result:
@@ -501,10 +592,15 @@ class Devin(BaseInstalledAgent):
         if not trajectory:
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
+        if metrics := trajectory.final_metrics:
+            context.n_input_tokens = metrics.total_prompt_tokens
+            context.n_output_tokens = metrics.total_completion_tokens
+            context.n_cache_tokens = metrics.total_cached_tokens
+            context.cost_usd = metrics.total_cost_usd
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(trajectory_path, flags, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(format_trajectory_json(trajectory.to_json_dict()))
         except OSError as exc:
             self.logger.debug(f"Failed to write trajectory: {exc}")
