@@ -31,11 +31,16 @@ class ReadPool:
             )
 
     async def run[T](self, operation: Callable[[], T]) -> T:
-        if self.executor is None:
+        executor = self.executor
+        if executor is None:
             raise APIError("ServiceUnavailable", "The service is shutting down.", 503)
-        return await asyncio.get_running_loop().run_in_executor(
-            self.executor, operation
-        )
+        try:
+            future = asyncio.get_running_loop().run_in_executor(executor, operation)
+        except RuntimeError as exc:
+            raise APIError(
+                "ServiceUnavailable", "The service is shutting down.", 503
+            ) from exc
+        return await future
 
     async def read[T](self, operation: Callable[[Database], T]) -> T:
         def read() -> T:
