@@ -1,7 +1,9 @@
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from typer import Exit
 
+from harbor.auth.errors import AuthenticationError
 from harbor.auth.flows import AuthStatus
 from harbor.cli.auth import SSH_ENV_VARS, _is_ssh_session, login, status
 
@@ -101,6 +103,108 @@ class TestAuthStatusCli:
 
 
 class TestAuthLoginCli:
+    @pytest.mark.parametrize(
+        "callback",
+        [
+            "",
+            "   ",
+            "https://example.test/?code=private-value\x00",
+            "https://example.test/?code=private-value\n",
+            "https://example.test/?code=private-value\x7f",
+            "https://example.test/?code=private-value\x85",
+            "https://example.test/?code=private-value\x9f",
+        ],
+    )
+    def test_rejects_invalid_callback_before_login(self, callback, capsys) -> None:
+        with (
+            patch("harbor.auth.flows.login", AsyncMock()) as run_login,
+            pytest.raises(Exit) as exc_info,
+        ):
+            login(callback_url=callback)
+
+        run_login.assert_not_called()
+        assert exc_info.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "--callback-url" in captured.err
+        assert "private-value" not in captured.out + captured.err
+
+    def test_rejects_malformed_callback_url_without_echoing_it(self, capsys) -> None:
+        with (
+            patch("harbor.auth.flows.login", AsyncMock()) as run_login,
+            pytest.raises(Exit) as exc_info,
+        ):
+            login(callback_url="https://[invalid?code=private-value")
+
+        run_login.assert_not_called()
+        assert exc_info.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "callback URL" in captured.err
+        assert "private-value" not in captured.out + captured.err
+
+    @pytest.mark.parametrize(
+        "callback", ["code-value", "https://example.test/?code=code-value"]
+    )
+    def test_passes_valid_callback(self, callback) -> None:
+        with patch(
+            "harbor.auth.flows.login", AsyncMock(return_value="alice")
+        ) as run_login:
+            login(no_browser=True, callback_url=callback)
+
+        run_login.assert_awaited_once_with(
+            open_browser=False, callback_url=callback, allow_manual=False
+        )
+
+    def test_callback_flow_error_does_not_print_query_values(self, capsys) -> None:
+        with (
+            patch("harbor.auth.flows.finish_login", AsyncMock()) as finish_login,
+            pytest.raises(Exit) as exc_info,
+        ):
+            login(callback_url="https://example.test/?error=private%20detail")
+
+        finish_login.assert_not_called()
+        assert exc_info.value.exit_code == 1
+        captured = capsys.readouterr()
+        output = captured.out + captured.err
+        assert "Login failed" in output
+        assert "private detail" not in output
+        assert "private%20detail" not in output
+
+    def test_callback_exchange_error_does_not_print_code(self, capsys) -> None:
+        with (
+            patch(
+                "harbor.auth.flows.login",
+                AsyncMock(
+                    side_effect=AuthenticationError("Code rejected: private-value")
+                ),
+            ),
+            pytest.raises(Exit) as exc_info,
+        ):
+            login(callback_url="private-value")
+
+        assert exc_info.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "Login failed" in captured.out
+        assert "private-value" not in captured.out + captured.err
+
+    def test_no_callback_preserves_browser_login_guidance(self, capsys) -> None:
+        with (
+            patch(
+                "harbor.auth.flows.login",
+                AsyncMock(
+                    side_effect=AuthenticationError(
+                        "Open https://example.test/authorize then rerun with --callback-url."
+                    )
+                ),
+            ),
+            pytest.raises(Exit) as exc_info,
+        ):
+            login(no_browser=True)
+
+        assert exc_info.value.exit_code == 1
+        output = capsys.readouterr().out
+        assert "https://example.test/authorize" in output
+        assert "--callback-url" in output
+
     @pytest.mark.parametrize("ssh_env_var", SSH_ENV_VARS)
     def test_disables_browser_in_ssh_session(
         self, ssh_env_var, monkeypatch, capsys
