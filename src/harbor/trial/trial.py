@@ -1057,6 +1057,11 @@ class Trial(ABC):
                 ):
                     return await self._verify_with_timeout(verifier, timeout_sec)
 
+    async def _prepare_separate_verifier_env(
+        self, target_env: BaseEnvironment, env_paths: EnvironmentPaths
+    ) -> None:
+        """Prepare trial-specific inputs after artifact upload."""
+
     async def _run_separate_verifier(
         self,
         *,
@@ -1098,6 +1103,7 @@ class Trial(ABC):
                     target_artifacts_dir=env_paths.artifacts_dir,
                     artifacts=artifacts,
                 )
+                await self._prepare_separate_verifier_env(target_env, env_paths)
 
                 verifier = VerifierFactory.create_verifier_from_config(
                     self.config.verifier,
@@ -1579,6 +1585,7 @@ class Trial(ABC):
         self._artifact_handler = ArtifactHandler(
             artifacts=[*self.task.config.artifacts, *self.config.artifacts],
             logger=self.logger,
+            seat_services=self.task.config.agents.keys(),
         )
 
     def _validate_artifact_configuration(self) -> None:
@@ -1587,13 +1594,16 @@ class Trial(ABC):
         base_entries = [*self.task.config.artifacts, *self.config.artifacts]
 
         for collision in validate_artifact_entries(
-            base_entries, convention_source=convention_source
+            base_entries,
+            convention_source=convention_source,
+            seat_services=self.task.config.agents.keys(),
         ):
             self.logger.warning(collision.describe())
         for step in self.task.config.steps or []:
             for collision in validate_artifact_entries(
                 [*base_entries, *step.artifacts],
                 convention_source=convention_source,
+                seat_services=self.task.config.agents.keys(),
             ):
                 self.logger.warning(collision.describe())
 

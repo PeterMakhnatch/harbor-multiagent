@@ -9,10 +9,12 @@ from pathlib import Path, PurePath, PurePosixPath
 from harbor.environments.base import BaseEnvironment, EnvironmentPath
 from harbor.environments.tar_transfer import copy_via_tar
 from harbor.models.task.artifacts import (
+    artifact_is_covered_by,
+    artifact_seat_namespace,
     effective_artifact_service,
     is_convention_entry,
-    artifact_is_covered_by,
     source_host_path,
+    source_relative_path,
     with_convention_entry,
 )
 from harbor.models.task.config import TaskOS
@@ -26,46 +28,31 @@ from harbor.utils.path_safety import directory_move_plan
 _MANIFEST_FILENAME = "manifest.json"
 
 
-def artifact_host_path(artifacts_dir: Path, artifact: ArtifactConfig) -> Path:
-    """Canonical host location of an entry under the artifacts dir.
-
-    Entries with an explicit destination land at that (relative) path;
-    all other entries — regardless of service — mirror their absolute
-    source path directly under the shared ``artifacts/`` base dir
-    (e.g. ``/var/log/x`` → ``artifacts/var/log/x``).
-    """
+def artifact_host_path(
+    artifacts_dir: Path,
+    artifact: ArtifactConfig,
+    *,
+    seat_services: Collection[str] = (),
+) -> Path:
+    """Canonical host location of an entry under the artifacts dir."""
     if artifact.destination:
-        return artifacts_dir / _relative_host_destination(artifact.destination)
-
+        return artifacts_dir / source_relative_path(artifact.destination)
+    namespace = artifact_seat_namespace(artifact, seat_services)
+    if namespace is not None:
+        artifacts_dir /= namespace
     return source_host_path(artifacts_dir, artifact.source)
 
 
-def _relative_host_destination(destination: str) -> Path:
-    destination_path = PurePosixPath(destination)
-    parts = [part for part in destination_path.parts if part not in ("", "/", "..")]
-    return Path(*parts) if parts else Path(".")
-
-
 class ArtifactHandler:
-    """Collects artifacts from agent environments and re-materializes them in
-    separate verifier environments.
+    """Collects artifacts and re-materializes them in verifier environments.
 
-    Host layout (under the trial's ``artifacts/`` dir) — a single flat base dir
-    shared by every compose service:
+    Main and non-seat sidecar outputs mirror their sources beneath the shared
+    artifacts directory. Seat outputs use ``seats/<service>/`` namespaces.
+    Explicit destinations remain host-path overrides for every service.
 
-    - ``<abs source path>`` — source-derived entries from ANY service, mirrored
-      directly under ``artifacts/`` (no per-service subtree). The agent's
-      conventional publish dir lands at ``artifacts/logs/artifacts/``.
-    - ``<destination>`` — entries with an explicit (relative) destination.
-    - ``manifest.json`` — record of every collection attempt.
-
-    Because services share the base dir, two services that export the same
-    source path collide on the host; collection keeps the first and logs a
-    warning for the rest (it never overwrites).
-
-    Verifier-side placement never depends on ``destination``: every entry
-    re-materializes at its original ``source`` path ("no translation"), and
-    the convention dir maps to the verifier's convention dir.
+    Verifier-side placement never depends on ``destination``: main and non-seat
+    entries return to their original source paths, while seat entries are placed
+    beneath the verifier's convention directory in their seat namespaces.
     """
 
     def __init__(
@@ -73,9 +60,11 @@ class ArtifactHandler:
         *,
         artifacts: Sequence[str | ArtifactConfig],
         logger: logging.Logger,
+        seat_services: Collection[str] = (),
     ):
         self.artifacts = list(artifacts)
         self.logger = logger
+        self.seat_services = seat_services
         # (host target path, artifact) claims, in collection order. Scoped to one
         # collection pass (reset via begin_collection) and persists across that
         # pass's main + sidecar phases, so a later entry whose host path equals
@@ -102,7 +91,7 @@ class ArtifactHandler:
         (multi-step re-runs overwrite their own files)."""
         for claimed_target, claimed_artifact in self._claimed_targets:
             if claimed_artifact.source == artifact.source and artifact_is_covered_by(
-                claimed_artifact, artifact
+                claimed_artifact, artifact, seat_services=self.seat_services
             ):
                 continue
             if (
@@ -186,11 +175,11 @@ class ArtifactHandler:
     ) -> None:
         """Re-materialize collected artifacts inside a verifier environment.
 
-        Every entry is uploaded to its original ``source`` path; the
-        convention entry is uploaded to the target environment's convention
-        dir (which differs from the source's only across OSes). Parent
-        directories are created so verifier images do not need to pre-create
-        them.
+        Main and non-seat entries are uploaded to their original ``source`` paths;
+        the convention entry uses the target environment's convention dir. Seat
+        entries use ``<target convention>/seats/<service>/<source-relative>``.
+        Parent directories are created so verifier images do not need to
+        pre-create them.
 
         Each artifact is uploaded from a sanitized copy: it is packed into a tar
         archive and extracted with tarfile's ``data`` filter, which clears
@@ -204,11 +193,23 @@ class ArtifactHandler:
             tempfile.mkdtemp(prefix=".verifier-artifacts-", dir=artifacts_dir.parent)
         )
         try:
-            artifacts = self._normalized_artifacts(artifacts, source_convention)
-            for index, artifact in enumerate(artifacts):
-                host_path = self._host_path(artifacts_dir, artifact, source_convention)
+            entries = self._normalized_artifacts(artifacts, source_convention)
+            entries.sort(
+                key=lambda entry: not is_convention_entry(entry, source_convention)
+            )
+            for index, artifact in enumerate(entries):
+                host_path = artifact_host_path(
+                    artifacts_dir, artifact, seat_services=self.seat_services
+                )
                 if not host_path.exists():
                     continue
+
+                if self.seat_services:
+                    prior = self._find_conflicting_claim(host_path, artifact)
+                    if prior is not None and not artifact_is_covered_by(
+                        prior, artifact, seat_services=self.seat_services
+                    ):
+                        continue
 
                 # Copying is blocking I/O; keep it off the shared event loop.
                 refused = await asyncio.to_thread(
@@ -278,17 +279,20 @@ class ArtifactHandler:
     ) -> ArtifactManifestEntry:
         source = artifact.source
         service = effective_artifact_service(artifact)
-        target = self._host_path(artifacts_dir, artifact, convention_source)
+        target = artifact_host_path(
+            artifacts_dir, artifact, seat_services=self.seat_services
+        )
         manifest_destination = self._manifest_destination(artifacts_dir, target)
 
-        # All services share one flat host base dir, so two services that export
-        # the same path map to the same host target. Keep the first claimant and
-        # skip later ones rather than overwriting (persists across the main and
-        # sidecar collection passes via self._claimed_targets).
+        # Host targets may overlap across services when destinations or flat
+        # non-seat paths coincide. Keep the first claimant and skip later ones
+        # rather than overwriting (claims persist across collection passes).
         prior = self._find_conflicting_claim(target, artifact)
         if prior is not None:
             artifact_type = "file" if PurePosixPath(source).suffix else "directory"
-            if not artifact_is_covered_by(prior, artifact):
+            if not artifact_is_covered_by(
+                prior, artifact, seat_services=self.seat_services
+            ):
                 self.logger.warning(
                     "Artifact collision: source %r (service %r) maps to host path "
                     "%s, which overlaps content already claimed by source %r (service %r); "
@@ -405,14 +409,6 @@ class ArtifactHandler:
             exclude=list(exclude),
         )
 
-    def _host_path(
-        self,
-        artifacts_dir: Path,
-        artifact: ArtifactConfig,
-        convention_source: str,
-    ) -> Path:
-        return artifact_host_path(artifacts_dir, artifact)
-
     def _upload_target_source(
         self,
         artifact: ArtifactConfig,
@@ -422,6 +418,13 @@ class ArtifactHandler:
     ) -> str:
         if is_convention_entry(artifact, source_convention):
             return target_convention
+        namespace = artifact_seat_namespace(artifact, self.seat_services)
+        if namespace is not None:
+            return (
+                PurePosixPath(target_convention)
+                / namespace
+                / source_relative_path(artifact.source)
+            ).as_posix()
         return artifact.source
 
     @staticmethod

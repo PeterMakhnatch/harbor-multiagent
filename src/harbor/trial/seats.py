@@ -20,6 +20,7 @@ from uuid import UUID
 
 from harbor.agents.base import BaseAgent
 from harbor.agents.factory import AgentFactory
+from harbor.environments.base import BaseEnvironment
 from harbor.environments.seat import SeatEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
@@ -30,7 +31,7 @@ from harbor.models.task.verifier_mode import (
     resolve_task_verifier_mode,
 )
 from harbor.models.trial.config import AgentConfig, Participant, TrialConfig
-from harbor.models.trial.paths import TrialPaths
+from harbor.models.trial.paths import EnvironmentPaths, TrialPaths
 from harbor.models.trial.result import ExceptionInfo, SeatResult, TimingInfo
 from harbor.tasks.client import TaskDownloadResult
 from harbor.trial.errors import AgentSetupTimeoutError, AgentTimeoutError
@@ -76,20 +77,19 @@ def check_launch(config: TrialConfig, task: Task) -> None:
         problems.append("agent is set; a seat task takes participants")
     if config.user_agent is not None:
         problems.append("user_agent is not supported for seat tasks")
-    if resolve_task_verifier_mode(task.config) != VerifierEnvironmentMode.SHARED:
-        problems.append("the verifier must run in main (shared mode)")
+    mode = resolve_task_verifier_mode(task.config)
     plan = resolve_trial_network_plan(
         task.config,
         config.agent,
         config.environment,
         config.verifier,
         None,
-        verifier_mode=VerifierEnvironmentMode.SHARED,
+        verifier_mode=mode,
     )
-    if any(
-        policy.network_mode != NetworkMode.PUBLIC
-        for policy in (plan.agent_env_baseline, plan.agent_phase, plan.verifier_phase)
-    ):
+    policies = [plan.agent_env_baseline, plan.agent_phase]
+    if mode == VerifierEnvironmentMode.SHARED:
+        policies.append(plan.verifier_phase)
+    if any(policy.network_mode != NetworkMode.PUBLIC for policy in policies):
         problems.append("seat tasks support only public network_mode")
     if problems:
         raise ValueError(f"Task {task.name} cannot run: {'; '.join(problems)}.")
@@ -303,10 +303,8 @@ class SeatsTrial(SingleStepTrial):
 
     @override
     async def _run(self) -> None:
-        """Mirrors SingleStepTrial._run for one agent per seat: play, collect
-        every seat and the task's artifacts, upload trial/seats/ to main's
-        /logs/seats/, then call Trial._run_verifier and
-        _stop_agent_environment."""
+        """Run every seat, collect its outputs, then run the verifier."""
+        mode = resolve_task_verifier_mode(self.task.config)
         await self._emit(TrialEvent.AGENT_START)
         execution = TimingInfo(started_at=self._now())
         self.result.agent_execution = execution
@@ -317,14 +315,30 @@ class SeatsTrial(SingleStepTrial):
             await self._emit(TrialEvent.AGENT_END)
         await self._collect_seats()
         self._record_seat_errors()
-        await self._collect_artifacts()
-        if not self.config.verifier.disable:
+        await self._collect_artifacts(
+            stop_main_before_sidecars=(mode == VerifierEnvironmentMode.SEPARATE)
+        )
+        if not self.config.verifier.disable and mode == VerifierEnvironmentMode.SHARED:
             await self.agent_environment.upload_dir(
                 self.paths.trial_dir / "seats",
                 (self.agent_env_paths.logs_dir / "seats").as_posix(),
             )
+        if mode == VerifierEnvironmentMode.SEPARATE:
+            await self._stop_agent_environment()
         await self._run_verifier()
-        await self._stop_agent_environment()
+        if mode == VerifierEnvironmentMode.SHARED:
+            await self._stop_agent_environment()
+
+    @override
+    async def _prepare_separate_verifier_env(
+        self, target_env: BaseEnvironment, env_paths: EnvironmentPaths
+    ) -> None:
+        seats_dir = self.paths.trial_dir / "seats"
+        seats_target = (env_paths.logs_dir / "seats").as_posix()
+        result = await target_env.empty_dirs([seats_target], chmod=False)
+        if result is not None and result.return_code != 0:
+            raise RuntimeError(f"Could not clear verifier seat logs at {seats_target}")
+        await target_env.upload_dir(seats_dir, seats_target)
 
     @override
     async def _recover_outputs(self) -> None:
