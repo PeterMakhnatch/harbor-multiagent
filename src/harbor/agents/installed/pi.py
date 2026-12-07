@@ -2,6 +2,7 @@ import base64
 import binascii
 import json
 import shlex
+import sys
 import uuid
 from collections.abc import Iterator
 from itertools import count
@@ -610,21 +611,35 @@ class Pi(BaseInstalledAgent):
                 for metrics in accounting_metrics
                 if metrics.cost_usd is not None
             ]
-            context.cost_usd = sum(costs) if costs else None
+            context.cost_usd = (
+                self._positive_cost(sum(costs))
+                if len(costs) == len(accounting_metrics)
+                else None
+            )
             return
 
         self._populate_context_from_output(context)
 
+    def _in_logs_dir(self, path: Path) -> bool:
+        try:
+            target = path.resolve(strict=path.is_symlink())
+            return target.is_relative_to(self.logs_dir.resolve())
+        except (OSError, RuntimeError):
+            return False
+
     def _load_trajectory(self) -> tuple[Trajectory, list[Metrics]] | None:
         session_dir = self.logs_dir / self._SESSIONS_DIRECTORY
         try:
-            session_files = list(session_dir.glob("*.jsonl"))
+            session_files = []
+            for path in session_dir.glob("*.jsonl"):
+                try:
+                    if self._in_logs_dir(path):
+                        session_files.append((path.stat().st_mtime_ns, path))
+                except OSError:
+                    continue
             if not session_files:
                 return None
-            session_path = max(
-                session_files,
-                key=lambda path: (path.stat().st_mtime_ns, path.name),
-            )
+            _, session_path = max(session_files)
             lines = session_path.read_text().splitlines()
         except (OSError, UnicodeError) as exc:
             self.logger.debug(f"Failed to read Pi session logs: {exc}")
@@ -728,6 +743,8 @@ class Pi(BaseInstalledAgent):
 
         image_path = self.logs_dir / "images" / f"pi_image_{image_index}.{extension}"
         try:
+            if not self._in_logs_dir(image_path):
+                return None, None
             image_path.parent.mkdir(parents=True, exist_ok=True)
             image_path.write_bytes(base64.b64decode(image_data, validate=True))
         except (binascii.Error, OSError, ValueError):
@@ -779,7 +796,19 @@ class Pi(BaseInstalledAgent):
 
     @staticmethod
     def _integer(value: Any) -> int:
-        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+        return value if type(value) is int and value >= 0 else 0
+
+    @staticmethod
+    def _positive_cost(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return None
+        return float(value) if 0 < value <= sys.float_info.max else None
+
+    @classmethod
+    def _add_cost(cls, first: float | None, second: float | None) -> float | None:
+        if first is None or second is None:
+            return None
+        return cls._positive_cost(first + second)
 
     @classmethod
     def _metrics_from_usage(cls, usage: Any) -> Metrics | None:
@@ -806,11 +835,6 @@ class Pi(BaseInstalledAgent):
         total_tokens = cls._integer(usage.get("totalTokens"))
         cost = usage.get("cost")
         cost_total = cost.get("total") if isinstance(cost, dict) else None
-        cost_usd = (
-            float(cost_total)
-            if isinstance(cost_total, int | float) and cost_total > 0
-            else None
-        )
 
         extra = {
             "cache_write_tokens": cache_write_tokens,
@@ -821,7 +845,7 @@ class Pi(BaseInstalledAgent):
             prompt_tokens=input_tokens + cache_read_tokens + cache_write_tokens,
             completion_tokens=output_tokens,
             cached_tokens=cache_read_tokens,
-            cost_usd=cost_usd,
+            cost_usd=cls._positive_cost(cost_total),
             extra=extra,
         )
 
@@ -829,13 +853,12 @@ class Pi(BaseInstalledAgent):
     def _sum_metrics(cls, first: Metrics, second: Metrics) -> Metrics:
         first_extra = first.extra or {}
         second_extra = second.extra or {}
-        costs = [cost for cost in (first.cost_usd, second.cost_usd) if cost is not None]
         return Metrics(
             prompt_tokens=(first.prompt_tokens or 0) + (second.prompt_tokens or 0),
             completion_tokens=(first.completion_tokens or 0)
             + (second.completion_tokens or 0),
             cached_tokens=(first.cached_tokens or 0) + (second.cached_tokens or 0),
-            cost_usd=sum(costs) if costs else None,
+            cost_usd=cls._add_cost(first.cost_usd, second.cost_usd),
             extra={
                 key: cls._integer(first_extra.get(key))
                 + cls._integer(second_extra.get(key))
@@ -863,7 +886,7 @@ class Pi(BaseInstalledAgent):
         total_cache_write_tokens = 0
         total_reasoning_tokens = 0
         total_pi_tokens = 0
-        total_cost = 0.0
+        total_cost: float | None = 0.0
         image_indexes = count(1)
 
         def add_usage(usage: Any, *, copied: bool) -> Metrics | None:
@@ -888,7 +911,7 @@ class Pi(BaseInstalledAgent):
                 )
                 total_reasoning_tokens += self._integer(extra.get("reasoning_tokens"))
                 total_pi_tokens += self._integer(extra.get("pi_total_tokens"))
-                total_cost += metrics.cost_usd or 0.0
+                total_cost = self._add_cost(total_cost, metrics.cost_usd)
             return metrics
 
         for position, event in events:
@@ -1044,13 +1067,14 @@ class Pi(BaseInstalledAgent):
                 )
                 steps.append(step)
                 for tool_call in tool_calls:
-                    call_steps[tool_call.tool_call_id] = step
+                    if tool_call.tool_call_id:
+                        call_steps[tool_call.tool_call_id] = step
                 continue
             if role != "toolResult":
                 continue
 
             tool_call_id = message.get("toolCallId")
-            if not isinstance(tool_call_id, str):
+            if not isinstance(tool_call_id, str) or not tool_call_id:
                 continue
             step = call_steps.get(tool_call_id)
             if step is None:
@@ -1122,7 +1146,7 @@ class Pi(BaseInstalledAgent):
                 total_prompt_tokens=total_prompt_tokens,
                 total_completion_tokens=total_completion_tokens,
                 total_cached_tokens=total_cached_tokens,
-                total_cost_usd=total_cost if total_cost > 0 else None,
+                total_cost_usd=total_cost or None,
                 total_steps=sum(step.is_copied_context is not True for step in steps),
                 extra={
                     "cache_write_tokens": total_cache_write_tokens,
@@ -1146,37 +1170,44 @@ class Pi(BaseInstalledAgent):
 
     def _populate_context_from_output(self, context: AgentContext) -> None:
         output_file = self.logs_dir / self._OUTPUT_FILENAME
-        if not output_file.exists():
+        try:
+            if not self._in_logs_dir(output_file):
+                return
+            lines = output_file.read_text().splitlines()
+        except (OSError, UnicodeError):
             return
 
         total_input_tokens = 0
         total_output_tokens = 0
         total_cache_read_tokens = 0
-        total_cache_write_tokens = 0
-        total_cost = 0.0
+        total_cost: float | None = 0.0
 
-        for line in output_file.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
+        for line in lines:
             try:
                 event = json.loads(line)
-                if event.get("type") == "message_end":
-                    message = event.get("message") or {}
-                    if message.get("role") in {"assistant", "toolResult"}:
-                        usage = message.get("usage") or {}
-                        total_input_tokens += usage.get("input", 0)
-                        total_output_tokens += usage.get("output", 0)
-                        total_cache_read_tokens += usage.get("cacheRead", 0)
-                        total_cache_write_tokens += usage.get("cacheWrite", 0)
-                        cost = usage.get("cost") or {}
-                        total_cost += cost.get("total", 0.0)
-            except (json.JSONDecodeError, AttributeError, TypeError):
+            except json.JSONDecodeError:
                 continue
+            if not isinstance(event, dict) or event.get("type") != "message_end":
+                continue
+            message = event.get("message")
+            if not isinstance(message, dict) or message.get("role") not in (
+                "assistant",
+                "toolResult",
+            ):
+                continue
+            usage = message.get("usage")
+            if usage is None:
+                continue
+            metrics = self._metrics_from_usage(usage)
+            if metrics is None:
+                total_cost = None
+                continue
+            total_input_tokens += metrics.prompt_tokens or 0
+            total_output_tokens += metrics.completion_tokens or 0
+            total_cache_read_tokens += metrics.cached_tokens or 0
+            total_cost = self._add_cost(total_cost, metrics.cost_usd)
 
-        context.n_input_tokens = (
-            total_input_tokens + total_cache_read_tokens + total_cache_write_tokens
-        )
+        context.n_input_tokens = total_input_tokens
         context.n_output_tokens = total_output_tokens
         context.n_cache_tokens = total_cache_read_tokens
-        context.cost_usd = total_cost if total_cost > 0 else None
+        context.cost_usd = total_cost or None
