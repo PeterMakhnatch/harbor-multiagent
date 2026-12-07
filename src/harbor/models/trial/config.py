@@ -250,6 +250,21 @@ def validate_participants(participants: list[Participant]) -> list[Participant]:
     return participants
 
 
+class SeatScaleConfig(BaseModel):
+    """How a seat trial paces many seats. A ``None`` bound is no bound, and a
+    ``None`` readiness timeout is the environment build timeout. Play has no
+    bound by default: with one, later seats wait for earlier ones to end,
+    which deadlocks seats that talk to each other."""
+
+    max_concurrent_setup: int | None = Field(default=16, ge=1)
+    max_concurrent_play: int | None = Field(default=None, ge=1)
+    max_concurrent_collect: int | None = Field(default=16, ge=1)
+    readiness_batch_size: int = Field(default=16, ge=1)
+    readiness_timeout_sec: float | None = Field(default=None, gt=0)
+    startup_stagger_sec: float = Field(default=0.0, ge=0.0)
+    startup_jitter_sec: float = Field(default=0.0, ge=0.0)
+
+
 class UserAgentConfig(AgentConfig):
     user_persona_path: Path | None = None
     user_prompt_template_path: Path | None = None
@@ -561,6 +576,11 @@ class TrialConfig(BaseModel):
         default_factory=list,
         exclude_if=lambda v: not v,
         description="One agent per seat of a task with [agents.<service>] seats.",
+    )
+    seat_scale: SeatScaleConfig = Field(
+        default_factory=SeatScaleConfig,
+        exclude_if=lambda v: v == SeatScaleConfig(),
+        description="Concurrency, readiness and startup pacing for seat tasks.",
     )
     user_agent: UserAgentConfig | None = Field(
         default=None,
