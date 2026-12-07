@@ -360,3 +360,241 @@ class TestRovodevCliToolHandling:
         # Verify content was truncated
         assert len(obs.content) < len(large_output)
         assert "truncated" in obs.content
+
+
+@pytest.fixture
+def session_file(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    session = logs / "rovodev_session_context.json"
+    session.write_text(
+        json.dumps(
+            {
+                "id": "current",
+                "message_history": [
+                    {
+                        "kind": "response",
+                        "parts": [{"part_kind": "text", "content": "hello"}],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 7,
+                    "cache_read_tokens": 2,
+                    "output_tokens": 3,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return session
+
+
+def test_escaping_session_and_stale_trajectory_links(tmp_path, session_file):
+    logs = session_file.parent
+    agent = RovodevCli(logs_dir=logs)
+    outside = session_file.rename(tmp_path / "outside.json")
+    original = outside.read_bytes()
+    session_file.symlink_to(outside)
+    trajectory = logs / "trajectory.json"
+    trajectory.symlink_to(outside)
+
+    assert agent._get_session_file() is None
+    assert agent._load_session_context(session_file) is None
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    assert context.is_empty()
+    assert not trajectory.is_symlink()
+    assert not trajectory.exists()
+    assert outside.read_bytes() == original
+
+
+def test_replaces_stale_trajectory_link_with_regular_file(tmp_path, session_file):
+    logs = session_file.parent
+    contained = session_file.rename(logs / "current.json")
+    session_file.symlink_to(contained)
+    outside = tmp_path / "previous.json"
+    outside.write_bytes(b"previous")
+    trajectory = logs / "trajectory.json"
+    trajectory.symlink_to(outside)
+
+    RovodevCli(logs_dir=logs).populate_context_post_run(AgentContext())
+    assert outside.read_bytes() == b"previous"
+    assert not trajectory.is_symlink()
+    assert json.loads(trajectory.read_text())["session_id"] == "current"
+
+
+def test_rejects_session_directory_and_removes_stale_file(tmp_path):
+    (tmp_path / "rovodev_session_context.json").mkdir()
+    trajectory = tmp_path / "trajectory.json"
+    trajectory.write_bytes(b"previous")
+    agent = RovodevCli(logs_dir=tmp_path)
+
+    assert agent._get_session_file() is None
+    agent.populate_context_post_run(AgentContext())
+    assert not trajectory.exists()
+
+
+def test_escaping_logs_directory_keeps_trajectory_untouched(tmp_path, session_file):
+    trial = tmp_path / "trial"
+    trial.mkdir()
+    logs = trial / "logs"
+    logs.symlink_to(session_file.parent, target_is_directory=True)
+    trajectory = session_file.parent / "trajectory.json"
+    trajectory.write_bytes(b"previous")
+    context = AgentContext()
+
+    RovodevCli(logs_dir=logs).populate_context_post_run(context)
+    assert context.is_empty()
+    assert trajectory.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'["id", "message_history", "usage"]',
+        b'{"id":"current","message_history":{},"usage":{}}',
+        b'{"id":"current","message_history":['
+        + b"[" * 10000
+        + b"]" * 10000
+        + b'],"usage":{}}',
+    ],
+    ids=["non-object", "non-list-history", "deep-nesting"],
+)
+def test_invalid_session_is_rejected(session_file, data):
+    session_file.write_bytes(data)
+    assert (
+        RovodevCli(logs_dir=session_file.parent)._load_session_context(session_file)
+        is None
+    )
+
+
+def test_session_decodes_invalid_utf8_with_replacement(session_file):
+    session_file.write_bytes(session_file.read_bytes().replace(b"hello", b"hi\xff"))
+    logs = session_file.parent
+    RovodevCli(logs_dir=logs).populate_context_post_run(AgentContext())
+    trajectory = json.loads((logs / "trajectory.json").read_text(encoding="utf-8"))
+    assert trajectory["steps"][0]["message"] == "hi\ufffd"
+
+
+def test_malformed_history_preserves_valid_steps_and_tool_returns(tmp_path):
+    agent = RovodevCli(logs_dir=tmp_path)
+    history = [
+        None,
+        {"kind": "request", "parts": 1},
+        {"kind": "response", "parts": None},
+        {
+            "kind": "request",
+            "timestamp": "2024-01-01T00:00:00Z",
+            "parts": [False, {"part_kind": "user-prompt", "content": "task"}],
+        },
+        {
+            "kind": "response",
+            "parts": [
+                None,
+                {"part_kind": "tool-call", "tool_name": "read", "tool_call_id": "1"},
+            ],
+        },
+        {
+            "kind": "request",
+            "parts": [
+                3,
+                {"part_kind": "tool-return", "tool_call_id": "1", "content": "result"},
+            ],
+        },
+    ]
+    prompt, response = agent._process_message_history(history)
+    assert (prompt.step_id, prompt.message) == (1, "task")
+    assert (response.step_id, response.tool_calls[0].function_name) == (2, "read")
+    assert response.observation.results[0].content == "result"
+
+
+@pytest.mark.parametrize("bad", [True, -1, "5", 1.5])
+def test_step_and_final_metrics_reject_invalid_counts(tmp_path, bad):
+    agent = RovodevCli(logs_dir=tmp_path)
+    usage = dict.fromkeys(
+        (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "input_audio_tokens",
+            "output_audio_tokens",
+            "requests",
+            "tool_calls",
+        ),
+        bad,
+    )
+    step = agent._build_rovodev_metrics(usage)
+    assert (step.prompt_tokens, step.completion_tokens, step.cached_tokens) == (
+        None,
+        None,
+        None,
+    )
+    assert "cache_write_tokens" not in (step.extra or {})
+
+    final = agent._build_final_metrics({"usage": usage})
+    assert (
+        final.total_prompt_tokens,
+        final.total_completion_tokens,
+        final.total_cached_tokens,
+    ) == (None, None, None)
+    for field in (
+        "cache_write_tokens",
+        "input_audio_tokens",
+        "output_audio_tokens",
+        "requests",
+        "tool_calls",
+    ):
+        assert final.extra.get(field) is None
+
+    usage["cache_read_tokens"] = 4
+    assert agent._build_rovodev_metrics(usage).prompt_tokens == 4
+    assert agent._build_final_metrics({"usage": usage}).total_prompt_tokens == 4
+
+
+def test_non_object_usage_and_details(tmp_path):
+    agent = RovodevCli(logs_dir=tmp_path)
+    assert agent._build_rovodev_metrics(["invalid"]) is None
+    final = agent._build_final_metrics({"usage": ["invalid"]})
+    assert final.total_prompt_tokens is None
+    assert final.extra is None
+
+    usage = {"input_tokens": 7, "details": [["not", "an object"]]}
+    step = agent._build_rovodev_metrics(usage)
+    assert step.prompt_tokens == 7
+    assert step.extra is None
+    final = agent._build_final_metrics({"usage": usage})
+    assert final.total_prompt_tokens == 7
+    assert "usage_details" not in final.extra
+
+
+@pytest.mark.parametrize("missing_usage", [False, True])
+def test_trajectory_write_error_preserves_context(session_file, missing_usage):
+    if missing_usage:
+        data = json.loads(session_file.read_text())
+        data["usage"] = {}
+        session_file.write_text(json.dumps(data))
+    logs = session_file.parent
+    (logs / "trajectory.json").mkdir()
+    context = AgentContext(cost_usd=1)
+
+    RovodevCli(logs_dir=logs).populate_context_post_run(context)
+    assert (logs / "trajectory.json").is_dir()
+    assert context.cost_usd is None
+    assert (
+        context.n_input_tokens,
+        context.n_cache_tokens,
+        context.n_output_tokens,
+    ) == ((0, 0, 0) if missing_usage else (9, 2, 3))
+
+
+def test_stale_trajectory_is_not_overwritten_if_unlink_fails(session_file):
+    logs = session_file.parent
+    trajectory = logs / "trajectory.json"
+    trajectory.write_bytes(b"previous")
+    context = AgentContext()
+    with patch.object(type(trajectory), "unlink", side_effect=PermissionError):
+        RovodevCli(logs_dir=logs).populate_context_post_run(context)
+
+    assert trajectory.read_bytes() == b"previous"
+    assert context.n_input_tokens == 9
