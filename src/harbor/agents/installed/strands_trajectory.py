@@ -55,10 +55,23 @@ def _reasoning(blocks: list[dict[str, Any]]) -> str | None:
         content = block.get("reasoningContent") if isinstance(block, dict) else None
         if not isinstance(content, dict):
             continue
-        text = content.get("reasoningText", {}).get("text")
-        if text:
+        reasoning = content.get("reasoningText")
+        if isinstance(reasoning, dict) and (text := reasoning.get("text")):
             parts.append(str(text))
     return "\n".join(parts) or None
+
+
+def _tool_arguments(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    if isinstance(value, dict):
+        return value
+    return {} if value is None else {"value": value}
 
 
 def _tool_calls(blocks: list[dict[str, Any]]) -> list[ToolCall]:
@@ -71,7 +84,7 @@ def _tool_calls(blocks: list[dict[str, Any]]) -> list[ToolCall]:
             ToolCall(
                 tool_call_id=str(tool_use.get("toolUseId") or uuid4()),
                 function_name=str(tool_use.get("name") or "unknown"),
-                arguments=tool_use.get("input") or {},
+                arguments=_tool_arguments(tool_use.get("input")),
             )
         )
     return calls
@@ -101,16 +114,20 @@ def _tool_results(blocks: list[dict[str, Any]]) -> list[ObservationResult]:
         if not isinstance(tool_result, dict):
             continue
         rendered: list[str] = []
-        for part in tool_result.get("content", []):
+        parts = tool_result.get("content")
+        for part in parts if isinstance(parts, list) else ():
             if isinstance(part, dict) and "text" in part:
                 rendered.append(str(part["text"]))
             elif isinstance(part, dict) and "json" in part:
                 rendered.append(json.dumps(part["json"], sort_keys=True))
             else:
                 rendered.append(str(part))
+        call_id = tool_result.get("toolUseId")
         results.append(
             ObservationResult(
-                source_call_id=tool_result.get("toolUseId"),
+                source_call_id=call_id
+                if isinstance(call_id, str) and call_id
+                else None,
                 content="\n".join(rendered) or None,
                 extra=(
                     {"status": tool_result["status"]}
@@ -122,35 +139,35 @@ def _tool_results(blocks: list[dict[str, Any]]) -> list[ObservationResult]:
     return results
 
 
+def _nonneg_int(value: Any) -> int | None:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        return None
+    return value
+
+
 def _usage_counts(
     usage: dict[str, Any],
     *,
     model_provider: str | None,
 ) -> tuple[int | None, int | None, int | None, int | None]:
-    if not any(
-        usage.get(key) is not None
-        for key in (
-            "inputTokens",
-            "cacheReadInputTokens",
-            "cacheWriteInputTokens",
-            "outputTokens",
-        )
-    ):
+    input_tokens = _nonneg_int(usage.get("inputTokens"))
+    output_tokens = _nonneg_int(usage.get("outputTokens"))
+    cache_read = _nonneg_int(usage.get("cacheReadInputTokens"))
+    cache_write = _nonneg_int(usage.get("cacheWriteInputTokens"))
+    if all(v is None for v in (input_tokens, output_tokens, cache_read, cache_write)):
         return None, None, None, None
 
-    input_tokens = usage.get("inputTokens") or 0
-    output_tokens = usage.get("outputTokens") or 0
-    cache_read = usage.get("cacheReadInputTokens") or 0
-    cache_write = usage.get("cacheWriteInputTokens") or 0
-    total_tokens = usage.get("totalTokens")
-    cache_tokens = cache_read + cache_write
+    input_tokens = input_tokens or 0
+    cache_read = cache_read or 0
+    total_tokens = _nonneg_int(usage.get("totalTokens"))
+    cache_tokens = cache_read + (cache_write or 0)
     cache_is_separate_from_input = (
         model_provider == _ANTHROPIC_MODEL_PROVIDER
         or total_tokens is None
-        or input_tokens + output_tokens + cache_tokens == total_tokens
+        or input_tokens + (output_tokens or 0) + cache_tokens == total_tokens
     )
     prompt_tokens = input_tokens + (cache_tokens if cache_is_separate_from_input else 0)
-    return prompt_tokens, usage.get("outputTokens"), cache_read, cache_write
+    return prompt_tokens, output_tokens, cache_read, cache_write
 
 
 def _usage_metrics(
@@ -172,11 +189,9 @@ def _usage_metrics(
         prompt_tokens=prompt,
         completion_tokens=completion,
         cached_tokens=cached,
-        extra=(
-            {"cache_write_input_tokens": cache_write}
-            if usage.get("cacheWriteInputTokens") is not None
-            else None
-        ),
+        extra={"cache_write_input_tokens": cache_write}
+        if cache_write is not None
+        else None,
     )
 
 
@@ -190,7 +205,9 @@ def _messages(
             event.get("timestamp") if isinstance(event.get("timestamp"), str) else None,
         )
         for event in events
-        if event.get("kind") == "message" and isinstance(event.get("message"), dict)
+        if isinstance(event, dict)
+        and event.get("kind") == "message"
+        and isinstance(event.get("message"), dict)
     ]
 
 
@@ -214,7 +231,7 @@ def _matching_agent_step(
     steps: list[Step],
     source_call_id: str | None,
 ) -> Step | None:
-    if source_call_id is None:
+    if not source_call_id:
         return None
     for step in reversed(steps):
         if step.source != "agent" or not step.tool_calls:
@@ -279,11 +296,11 @@ def _step_usage(
         if metrics.cached_tokens is not None:
             cached += metrics.cached_tokens
             has_cached = True
-        if metrics.extra is not None and isinstance(
-            metrics.extra.get("cache_write_input_tokens"), int
-        ):
-            cache_write += metrics.extra["cache_write_input_tokens"]
-            has_cache_write = True
+        if metrics.extra:
+            count = _nonneg_int(metrics.extra.get("cache_write_input_tokens"))
+            if count is not None:
+                cache_write += count
+                has_cache_write = True
 
     return (
         prompt if has_prompt else None,
@@ -306,6 +323,7 @@ def convert_strands_to_atif(
 
     raw_model = result.get("observed_model")
     model = raw_model if isinstance(raw_model, dict) else {}
+    model_id = model.get("model_id")
     raw_model_provider = model.get("provider")
     model_provider = raw_model_provider if isinstance(raw_model_provider, str) else None
 
@@ -406,7 +424,7 @@ def convert_strands_to_atif(
         agent=Agent(
             name=agent_name,
             version=agent_version,
-            model_name=model.get("model_id"),
+            model_name=model_id if isinstance(model_id, str) else None,
             tool_definitions=_tool_definitions(tools) or None,
             extra={
                 key: value for key, value in agent_extra.items() if value is not None
