@@ -19,6 +19,7 @@ from harbor.models.task.config import TaskOS
 from harbor.models.trial.artifact_manifest import (
     ArtifactManifest,
     ArtifactManifestEntry,
+    compute_artifact_digest,
 )
 from harbor.models.trial.config import ArtifactConfig
 from harbor.utils.path_safety import directory_move_plan
@@ -231,7 +232,9 @@ class ArtifactHandler:
                     target_convention=target_convention,
                 )
                 if copy.is_dir():
-                    await target_env.empty_dirs([target_source], chmod=True)
+                    await target_env.empty_dirs(
+                        [target_source], chmod=True, sticky=False
+                    )
                     await target_env.upload_dir(
                         source_dir=copy,
                         target_dir=target_source,
@@ -240,7 +243,7 @@ class ArtifactHandler:
 
                 parent = PurePosixPath(target_source).parent.as_posix()
                 if parent and parent != target_source:
-                    await target_env.ensure_dirs([parent], chmod=True)
+                    await target_env.ensure_dirs([parent], chmod=True, sticky=False)
                 await target_env.upload_file(
                     source_path=copy,
                     target_path=target_source,
@@ -315,7 +318,7 @@ class ArtifactHandler:
             and source_env.is_path_mounted(source, target)
             and not artifact.exclude
         ):
-            return self._record_mounted_artifacts_dir(
+            return await self._record_mounted_artifacts_dir(
                 source=source,
                 target=target,
                 manifest_destination=manifest_destination,
@@ -363,6 +366,9 @@ class ArtifactHandler:
                 )
                 artifact_type = "file"
 
+            sha256, size_bytes = await asyncio.to_thread(
+                compute_artifact_digest, target
+            )
             return ArtifactManifestEntry(
                 source=source,
                 destination=manifest_destination,
@@ -370,6 +376,8 @@ class ArtifactHandler:
                 status="ok",
                 service=artifact.service,
                 exclude=list(artifact.exclude) if is_dir else [],
+                sha256=sha256,
+                size_bytes=size_bytes,
             )
         except Exception:
             self.logger.debug(
@@ -386,7 +394,7 @@ class ArtifactHandler:
                 exclude=list(artifact.exclude) if is_dir else [],
             )
 
-    def _record_mounted_artifacts_dir(
+    async def _record_mounted_artifacts_dir(
         self,
         *,
         source: str,
@@ -396,6 +404,12 @@ class ArtifactHandler:
         exclude: Sequence[str],
     ) -> ArtifactManifestEntry:
         has_contents = target.exists() and any(target.iterdir())
+        sha256: str | None = None
+        size_bytes: int | None = 0
+        if has_contents:
+            sha256, size_bytes = await asyncio.to_thread(
+                compute_artifact_digest, target
+            )
         return ArtifactManifestEntry(
             source=source,
             destination=manifest_destination,
@@ -403,6 +417,8 @@ class ArtifactHandler:
             status="ok" if has_contents else "empty",
             service=service,
             exclude=list(exclude),
+            sha256=sha256,
+            size_bytes=size_bytes,
         )
 
     def _host_path(

@@ -97,7 +97,9 @@ async def test_reset_dirs_uses_linux_shell_and_root(tmp_path: Path) -> None:
             "command": (
                 "rm -rf /logs/verifier /tests && "
                 "mkdir -p /logs/verifier /tests && "
-                "chmod 777 /logs/verifier"
+                "chmod 1777 /logs/verifier && "
+                r"find /logs -maxdepth 0 \( -perm -0020 -o -perm -0002 \) "
+                "! -perm -1000 -exec chmod +t {} +"
             ),
             "cwd": None,
             "env": None,
@@ -153,7 +155,9 @@ async def test_ensure_dirs_uses_linux_shell_and_root(tmp_path: Path) -> None:
         {
             "command": (
                 "mkdir -p /logs/verifier /logs/artifacts && "
-                "chmod 777 /logs/verifier /logs/artifacts"
+                "chmod 1777 /logs/verifier /logs/artifacts && "
+                r"find /logs -maxdepth 0 \( -perm -0020 -o -perm -0002 \) "
+                "! -perm -1000 -exec chmod +t {} +"
             ),
             "cwd": None,
             "env": None,
@@ -180,7 +184,9 @@ async def test_empty_dirs_uses_linux_shell_and_root(tmp_path: Path) -> None:
                 "mkdir -p /logs/verifier && "
                 "find /logs/verifier -mindepth 1 -maxdepth 1 "
                 "-exec rm -rf -- {} + && "
-                "chmod 777 /logs/verifier"
+                "chmod 1777 /logs/verifier && "
+                r"find /logs -maxdepth 0 \( -perm -0020 -o -perm -0002 \) "
+                "! -perm -1000 -exec chmod +t {} +"
             ),
             "cwd": None,
             "env": None,
