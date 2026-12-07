@@ -13,7 +13,10 @@ References:
 
 import hashlib
 import json
+import math
+import os
 import shlex
+import stat
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -146,19 +149,29 @@ def _agent_event(event: dict[str, Any]) -> dict[str, Any]:
     return agent_event
 
 
+def _non_negative_int(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
 def _model_usage_fields(usage: dict[str, Any]) -> tuple[int, int, int, float | None]:
     """Extract the token and cost fields shared by all Junie usage records."""
-    prompt_tokens = int(usage.get("inputTokens") or 0)
-    completion_tokens = int(usage.get("outputTokens") or 0)
-    cached_tokens = int(usage.get("cacheInputTokens") or 0) + int(
-        usage.get("cacheCreateTokens") or 0
-    )
+    prompt_tokens = _non_negative_int(usage.get("inputTokens"))
+    completion_tokens = _non_negative_int(usage.get("outputTokens"))
+    cached_tokens = _non_negative_int(
+        usage.get("cacheInputTokens")
+    ) + _non_negative_int(usage.get("cacheCreateTokens"))
     cost = usage.get("cost")
-    cost_usd = (
-        float(cost)
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool)
-        else None
-    )
+    try:
+        cost_usd = (
+            float(cost)
+            if isinstance(cost, (int, float))
+            and not isinstance(cost, bool)
+            and cost >= 0
+            and math.isfinite(cost)
+            else None
+        )
+    except OverflowError:  # A JSON integer can exceed the float range.
+        cost_usd = None
     return prompt_tokens, completion_tokens, cached_tokens, cost_usd
 
 
@@ -784,32 +797,74 @@ class Junie(BaseInstalledAgent):
     # Trajectory conversion
     # ------------------------------------------------------------------
 
+    def _contained_path(self, path: Path, file_type: int) -> Path | None:
+        try:
+            if self.logs_dir.is_symlink():
+                return None
+            root = self.logs_dir.resolve(strict=False)
+            resolved = path.resolve(strict=True)
+            if (
+                resolved.is_relative_to(root)
+                and stat.S_IFMT(resolved.stat().st_mode) == file_type
+            ):
+                return resolved
+        except (
+            OSError,
+            RuntimeError,
+        ):  # Symlink loops raise RuntimeError on Python 3.12.
+            pass
+        return None
+
+    def _contained_dir(self, path: Path) -> Path | None:
+        return self._contained_path(path, stat.S_IFDIR)
+
+    def _contained_file(self, path: Path) -> Path | None:
+        return self._contained_path(path, stat.S_IFREG)
+
     def _events_file(self) -> Path | None:
         """Locate the collected session ``events.jsonl`` on the host."""
-        events_file = self.logs_dir / _ARTIFACTS_SUBDIR / "session" / "events.jsonl"
-        if events_file.is_file():
+        artifacts = self.logs_dir / _ARTIFACTS_SUBDIR
+        root = self._contained_dir(artifacts)
+        if root is None:
+            return None
+        events_file = artifacts / "session" / "events.jsonl"
+        if self._contained_file(events_file) is not None:
             return events_file
         # Fall back to a scan in case the layout under the session dir changes.
-        return next(
-            (self.logs_dir / _ARTIFACTS_SUBDIR).rglob("events.jsonl"),
-            None,
-        )
+        try:
+            for candidate in sorted(root.rglob("events.jsonl")):
+                if self._contained_file(candidate) is not None:
+                    return artifacts / candidate.relative_to(root)
+        except OSError:
+            self.logger.debug(
+                "Failed to scan Junie artifacts in %s", root, exc_info=True
+            )
+        return None
 
     def _load_events(self, events_file: Path) -> list[dict[str, Any]]:
+        path = self._contained_file(events_file)
+        if path is None:
+            return []
         events: list[dict[str, Any]] = []
-        for line in events_file.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                self.logger.debug(
-                    "Skipping malformed Junie session event in %s", events_file
-                )
-                continue
-            if isinstance(event, dict):
-                events.append(event)
+        try:
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if line.isspace():
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except (json.JSONDecodeError, RecursionError):
+                        self.logger.debug(
+                            "Skipping malformed Junie session event in %s", path
+                        )
+                        continue
+                    if isinstance(event, dict):
+                        events.append(event)
+        except (OSError, UnicodeError):
+            self.logger.debug(
+                "Failed to read Junie session events in %s", path, exc_info=True
+            )
+            return []
         return events
 
     @staticmethod
@@ -849,7 +904,7 @@ class Junie(BaseInstalledAgent):
             prompt_tokens,
             completion_tokens,
             cached_tokens,
-            total_cost if has_cost else None,
+            total_cost if has_cost and math.isfinite(total_cost) else None,
         )
 
     @staticmethod
@@ -878,7 +933,7 @@ class Junie(BaseInstalledAgent):
             prompt_tokens=prompt_tokens or None,
             completion_tokens=completion_tokens or None,
             cached_tokens=cached_tokens or None,
-            cost_usd=total_cost if has_cost else None,
+            cost_usd=total_cost if has_cost and math.isfinite(total_cost) else None,
             extra={"models": models} if models else None,
         )
 
@@ -1015,6 +1070,20 @@ class Junie(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        logs_dir = self._contained_dir(self.logs_dir)
+        if logs_dir is None:
+            return
+        trajectory_path = logs_dir / "trajectory.json"
+        try:
+            if trajectory_path.is_symlink() or trajectory_path.is_file():
+                trajectory_path.unlink()
+        except OSError:
+            self.logger.debug(
+                "Failed to remove stale Junie trajectory %s",
+                trajectory_path,
+                exc_info=True,
+            )
+
         events_file = self._events_file()
         if events_file is None:
             self.logger.debug("No Junie session events found under %s", self.logs_dir)
@@ -1034,11 +1103,12 @@ class Junie(BaseInstalledAgent):
         if trajectory is None:
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(
+                os.open(trajectory_path, flags, 0o644), "w", encoding="utf-8"
+            ) as stream:
+                stream.write(format_trajectory_json(trajectory.to_json_dict()))
             self.logger.debug("Wrote Junie trajectory to %s", trajectory_path)
         except OSError as exc:
             self.logger.debug(
