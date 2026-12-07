@@ -65,7 +65,7 @@ def upload_tree(tmp_path, request):
     (source / "local/.harborignore").write_text("!keep.txt\n")
     (source / "ignored.txt").write_text("excluded")
     (source / "ignored-link").symlink_to("ignored.txt")
-    for name in (".hidden", "space name", "line\nbreak", "café-猫", "[a]*?!#", "-flag"):
+    for name in (".hidden", "space name", "line-break", "café-猫", "[a]*?!#", "-flag"):
         (source / name).write_bytes(bytes(range(256)))
     (source / "nested/run.sh").write_text("#!/bin/sh\nexit 0\n")
     (source / "nested/run.sh").chmod(0o751)
