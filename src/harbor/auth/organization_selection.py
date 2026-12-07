@@ -13,17 +13,29 @@ class OrganizationSelectionError(RuntimeError):
 async def resolve_owner_organization(
     client: AsyncHarborAPIClient, requested: str | None
 ) -> MyOrganizationsItem:
+    wanted = requested.strip().casefold() if requested is not None else ""
+    if requested is not None and not wanted:
+        raise OrganizationSelectionError("Organization name cannot be empty.")
     organizations = [
         org async for org in client.account.list_organization_memberships()
     ]
     if requested is not None:
-        wanted = requested.strip().lower()
         for organization in organizations:
-            if wanted and wanted in {
-                organization.name.lower(),
-                (organization.display_name or "").lower(),
-            }:
+            if organization.name.casefold() == wanted:
                 return organization
+        display_matches = [
+            organization
+            for organization in organizations
+            if (organization.display_name or "").casefold() == wanted
+        ]
+        if len(display_matches) == 1:
+            return display_matches[0]
+        if display_matches:
+            slugs = ", ".join(sorted(org.name for org in display_matches))
+            raise OrganizationSelectionError(
+                f"Organization display name '{requested.strip()}' is ambiguous; "
+                f"matching organizations: {slugs}."
+            )
         available = ", ".join(sorted(org.name for org in organizations))
         raise OrganizationSelectionError(
             f"You are not a member of organization '{requested}'."
