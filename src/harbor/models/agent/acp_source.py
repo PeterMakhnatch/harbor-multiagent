@@ -3,17 +3,27 @@ from __future__ import annotations
 import re
 from pathlib import PurePosixPath
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, Field, field_validator
 
 _AGENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?$")
-_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
-_COMMIT_SHA_PATTERN = re.compile(r"^[0-9a-f]{7,40}$")
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+_COMMIT_SHA_PATTERN = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
+_CONTROL_CHAR_PATTERN = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_HOST_LABEL = r"\w(?:[\w-]*\w)?"
+_REPO_AUTHORITY_PATTERN = re.compile(
+    rf"(?:\[[^]]+\]|(?:{_HOST_LABEL}\.)*{_HOST_LABEL}\.?)(?::[0-9]+)?"
+)
 
 
 def _normalize_relative_path(value: str, *, label: str) -> str:
-    if not value or "\x00" in value or "\\" in value:
+    if (
+        not value.strip()
+        or _CONTROL_CHAR_PATTERN.search(value)
+        or "\\" in value
+        or re.match(r"^[A-Za-z]:", value)
+    ):
         raise ValueError(f"{label} must be a normalized POSIX relative path")
     path = PurePosixPath(value)
     if path.is_absolute() or ".." in path.parts:
@@ -43,13 +53,23 @@ class AcpPythonUvRuntime(BaseModel):
     @classmethod
     def validate_entrypoint(cls, value: list[str]) -> list[str]:
         for argument in value:
-            if not argument or len(argument) > 1024 or "\x00" in argument:
+            if (
+                not argument
+                or len(argument) > 1024
+                or _CONTROL_CHAR_PATTERN.search(argument)
+            ):
                 raise ValueError(
-                    "runtime.entrypoint arguments must be non-empty, NUL-free, "
-                    "and at most 1024 characters"
+                    "runtime.entrypoint arguments must be non-empty, "
+                    "control-character-free, and at most 1024 characters"
                 )
-        command = PurePosixPath(value[0])
-        if command.is_absolute() or len(command.parts) != 1:
+        command = value[0]
+        if (
+            command in (".", "..")
+            or command.startswith("-")
+            or command != command.strip()
+            or "/" in command
+            or "\\" in command
+        ):
             raise ValueError(
                 "runtime.entrypoint[0] must be a command name resolved from the "
                 "project virtual environment"
@@ -76,6 +96,13 @@ class AcpSourceManifest(BaseModel):
             )
         return value
 
+    @field_validator("version")
+    @classmethod
+    def validate_version(cls, value: str) -> str:
+        if not value.strip() or _CONTROL_CHAR_PATTERN.search(value):
+            raise ValueError("version must be non-blank and free of control characters")
+        return value
+
 
 class AcpAgentSource(BaseModel):
     """Config-supplied git source for a sandboxed ACP agent.
@@ -98,15 +125,22 @@ class AcpAgentSource(BaseModel):
     )
     source_dir: str = "."
     manifest_path: str = "harbor-agent.json"
-    manifest_sha256: str | None = None
+    manifest_sha256: str | None = Field(default=None, strict=True)
 
     model_config = {"extra": "forbid"}
 
     @field_validator("repo_url")
     @classmethod
     def validate_repo_url(cls, value: str) -> str:
-        if len(value) > 512 or "\x00" in value or value != value.strip():
-            raise ValueError("repo_url must be a trimmed URL of at most 512 chars")
+        if (
+            len(value) > 512
+            or any(char.isspace() for char in value)
+            or _CONTROL_CHAR_PATTERN.search(unquote(value))
+            or "\\" in value
+        ):
+            raise ValueError(
+                "repo_url must be a whitespace-free URL of at most 512 chars"
+            )
         if not (value.startswith("https://") or value.startswith("ssh://")):
             raise ValueError(
                 "repo_url must use https:// or ssh:// (file:// and other "
@@ -115,6 +149,8 @@ class AcpAgentSource(BaseModel):
         parsed = urlsplit(value)
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("repo_url must not contain embedded credentials")
+        if not _REPO_AUTHORITY_PATTERN.fullmatch(parsed.netloc) or parsed.port == 0:
+            raise ValueError("repo_url must contain a valid host and optional port")
         return value
 
     @field_validator("ref")
@@ -123,19 +159,32 @@ class AcpAgentSource(BaseModel):
         if (
             not value
             or len(value) > 256
-            or value.startswith("-")
+            or value.startswith(("-", "+"))
             or any(char.isspace() for char in value)
-            or "\x00" in value
+            or _CONTROL_CHAR_PATTERN.search(value)
+            or any(char in value for char in "~^:?*[\\")
+            or ".." in value
+            or "@{" in value
+            or value == "@"
+            or value.endswith(".")
+            or any(
+                not part or part.startswith(".") or part.endswith(".lock")
+                for part in value.split("/")
+            )
         ):
             raise ValueError(
-                "ref must be a non-empty git ref or commit that does not start "
-                "with '-' and contains no whitespace"
+                "ref must be a valid non-empty git ref or commit that does not "
+                "start with '-' or '+'"
             )
-        return value
+        return value.lower() if _COMMIT_SHA_PATTERN.fullmatch(value) else value
 
     @field_validator("source_dir", "manifest_path")
     @classmethod
     def validate_paths(cls, value: str, info) -> str:
+        if info.field_name == "manifest_path" and value == ".":
+            raise ValueError(
+                "manifest_path must name a file under the agent source root"
+            )
         return _normalize_relative_path(value, label=info.field_name)
 
     @field_validator("manifest_sha256")
