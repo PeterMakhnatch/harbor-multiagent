@@ -3,7 +3,9 @@
 import json
 import os
 from unittest.mock import patch
+from uuid import UUID
 
+import pytest
 import yaml
 
 from harbor.agents.factory import AgentFactory
@@ -688,3 +690,183 @@ class TestParseToolArgs:
 
     def test_int_returns_empty(self):
         assert TraeAgent._parse_tool_args(42) == {}
+
+
+def test_escaping_input_does_not_supply_metrics_or_leave_stale_output(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    agent = TraeAgent(logs_dir=logs, model_name="openai/model")
+    outside = tmp_path / "outside.json"
+    raw = json.dumps(_make_trajectory([_make_interaction(content="outside")]))
+    outside.write_text(raw)
+    (logs / "trae-trajectory.json").symlink_to(outside)
+    output = logs / "trajectory.json"
+    output.symlink_to(outside)
+
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+
+    assert context.n_input_tokens is None
+    assert not os.path.lexists(output)
+    assert outside.read_text() == raw
+
+
+@pytest.mark.parametrize("stale_link", ["symlink", "hardlink"])
+def test_replace_stale_output_without_modifying_target(tmp_path, stale_link):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    agent = TraeAgent(logs_dir=logs, model_name="openai/model")
+    raw = _make_trajectory([_make_interaction(content="new trajectory")])
+    (logs / "trae-trajectory.json").write_text(json.dumps(raw))
+    target = tmp_path / "original"
+    target.write_text("keep")
+    output = logs / "trajectory.json"
+    if stale_link == "symlink":
+        output.symlink_to(target)
+    else:
+        output.hardlink_to(target)
+
+    agent.populate_context_post_run(AgentContext())
+
+    assert not output.is_symlink()
+    assert json.loads(output.read_text())["steps"][0]["message"] == "new trajectory"
+    assert target.read_text() == "keep"
+
+
+def test_contained_input_link_replaces_invalid_utf8(temp_dir):
+    agent = TraeAgent(logs_dir=temp_dir, model_name="openai/model")
+    target = temp_dir / "session.json"
+    target.write_bytes(b'{"llm_interactions":[{"response":{"content":"bad \xff"}}]}')
+    (temp_dir / "trae-trajectory.json").symlink_to(target)
+
+    agent.populate_context_post_run(AgentContext())
+
+    atif = json.loads((temp_dir / "trajectory.json").read_text())
+    assert atif["steps"][0]["message"] == "bad \ufffd"
+
+
+def test_non_regular_trajectory_is_rejected(temp_dir):
+    agent = TraeAgent(logs_dir=temp_dir, model_name="openai/model")
+    path = temp_dir / "trae-trajectory.json"
+    path.mkdir()
+    assert agent._contained_file(path) is None
+
+
+def test_non_object_trajectory_is_rejected(temp_dir):
+    agent = TraeAgent(logs_dir=temp_dir, model_name="openai/model")
+    (temp_dir / "trae-trajectory.json").write_text('[{"response": {}}]')
+    assert agent._load_trajectory() is None
+
+
+def test_deep_json_is_rejected_as_trajectory_and_retained_as_raw_args(temp_dir):
+    agent = TraeAgent(logs_dir=temp_dir, model_name="openai/model")
+    depth = 100_000
+    raw = '{"nested":' + "[" * depth + "0" + "]" * depth + "}"
+    (temp_dir / "trae-trajectory.json").write_text(raw)
+    assert agent._load_trajectory() is None
+    assert agent._parse_tool_args(raw) == {"input": raw}
+
+
+@pytest.mark.parametrize("interactions", [{"response": {}}, [None, {"response": 1}]])
+def test_no_valid_interactions_preserves_error_step(temp_dir, interactions):
+    agent = TraeAgent(logs_dir=temp_dir, model_name="openai/model")
+    trajectory = agent._convert_trajectory_to_atif(
+        {
+            "llm_interactions": interactions,
+            "agent_steps": [False, {"error": "failed", "timestamp": 5}],
+        }
+    )
+    assert [step.message for step in trajectory.steps] == ["[error] failed"]
+    assert trajectory.steps[0].timestamp is None
+
+
+def test_malformed_nested_fields_preserve_usable_calls_and_results(temp_dir):
+    agent = TraeAgent(logs_dir=temp_dir, model_name="openai/model")
+    raw = {
+        "session_id": 7,
+        "model": ["not a model"],
+        "llm_interactions": [
+            {
+                "timestamp": "not a time",
+                "response": {
+                    "usage": [5],
+                    "content": {"text": "not a string"},
+                    "tool_calls": [None, {"call_id": []}, {"call_id": "ok", "name": 1}],
+                },
+            }
+        ],
+        "agent_steps": [
+            None,
+            {"tool_results": {"call_id": "bad"}},
+            {"tool_results": [3, {"call_id": {}}, {"call_id": "ok", "result": "done"}]},
+        ],
+    }
+    trajectory = agent._convert_trajectory_to_atif(raw)
+    assert UUID(trajectory.session_id).version == 4
+    assert trajectory.agent.model_name == "openai/model"
+    (step,) = trajectory.steps
+    assert step.message == "[tool call: unknown]"
+    assert step.timestamp is None
+    assert step.metrics.prompt_tokens == 0
+    assert [call.tool_call_id for call in step.tool_calls] == ["ok"]
+    assert [result.content for result in step.observation.results] == ["done"]
+
+
+def test_non_list_steps_and_tool_calls_preserve_response(temp_dir):
+    agent = TraeAgent(logs_dir=temp_dir, model_name="openai/model")
+    trajectory = agent._convert_trajectory_to_atif(
+        {
+            "llm_interactions": [{"response": {"content": "done", "tool_calls": 5}}],
+            "agent_steps": {"error": "not a step"},
+        }
+    )
+    (step,) = trajectory.steps
+    assert step.message == "done"
+    assert step.tool_calls is None
+
+
+@pytest.mark.parametrize("invalid", [True, -1, "5", 2.5])
+def test_invalid_token_counts_do_not_change_totals(temp_dir, invalid):
+    agent = TraeAgent(logs_dir=temp_dir, model_name="openai/model")
+    bad = _make_interaction()
+    bad["response"]["usage"] = dict.fromkeys(
+        ("input_tokens", "output_tokens", "cache_read_input_tokens"), invalid
+    )
+    good = _make_interaction(
+        input_tokens=20, output_tokens=10, cache_read_input_tokens=5
+    )
+    trajectory = agent._convert_trajectory_to_atif(_make_trajectory([bad, good]))
+
+    metrics = trajectory.steps[0].metrics
+    assert (
+        metrics.prompt_tokens,
+        metrics.completion_tokens,
+        metrics.cached_tokens,
+    ) == (
+        0,
+        0,
+        None,
+    )
+    totals = trajectory.final_metrics
+    assert totals.total_prompt_tokens == 20
+    assert totals.total_completion_tokens == 10
+    assert totals.total_cached_tokens == 5
+
+
+def test_output_creation_failure_preserves_context_metrics(temp_dir):
+    agent = TraeAgent(logs_dir=temp_dir, model_name="openai/model")
+    interaction = _make_interaction(cache_read_input_tokens=7)
+    (temp_dir / "trae-trajectory.json").write_text(
+        json.dumps(_make_trajectory([interaction]))
+    )
+    output = temp_dir / "trajectory.json"
+    output.mkdir()
+    context = AgentContext(cost_usd=1)
+
+    agent.populate_context_post_run(context)
+
+    assert output.is_dir()
+    assert context.cost_usd is None
+    assert context.n_input_tokens == 100
+    assert context.n_output_tokens == 50
+    assert context.n_cache_tokens == 7
