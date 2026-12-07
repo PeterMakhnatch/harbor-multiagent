@@ -1,5 +1,6 @@
 """SSH access to local Docker containers, installing OpenSSH when needed."""
 
+import asyncio
 import contextlib
 import hashlib
 import io
@@ -9,11 +10,12 @@ import shutil
 import tarfile
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 from platformdirs import user_cache_path
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from harbor.constants import MAIN_SERVICE_NAME
 from harbor.environments.ssh import (
     SSHAccess,
     SSHAccessError,
@@ -23,6 +25,7 @@ from harbor.environments.ssh import (
     install_ssh_server,
     run_local,
     sshd_config,
+    stop_process,
     wait_for_ssh,
 )
 from harbor.models.asp import ASPConfig, ASPConnection, ASPIdentityFile
@@ -33,8 +36,18 @@ if TYPE_CHECKING:
 
 class DockerStreamReference(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    container_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    container_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     context: str = Field(min_length=1, max_length=256, pattern=r"^[\w][\w.-]*$")
+    project: str | None = Field(default=None, min_length=1)
+    service: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def require_container_or_compose_service(self) -> "DockerStreamReference":
+        compose = self.project is not None and self.service is not None
+        incomplete = (self.project is None) != (self.service is None)
+        if incomplete or compose == (self.container_id is not None):
+            raise ValueError("Requires container_id or both project and service")
+        return self
 
 
 async def _validate_context(context: str) -> None:
@@ -68,6 +81,8 @@ async def local_context() -> str:
 
 
 def _key_dir(reference: DockerStreamReference) -> Path:
+    if reference.container_id is None:
+        raise ValueError("Compose stream access has no SSH keys")
     context_id = hashlib.sha256(reference.context.encode()).hexdigest()[:16]
     return (
         user_cache_path("harbor")
@@ -80,12 +95,92 @@ def _key_dir(reference: DockerStreamReference) -> Path:
 
 def remove_keys(handle: StreamHandle) -> None:
     reference = DockerStreamReference.model_validate(handle.reference)
-    shutil.rmtree(_key_dir(reference), ignore_errors=True)
+    if reference.container_id is not None:
+        shutil.rmtree(_key_dir(reference), ignore_errors=True)
+
+
+class DockerComposeSSHAccess(SSHAccess):
+    """Run commands in a Compose service with ``docker exec``; no SSH port or keys."""
+
+    def __init__(self, handle: StreamHandle, reference: DockerStreamReference) -> None:
+        super().__init__(
+            ASPConfig(
+                version="0",
+                transport="ssh",
+                connection=ASPConnection(host="127.0.0.1"),
+                workspace=handle.workspace or "/",
+            )
+        )
+        self._reference = reference
+        self._docker = ("docker", "--context", reference.context)
+        self._workspace = handle.workspace
+        self._container: str | None = None
+
+    @override
+    async def __aenter__(self) -> "DockerComposeSSHAccess":
+        if shutil.which("docker") is None:
+            raise SSHAccessError("Install Docker on the machine running Harbor")
+        reference = self._reference
+        await _validate_context(reference.context)
+        filters = (
+            "status=running",
+            f"label=com.docker.compose.project={reference.project}",
+            f"label=com.docker.compose.service={reference.service}",
+        )
+        ps = ("ps", "-q", *(arg for item in filters for arg in ("--filter", item)))
+        containers = (await run_local(*self._docker, *ps)).decode().split()
+        if len(containers) != 1:
+            raise SSHAccessError(
+                "Compose stream access requires exactly one running service container"
+            )
+        if self._workspace is None:
+            inspect = ("inspect", "--format", "{{json .Config.WorkingDir}}")
+            try:
+                workdir = json.loads(
+                    await run_local(*self._docker, *inspect, containers[0])
+                )
+            except ValueError:
+                workdir = None
+            if isinstance(workdir, str) and workdir.startswith("/"):
+                self._workspace = workdir
+                self.config = self.config.model_copy(update={"workspace": workdir})
+        self._container = containers[0]
+        return self
+
+    @override
+    async def __aexit__(self, *exc: object) -> None:
+        self._container = None
+
+    @contextlib.asynccontextmanager
+    @override
+    async def process(
+        self, command: str, *, forward: tuple[int, int] | None = None
+    ) -> AsyncIterator[asyncio.subprocess.Process]:
+        if self._container is None:
+            raise SSHAccessError("Compose stream access must be opened before use")
+        if forward is not None:
+            raise SSHAccessError(
+                "Compose stream access does not support port forwarding"
+            )
+        cwd = ["-w", self._workspace] if self._workspace else []
+        args = ("exec", "-i", *cwd, self._container, "sh", "-c", command)
+        pipe = asyncio.subprocess.PIPE
+        process = await asyncio.create_subprocess_exec(
+            *self._docker, *args, stdin=pipe, stdout=pipe, stderr=pipe
+        )
+        try:
+            yield process
+        finally:
+            await stop_process(process)
 
 
 @contextlib.asynccontextmanager
 async def connect_ssh(handle: StreamHandle) -> AsyncIterator[SSHAccess]:
     reference = DockerStreamReference.model_validate(handle.reference)
+    if reference.container_id is None:
+        async with DockerComposeSSHAccess(handle, reference) as access:
+            yield access
+        return
     await _validate_context(reference.context)
     data = json.loads(
         await run_local(
@@ -126,15 +221,30 @@ async def connect_ssh(handle: StreamHandle) -> AsyncIterator[SSHAccess]:
         yield access
 
 
+def start_compose_stream(
+    environment: "DockerEnvironment", context: str
+) -> StreamHandle:
+    from harbor.environments.docker.docker import _sanitize_docker_compose_project_name
+
+    return StreamHandle(
+        provider="docker",
+        reference=DockerStreamReference(
+            context=context,
+            project=_sanitize_docker_compose_project_name(environment.session_id),
+            service=MAIN_SERVICE_NAME,
+        ).model_dump(exclude_none=True),
+        workspace=environment.task_env_config.workdir,
+    )
+
+
 async def start_ssh(environment: "DockerEnvironment", context: str) -> StreamHandle:
     await install_ssh_server(environment)
     result = await environment._run_docker_compose_command(["ps", "-q", "main"])
-    reference = DockerStreamReference(
-        container_id=(result.stdout or "").strip(), context=context
-    )
+    container_id = (result.stdout or "").strip()
+    reference = DockerStreamReference(container_id=container_id, context=context)
     handle = StreamHandle(
         provider="docker",
-        reference=reference.model_dump(),
+        reference=reference.model_dump(exclude_none=True),
         workspace=environment.task_env_config.workdir,
     )
     directory = _key_dir(reference)
@@ -172,7 +282,7 @@ async def start_ssh(environment: "DockerEnvironment", context: str) -> StreamHan
             "-i",
             "--user",
             "0",
-            reference.container_id,
+            container_id,
             "sh",
             "-c",
             f"umask 077; mkdir -p /run/sshd {SSH_DIR} && tar -xf - -C {SSH_DIR} "
