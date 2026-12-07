@@ -93,6 +93,8 @@ class ScriptedAgent(BaseAgent):
         await environment.exec(f"echo {seat} is working")
         for key, value in self.extra_env.items():
             (self.logs_dir / "log.txt").write_text(f"{key}={value}\n")
+        if self.fail == "self-cancel":
+            raise asyncio.CancelledError
         try:
             if self.fail == "exit":
                 raise NonZeroAgentExitCodeError("exit 1")
@@ -666,6 +668,31 @@ async def test_a_seat_crash_leaves_the_others_playing_and_grades_by_policy(
     assert ("ended", "maya") in EVENTS
     assert _verified(trial)
     assert EVENTS[-1] == ("stop",)
+
+
+async def test_a_seat_that_cancels_itself_fails_while_a_stopped_seat_stays_clean(
+    tmp_path: Path,
+):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya"),
+            _participant("raj", fail="self-cancel"),
+            _participant("lee", hold=True),
+        )
+    )
+
+    result = await trial.run()
+
+    seats = _seat_results(result)
+    assert seats["raj"].exception_info is not None
+    assert seats["raj"].exception_info.exception_type == "CancelledError"
+    assert ("stopped", "lee") in EVENTS
+    assert seats["lee"].exception_info is None
+    assert result.exception_info is not None
+    assert result.exception_info.exception_message.startswith("Seat 'raj'")
+    assert not _verified(trial)
+    assert not result.reward_valid
 
 
 async def test_override_error_policy_reaches_every_seat_error(tmp_path: Path):
