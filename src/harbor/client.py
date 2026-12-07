@@ -44,10 +44,19 @@ from harbor.server.models import (
 
 __all__ = ["APIError", "AsyncHarbor", "Harbor"]
 
+MAX_ERROR_RESPONSE_BYTES = 1 * 1024 * 1024
+
 
 def _validate_server_url(url: str) -> None:
     """Require an HTTP(S) server URL without credentials, query, or fragment."""
-    parsed = urlsplit(url)
+    error = "Use an HTTP(S) server URL without credentials, query, or fragment."
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in url):
+        raise ValueError(error)
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        raise ValueError(error) from None
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.hostname
@@ -56,13 +65,40 @@ def _validate_server_url(url: str) -> None:
         or parsed.username
         or parsed.password
     ):
-        raise ValueError(
-            "Use an HTTP(S) server URL without credentials, query, or fragment."
-        )
+        raise ValueError(error)
+
+
+def _validate_header(value: str, field: str) -> None:
+    if any(c in value for c in "\r\n\0"):
+        raise ValueError(f"{field} must not contain CR, LF, or NUL.")
+
+
+def _validate_resource_name(name: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in {".", ".."}
+        or any(c in "/\\" or ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in name)
+    ):
+        raise ValueError("Invalid discovery resource name.")
+    return name
+
+
+def _validate_max_bytes(max_bytes: int | None) -> None:
+    if max_bytes is not None and (
+        not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0
+    ):
+        raise ValueError("max_bytes must be a non-negative integer or None.")
 
 
 @contextmanager
 def _download_file(destination: Path) -> Iterator[IO[bytes]]:
+    if destination.exists() and not destination.is_symlink() and destination.is_dir():
+        raise IsADirectoryError(f"Destination is a directory: {destination}")
+    if not destination.parent.is_dir():
+        raise FileNotFoundError(
+            f"Parent directory does not exist: {destination.parent}"
+        )
     temporary = NamedTemporaryFile(dir=destination.parent, delete=False)
     path = Path(temporary.name)
     try:
@@ -131,6 +167,32 @@ def _check_response(response: httpx.Response) -> None:
     )
 
 
+def _check_download_error(response: httpx.Response, body: bytearray) -> None:
+    _check_response(
+        httpx.Response(
+            response.status_code, content=bytes(body), extensions=response.extensions
+        )
+    )
+
+
+def _check_stream_error(response: httpx.Response) -> None:
+    body = bytearray()
+    for chunk in response.iter_bytes():
+        body.extend(chunk[: MAX_ERROR_RESPONSE_BYTES - len(body)])
+        if len(body) == MAX_ERROR_RESPONSE_BYTES:
+            break
+    _check_download_error(response, body)
+
+
+async def _async_check_stream_error(response: httpx.Response) -> None:
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body.extend(chunk[: MAX_ERROR_RESPONSE_BYTES - len(body)])
+        if len(body) == MAX_ERROR_RESPONSE_BYTES:
+            break
+    _check_download_error(response, body)
+
+
 class _BaseClient:
     def __init__(
         self,
@@ -143,6 +205,9 @@ class _BaseClient:
         self.timeout = timeout
         key = os.environ.get("HARBOR_API_KEY") if api_key is None else api_key
         _validate_server_url(base_url)
+        _validate_header(client, "client")
+        if key is not None:
+            _validate_header(key, "api_key")
         self._headers = {
             "Harbor-API-Version": HARBOR_API_VERSION,
             "Harbor-Client": client,
@@ -155,6 +220,12 @@ class _BaseClient:
         idempotency_key: str | None = None,
         headers: dict[str, str] | None = None,
     ) -> httpx.Headers:
+        if idempotency_key is not None:
+            _validate_header(idempotency_key, "idempotency_key")
+        if headers is not None:
+            for name, value in headers.items():
+                _validate_header(name, "Header name")
+                _validate_header(value, "Header value")
         merged = httpx.Headers(headers)
         merged.update(self._headers)
         if idempotency_key is not None:
@@ -259,19 +330,24 @@ class Harbor(_BaseClient):
             follow_redirects=False,
         ) as response:
             if not response.is_success and response.status_code not in {304, 416}:
-                response.read()
-                _check_response(response)
+                _check_stream_error(response)
             yield response
 
-    def download(self, uri: str, destination: str | Path) -> Path:
-        """Stream an artifact to a file, replacing the destination only on success."""
+    def download(
+        self, uri: str, destination: str | Path, *, max_bytes: int | None = None
+    ) -> Path:
+        """Replace the destination only on success; max_bytes limits decoded bytes."""
+        _validate_max_bytes(max_bytes)
         destination = Path(destination)
         with self.stream_download(uri) as response:
             if not response.is_success:
-                response.read()
-                _check_response(response)
+                _check_stream_error(response)
             with _download_file(destination) as file:
                 for chunk in response.iter_bytes():
+                    if max_bytes is not None:
+                        max_bytes -= len(chunk)
+                        if max_bytes < 0:
+                            raise ValueError("Download exceeds max_bytes.")
                     file.write(chunk)
         return destination
 
@@ -374,19 +450,24 @@ class AsyncHarbor(_BaseClient):
             follow_redirects=False,
         ) as response:
             if not response.is_success and response.status_code not in {304, 416}:
-                await response.aread()
-                _check_response(response)
+                await _async_check_stream_error(response)
             yield response
 
-    async def download(self, uri: str, destination: str | Path) -> Path:
-        """Stream an artifact to a file, replacing the destination only on success."""
+    async def download(
+        self, uri: str, destination: str | Path, *, max_bytes: int | None = None
+    ) -> Path:
+        """Replace the destination only on success; max_bytes limits decoded bytes."""
+        _validate_max_bytes(max_bytes)
         destination = Path(destination)
         async with self.stream_download(uri) as response:
             if not response.is_success:
-                await response.aread()
-                _check_response(response)
+                await _async_check_stream_error(response)
             with _download_file(destination) as file:
                 async for chunk in response.aiter_bytes():
+                    if max_bytes is not None:
+                        max_bytes -= len(chunk)
+                        if max_bytes < 0:
+                            raise ValueError("Download exceeds max_bytes.")
                     file.write(chunk)
         return destination
 
@@ -749,6 +830,7 @@ class Agents:
         return self._client._request("GET", "agents", AgentsResponse)
 
     def options(self, name: str) -> dict[str, Any]:
+        name = _validate_resource_name(name)
         response = self._client._request(
             "GET", f"agents/{quote(name, safe='')}/options", RootModel[dict[str, Any]]
         )
@@ -765,6 +847,7 @@ class Sandboxes:
         return self._client._request("GET", "sandboxes", SandboxesResponse)
 
     def options(self, name: str) -> dict[str, Any]:
+        name = _validate_resource_name(name)
         response = self._client._request(
             "GET",
             f"sandboxes/{quote(name, safe='')}/options",
@@ -783,6 +866,7 @@ class AsyncAgents:
         return await self._client._request("GET", "agents", AgentsResponse)
 
     async def options(self, name: str) -> dict[str, Any]:
+        name = _validate_resource_name(name)
         response = await self._client._request(
             "GET", f"agents/{quote(name, safe='')}/options", RootModel[dict[str, Any]]
         )
@@ -799,6 +883,7 @@ class AsyncSandboxes:
         return await self._client._request("GET", "sandboxes", SandboxesResponse)
 
     async def options(self, name: str) -> dict[str, Any]:
+        name = _validate_resource_name(name)
         response = await self._client._request(
             "GET",
             f"sandboxes/{quote(name, safe='')}/options",
