@@ -1,12 +1,15 @@
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import shutil
 import stat
+import sys
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, override
@@ -45,6 +48,29 @@ from harbor.utils.trajectory_utils import format_trajectory_json
 DistributionKind = Literal["binary", "npx", "uvx", "local"]
 AuthPolicy = Literal["auto", "explicit", "disabled"]
 _ENV_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _nonneg_int(v: Any) -> int | None:
+    if type(v) is float and math.isfinite(v) and v >= 0 and v.is_integer():
+        v = int(v)
+    return v if type(v) is int and v >= 0 else None
+
+
+def _nonempty_str(v: Any) -> str | None:
+    return v if isinstance(v, str) and v.strip() else None
+
+
+def _as_dict(v: Any) -> dict[str, Any]:
+    return v if isinstance(v, dict) else {}
+
+
+def _usd_cost(usage_update: Any) -> float | None:
+    cost = _as_dict(_as_dict(usage_update).get("cost"))
+    currency, amount = cost.get("currency"), cost.get("amount")
+    if isinstance(currency, str) and currency.upper() == "USD":
+        if type(amount) is int or type(amount) is float:
+            return float(amount) if 0 <= amount <= sys.float_info.max else None
+    return None
 
 
 def _validate_shell_env(env: dict[str, str]) -> dict[str, str]:
@@ -1283,32 +1309,36 @@ rm -f "$tmp_archive"
                 )
         return payload
 
-    def _load_summary(self) -> dict[str, Any] | None:
-        summary_path = self.logs_dir / self._SUMMARY_FILENAME
-        if not summary_path.exists():
-            return None
+    def _read_log(self, name: str) -> str:
+        root = self.logs_dir.resolve()
+        path = (root / name).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError(f"Not a regular ACP log: {name}")
+        return path.read_text(encoding="utf-8", errors="replace")
 
+    def _load_summary(self) -> dict[str, Any] | None:
         try:
-            payload = json.loads(summary_path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
+            payload = json.loads(self._read_log(self._SUMMARY_FILENAME))
+        except (OSError, RuntimeError, ValueError) as exc:
             self.logger.error(f"Failed to load ACP summary: {exc}")
             return None
 
         return payload if isinstance(payload, dict) else None
 
     def _load_events(self) -> list[dict[str, Any]]:
-        events_path = self.logs_dir / self._EVENTS_FILENAME
-        if not events_path.exists():
+        try:
+            lines = self._read_log(self._EVENTS_FILENAME).splitlines()
+        except (OSError, RuntimeError, ValueError):
             return []
 
         events: list[dict[str, Any]] = []
-        for line in events_path.read_text().splitlines():
+        for line in lines:
             line = line.strip()
             if not line:
                 continue
             try:
                 payload = json.loads(line)
-            except json.JSONDecodeError:
+            except (RuntimeError, ValueError):
                 continue
             if isinstance(payload, dict):
                 events.append(payload)
@@ -1349,6 +1379,8 @@ rm -f "$tmp_archive"
             current_step = None
 
         for event in events:
+            if not isinstance(event, dict):
+                continue
             event_type = event.get("event_type")
 
             if event_type == "request_permission":
@@ -1468,24 +1500,16 @@ rm -f "$tmp_archive"
                 if isinstance(usage, dict):
                     prompt_usage = usage
 
-        latest_usage_update = summary.get("latest_usage_update") if summary else None
-        latest_cost_usd = None
-        if isinstance(latest_usage_update, dict):
-            cost = latest_usage_update.get("cost")
-            if (
-                isinstance(cost, dict)
-                and str(cost.get("currency", "")).upper() == "USD"
-                and isinstance(cost.get("amount"), int | float)
-            ):
-                latest_cost_usd = float(cost["amount"])
-
         resolved_model_name = (
-            (summary.get("resolved_session_model_id") or summary.get("requested_model"))
+            (
+                _nonempty_str(summary.get("resolved_session_model_id"))
+                or _nonempty_str(summary.get("requested_model"))
+            )
             if summary
             else None
         ) or self.model_name
 
-        for index, step_state in enumerate(step_states):
+        for step_state in step_states:
             tool_calls = [
                 ToolCall(
                     tool_call_id=step_state.tool_states[tool_call_id].tool_call_id,
@@ -1506,23 +1530,6 @@ rm -f "$tmp_archive"
                         content="\n\n".join(tool_state.observation_chunks),
                     )
                 )
-
-            metrics = None
-            if index == len(step_states) - 1 and prompt_usage:
-                input_tokens = prompt_usage.get("inputTokens")
-                output_tokens = prompt_usage.get("outputTokens")
-                if isinstance(input_tokens, int | float) or isinstance(
-                    output_tokens, int | float
-                ):
-                    metrics = Metrics(
-                        prompt_tokens=int(input_tokens)
-                        if isinstance(input_tokens, int | float)
-                        else None,
-                        completion_tokens=int(output_tokens)
-                        if isinstance(output_tokens, int | float)
-                        else None,
-                        cost_usd=latest_cost_usd,
-                    )
 
             extra: dict[str, Any] = {
                 "session_update_counts": {
@@ -1550,7 +1557,6 @@ rm -f "$tmp_archive"
                         if observation_results
                         else None
                     ),
-                    metrics=metrics,
                     extra=extra or None,
                 )
             )
@@ -1561,29 +1567,29 @@ rm -f "$tmp_archive"
         final_metrics = None
         if summary is not None:
             latest_usage_update = summary.get("latest_usage_update")
-            total_cost_usd = None
-            if isinstance(latest_usage_update, dict):
-                cost = latest_usage_update.get("cost")
-                if (
-                    isinstance(cost, dict)
-                    and str(cost.get("currency", "")).upper() == "USD"
-                    and isinstance(cost.get("amount"), int | float)
-                ):
-                    total_cost_usd = float(cost["amount"])
+            total_cost_usd = _usd_cost(latest_usage_update)
 
             total_prompt_tokens = None
             total_completion_tokens = None
+            cached_tokens = None
             if prompt_usage:
                 input_tokens = prompt_usage.get("inputTokens")
                 output_tokens = prompt_usage.get("outputTokens")
-                if isinstance(input_tokens, int | float):
-                    total_prompt_tokens = int(input_tokens)
-                if isinstance(output_tokens, int | float):
-                    total_completion_tokens = int(output_tokens)
+                total_prompt_tokens = _nonneg_int(input_tokens)
+                total_completion_tokens = _nonneg_int(output_tokens)
+                cached_tokens = _nonneg_int(prompt_usage.get("cachedReadTokens"))
+                if step_states:
+                    steps[-1].metrics = Metrics(
+                        prompt_tokens=total_prompt_tokens,
+                        completion_tokens=total_completion_tokens,
+                        cached_tokens=cached_tokens,
+                        cost_usd=total_cost_usd,
+                    )
 
             final_metrics = FinalMetrics(
                 total_prompt_tokens=total_prompt_tokens,
                 total_completion_tokens=total_completion_tokens,
+                total_cached_tokens=cached_tokens,
                 total_cost_usd=total_cost_usd,
                 total_steps=len(steps),
             )
@@ -1601,15 +1607,7 @@ rm -f "$tmp_archive"
             agent=Agent(
                 name=agent_id,
                 version=self.version() or "unknown",
-                model_name=(
-                    (
-                        summary.get("resolved_session_model_id")
-                        or summary.get("requested_model")
-                    )
-                    if summary
-                    else None
-                )
-                or self.model_name,
+                model_name=resolved_model_name,
                 extra={
                     "auth_policy": summary.get("auth_policy") if summary else None,
                     "selected_authenticate_method_id": (
@@ -1643,6 +1641,9 @@ rm -f "$tmp_archive"
         )
 
     def _write_trajectory(self, summary: dict[str, Any] | None) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        with suppress(OSError):
+            trajectory_path.unlink(missing_ok=True)
         events = self._load_events()
         if not events:
             return
@@ -1659,11 +1660,9 @@ rm -f "$tmp_archive"
         if trajectory is None:
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            with trajectory_path.open("x", encoding="utf-8") as f:
+                f.write(format_trajectory_json(trajectory.to_json_dict()))
         except OSError as exc:
             self.logger.error(
                 f"Failed to write ACP trajectory {trajectory_path}: {exc}"
@@ -1680,23 +1679,19 @@ rm -f "$tmp_archive"
 
         agent_id, agent_version = self._agent_identity()
         usage_update = summary.get("latest_usage_update") or {}
-        cost = usage_update.get("cost") or {}
-        if cost.get("currency", "").upper() == "USD" and isinstance(
-            cost.get("amount"), int | float
-        ):
-            context.cost_usd = float(cost["amount"])
+        if (cost := _usd_cost(usage_update)) is not None:
+            context.cost_usd = cost
 
-        prompt_response = summary.get("prompt_response") or {}
-        usage = prompt_response.get("usage") or {}
+        usage = _as_dict(_as_dict(summary.get("prompt_response")).get("usage"))
         input_tokens = usage.get("inputTokens")
         output_tokens = usage.get("outputTokens")
         cache_tokens = usage.get("cachedReadTokens")
-        if isinstance(input_tokens, int | float):
-            context.n_input_tokens = int(input_tokens)
-        if isinstance(output_tokens, int | float):
-            context.n_output_tokens = int(output_tokens)
-        if isinstance(cache_tokens, int | float):
-            context.n_cache_tokens = int(cache_tokens)
+        if (count := _nonneg_int(input_tokens)) is not None:
+            context.n_input_tokens = count
+        if (count := _nonneg_int(output_tokens)) is not None:
+            context.n_output_tokens = count
+        if (count := _nonneg_int(cache_tokens)) is not None:
+            context.n_cache_tokens = count
 
         context.metadata = {
             "acp": {
@@ -1715,7 +1710,9 @@ rm -f "$tmp_archive"
                 "set_model_response": summary.get("set_model_response"),
                 "set_model_error": summary.get("set_model_error"),
                 "set_model_attempts": summary.get("set_model_attempts"),
-                "initial_session_models": (summary.get("session") or {}).get("models"),
+                "initial_session_models": _as_dict(summary.get("session")).get(
+                    "models"
+                ),
                 "latest_session_info_update": summary.get("latest_session_info_update"),
                 "initialize": summary.get("initialize"),
                 "agent_info": summary.get("agent_info"),
