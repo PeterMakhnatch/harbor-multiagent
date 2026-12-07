@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import importlib.util
 import json
 import os
+import shlex
 import sys
 import types
 from pathlib import Path
@@ -399,6 +401,31 @@ def test_observed_model_records_effective_endpoint_and_region(
     }
 
 
+def test_observed_model_redacts_auth_headers(monkeypatch: pytest.MonkeyPatch):
+    module, _, _ = _load_runner(monkeypatch)
+    model = SimpleNamespace(
+        get_config=lambda: {"model_id": "test-model"},
+        client_args={
+            "default_headers": {
+                "Authorization": "Bearer hidden",
+                "x-api-key": "hidden",
+                "Cookie": "hidden",
+                "X-CustomAuth": "hidden",
+                "ApiKey": "hidden",
+                "BearerToken": "hidden",
+                "privateKey": "hidden",
+                "Accept": "application/json",
+            }
+        },
+    )
+
+    observed = module._InvocationArtifacts.observe_model(SimpleNamespace(model=model))
+
+    assert observed["config"]["client_args"]["default_headers"] == {
+        "Accept": "application/json"
+    }
+
+
 def test_observed_model_tolerates_config_failure_and_uses_client_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -443,6 +470,72 @@ def test_model_builder_merges_nested_options_and_rejects_path_collisions(
             ("client_args", "base_url"),
             "https://gateway.example.test/v1",
         )
+
+
+@pytest.mark.parametrize("operation", ["redact", "defaults", "overrides", "both"])
+def test_nested_values_bound_recursion_without_losing_shared_siblings(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+):
+    module, _, _ = _load_runner(monkeypatch)
+    monkeypatch.setattr(module, "MAX_NESTING_DEPTH", 3)
+    shared = {"items": ["visible"]}
+    cyclic_mapping: dict[str, Any] = {"label": "mapping"}
+    cyclic_mapping["self"] = cyclic_mapping
+    cyclic_sequence: list[Any] = ["sequence"]
+    cyclic_sequence.append(cyclic_sequence)
+    deep_mapping: Any = "deep-mapping-marker"
+    deep_sequence: Any = "deep-sequence-marker"
+    for _ in range(20):
+        deep_mapping = {"next": deep_mapping}
+        deep_sequence = [deep_sequence]
+    value = {
+        "left": shared,
+        "right": shared,
+        "mapping": cyclic_mapping,
+        "sequence": cyclic_sequence,
+        "deep_mapping": deep_mapping,
+        "deep_sequence": deep_sequence,
+        "boundary": {"next": {"next": "at-limit"}},
+    }
+
+    if operation == "redact":
+        result = module._InvocationArtifacts.redact(value)
+    else:
+        result = module._ModelBuilder._merge_mappings(
+            value if operation in ("defaults", "both") else {},
+            value if operation in ("overrides", "both") else {},
+        )
+
+    encoded = json.dumps(result)
+    assert "deep-mapping-marker" not in encoded
+    assert "deep-sequence-marker" not in encoded
+    assert result["mapping"]["label"] == "mapping"
+    assert result["sequence"][0] == "sequence"
+    assert result["boundary"] == {"next": {"next": "at-limit"}}
+    assert result["left"] == result["right"] == shared
+    result["left"]["items"].append("new")
+    assert result["right"] == shared == {"items": ["visible"]}
+
+
+def test_model_builder_merge_preserves_precedence_and_copies_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    module, _, _ = _load_runner(monkeypatch)
+    defaults = {"client_args": {"timeout": 30, "options": ["default"]}}
+    overrides = {"client_args": {"timeout": 10, "extra": {"enabled": True}}}
+    result = module._ModelBuilder._merge_mappings(defaults, overrides)
+
+    assert result == {
+        "client_args": {
+            "timeout": 10,
+            "options": ["default"],
+            "extra": {"enabled": True},
+        }
+    }
+    result["client_args"]["options"].append("changed")
+    result["client_args"]["extra"]["enabled"] = False
+    assert defaults["client_args"]["options"] == ["default"]
+    assert overrides["client_args"]["extra"] == {"enabled": True}
 
 
 @pytest.mark.parametrize(
@@ -534,6 +627,28 @@ def test_explicit_litellm_backend_receives_the_original_slug(
 
     assert type(model).__name__ == "LiteLLMModel"
     assert model.get_config()["model_id"] == "litellm/anthropic/claude-sonnet"
+
+
+@pytest.mark.parametrize("params", [["non-dict"], "non-dict"])
+def test_litellm_connection_overrides_tolerate_non_dict_params(
+    monkeypatch: pytest.MonkeyPatch, params: Any
+):
+    module, _, _ = _load_runner(monkeypatch)
+    monkeypatch.setenv("STRANDS_TEST_API_KEY", "chosen-key")
+    model = module._ModelBuilder(
+        {
+            "model_name": "litellm/test-model",
+            "model_provider": "litellm",
+            "base_url": "https://chosen.example.test/v1",
+            "model_api_key_name": "STRANDS_TEST_API_KEY",
+            "model_connection_overrides": {"api_key": True, "base_url": True},
+            "model_kwargs": {"params": params},
+        }
+    ).build()
+
+    assert model.client_args["api_key"] == "chosen-key"
+    assert model.client_args["api_base"] == "https://chosen.example.test/v1"
+    assert model.get_config()["params"] == params
 
 
 def test_litellm_fallback_preserves_provider_qualified_model_id(
@@ -723,6 +838,82 @@ async def test_task_local_sandbox_executes_with_cwd_environment_and_streams(
     }
 
 
+async def test_task_local_sandbox_decodes_split_utf8_and_flushes_eof(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    module, _, _ = _load_runner(monkeypatch)
+    original_read = asyncio.StreamReader.read
+
+    async def read_one_byte(self, n=-1):
+        return await original_read(self, 1)
+
+    monkeypatch.setattr(asyncio.StreamReader, "read", read_one_byte)
+    events = [
+        event
+        async for event in module.TaskLocalSandbox().execute_streaming(
+            r"printf '\342\202\254\360\237'; printf '\303\251\377' >&2"
+        )
+    ]
+
+    for stream_type, expected in (("stdout", "€�"), ("stderr", "é�")):
+        chunks = [
+            event.data for event in events[:-1] if event.stream_type == stream_type
+        ]
+        assert "".join(chunks) == expected
+        assert getattr(events[-1], stream_type) == expected
+    assert events[-1].exit_code == 0
+
+
+async def test_task_local_sandbox_caps_each_capture_and_drains_both_streams(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    module, _, _ = _load_runner(monkeypatch)
+    monkeypatch.setattr(module, "MAX_STREAM_CAPTURE_BYTES", 5)
+    command = shlex.join(
+        [
+            sys.executable,
+            "-c",
+            "import sys; "
+            "sys.stdout.buffer.write(('€😀' + 'a' * 262144).encode('utf-8')); "
+            "sys.stderr.buffer.write(('xyéz' + 'b' * 262144).encode('utf-8'))",
+        ]
+    )
+
+    async def collect():
+        return [
+            event
+            async for event in module.TaskLocalSandbox().execute_streaming(command)
+        ]
+
+    events = await asyncio.wait_for(collect(), timeout=5)
+    result = events[-1]
+    assert result.exit_code == 0
+    assert result.stdout == "€"
+    assert result.stderr == "xyéz"
+    for stream_type, expected in (
+        ("stdout", "€😀" + "a" * 262144),
+        ("stderr", "xyéz" + "b" * 262144),
+    ):
+        assert (
+            "".join(
+                event.data for event in events[:-1] if event.stream_type == stream_type
+            )
+            == expected
+        )
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), -1, True, "1"])
+async def test_task_local_sandbox_rejects_invalid_timeout(
+    monkeypatch: pytest.MonkeyPatch, timeout: Any
+):
+    module, _, _ = _load_runner(monkeypatch)
+    with pytest.raises(ValueError):
+        async for _ in module.TaskLocalSandbox().execute_streaming(
+            "printf ok", timeout=timeout
+        ):
+            pass
+
+
 async def test_task_local_sandbox_enforces_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -784,6 +975,39 @@ async def test_task_local_sandbox_closes_running_process_on_cancellation(
     if os.name != "nt":
         with pytest.raises(ProcessLookupError):
             os.kill(process_id, 0)
+
+
+async def test_task_local_sandbox_closes_with_full_stream_queue(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    module, _, _ = _load_runner(monkeypatch)
+    saturated = asyncio.Event()
+    original_read = asyncio.StreamReader.read
+
+    class ObservedQueue(asyncio.Queue):
+        async def put(self, item):
+            if self.full():
+                saturated.set()
+            await super().put(item)
+
+    async def read_small_chunk(self, n=-1):
+        return await original_read(self, 32)
+
+    monkeypatch.setattr(module.asyncio, "Queue", ObservedQueue)
+    monkeypatch.setattr(asyncio.StreamReader, "read", read_small_chunk)
+    command = shlex.join(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'x' * 262144)",
+        ]
+    )
+    stream = module.TaskLocalSandbox().execute_streaming(command)
+    try:
+        await asyncio.wait_for(anext(stream), timeout=5)
+        await asyncio.wait_for(saturated.wait(), timeout=5)
+    finally:
+        await asyncio.wait_for(stream.aclose(), timeout=5)
 
 
 async def test_run_invokes_factory_registers_mcp_and_writes_compact_result(
@@ -1067,6 +1291,87 @@ def test_runner_config_rejects_malformed_values(
         module._RunnerConfig.load(config_path)
 
 
+@pytest.mark.parametrize("target", ["config", "instruction"])
+@pytest.mark.parametrize(
+    "kind", ["directory", "fifo", "device", "oversize", "invalid_utf8"]
+)
+async def test_runner_rejects_invalid_input_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, kind: str
+):
+    module, Agent, _ = _load_runner(monkeypatch)
+    _install_factory(
+        monkeypatch, lambda sandbox, model: Agent(sandbox=sandbox, model=model)
+    )
+    args = _runner_args(tmp_path)
+    path = Path(getattr(args, target))
+    if kind == "oversize":
+        if target == "config":
+            raw = json.loads(path.read_text())
+            raw["factory_kwargs"] = {"name": "é"}
+            path.write_bytes(json.dumps(raw, ensure_ascii=False).encode("utf-8"))
+        else:
+            path.write_bytes("é".encode("utf-8"))
+        limit = path.stat().st_size - 1
+        variable = "MAX_CONFIG_BYTES" if target == "config" else "MAX_INSTRUCTION_BYTES"
+        monkeypatch.setattr(module, variable, limit)
+    elif kind == "invalid_utf8":
+        path.write_bytes(b"\xff")
+    elif kind == "directory":
+        path.unlink()
+        path.mkdir()
+    elif kind == "device":
+        if not Path("/dev/null").exists():
+            pytest.skip("requires /dev/null")
+        path = Path("/dev/null")
+        setattr(args, target, str(path))
+    else:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("requires named pipes")
+        path.unlink()
+        os.mkfifo(path)
+        original_os_open = os.open
+        original_path_open = Path.open
+
+        def guarded_os_open(file, flags, *a, **kw):
+            if file in (path, str(path)):
+                assert flags & os.O_NONBLOCK, "FIFO open must be nonblocking"
+            return original_os_open(file, flags, *a, **kw)
+
+        def guarded_path_open(self, *a, **kw):
+            assert self != path, "FIFO must not be opened in blocking mode"
+            return original_path_open(self, *a, **kw)
+
+        monkeypatch.setattr(os, "open", guarded_os_open)
+        monkeypatch.setattr(Path, "open", guarded_path_open)
+
+    if target == "config":
+        with pytest.raises(ValueError) as error:
+            module._RunnerConfig.load(path)
+        assert type(error.value) is ValueError
+    else:
+        assert await module._run(args) == 1
+        result = json.loads(Path(args.result).read_text())
+        assert result["error"]["type"] == "ValueError"
+        assert not any(agent.invoke_called for agent in Agent.instances)
+
+
+async def test_runner_accepts_input_files_exactly_at_byte_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    module, Agent, _ = _load_runner(monkeypatch)
+    _install_factory(
+        monkeypatch, lambda sandbox, model: Agent(sandbox=sandbox, model=model)
+    )
+    args = _runner_args(tmp_path)
+    prompt = "Résumé 😀"
+    Path(args.instruction).write_bytes(prompt.encode("utf-8"))
+    monkeypatch.setattr(module, "MAX_CONFIG_BYTES", Path(args.config).stat().st_size)
+    monkeypatch.setattr(module, "MAX_INSTRUCTION_BYTES", len(prompt.encode("utf-8")))
+
+    assert await module._run(args) == 0
+    assert _read_events(args.events)[0]["message"]["content"] == [{"text": prompt}]
+
+
 async def test_runner_rejects_malformed_factory_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1210,6 +1515,64 @@ async def test_non_json_result_values_fail_an_otherwise_successful_run(
     result = json.loads((tmp_path / "strands-result.json").read_text())
     assert result["error"]["type"] == "ResultSerializationError"
     assert result["output"] == "Done."
+
+
+@pytest.mark.parametrize("broken_str", [False, True])
+def test_artifact_fallback_sanitizes_non_json_observed_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken_str: bool
+):
+    module, _, _ = _load_runner(monkeypatch)
+
+    class BrokenString:
+        def __str__(self):
+            raise RuntimeError("cannot stringify")
+
+    artifacts = module._InvocationArtifacts(
+        result_path=tmp_path / "result.json",
+        events_path=tmp_path / "events.jsonl",
+        observed_model={
+            "model_id": "test-model",
+            "api_key": "hidden",
+            "opaque": BrokenString() if broken_str else object(),
+        },
+    )
+    artifacts.fail(ValueError("primary error"))
+
+    error = artifacts.write()
+    result = json.loads(artifacts.result_path.read_text())
+    assert result["error"] == error
+    assert error["message"] == "primary error"
+    assert error["result_serialization_error"]["type"] == "TypeError"
+    if not broken_str or result["observed_model"] is not None:
+        assert result["observed_model"]["model_id"] == "test-model"
+        assert "api_key" not in result["observed_model"]
+
+
+def test_artifact_atomic_json_write_preserves_old_file_and_cleans_temporary_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    module, _, _ = _load_runner(monkeypatch)
+    path = tmp_path / "result.json"
+    path.write_text('{"previous": true}')
+    write_json = module._InvocationArtifacts._write_json
+
+    with pytest.raises(TypeError):
+        write_json(path, {"opaque": object()})
+    assert json.loads(path.read_text()) == {"previous": True}
+    assert set(tmp_path.iterdir()) == {path}
+
+    def fail_replace(source, destination):
+        assert Path(source).parent == path.parent
+        assert Path(destination) == path
+        assert json.loads(Path(source).read_text()) == {"new": True}
+        assert json.loads(path.read_text()) == {"previous": True}
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(module.os, "replace", fail_replace)
+    with pytest.raises(OSError):
+        write_json(path, {"new": True})
+    assert json.loads(path.read_text()) == {"previous": True}
+    assert set(tmp_path.iterdir()) == {path}
 
 
 async def test_invocation_and_cleanup_errors_are_both_preserved(
