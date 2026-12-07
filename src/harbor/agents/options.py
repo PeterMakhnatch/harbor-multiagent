@@ -9,8 +9,10 @@ import shlex
 from collections.abc import Callable
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.fields import FieldInfo
+
+from harbor.agents.turn_budget import parse_max_turns
 
 
 class Cli:
@@ -52,6 +54,11 @@ class AgentOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid", coerce_numbers_to_str=True)
 
+    max_turns: int | None = Field(
+        default=None,
+        gt=0,
+        description="Maximum agent turns before raising AgentTurnLimitExceededError.",
+    )
     base_url: str | None = Field(
         default=None, description="Inference endpoint override (--base-url)."
     )
@@ -63,6 +70,13 @@ class AgentOptions(BaseModel):
         default=None,
         description="Model reasoning effort. Omit to use the agent's default.",
     )
+
+    @field_validator("max_turns", mode="before")
+    @classmethod
+    def validate_max_turns(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        return parse_max_turns(value)
 
 
 class InstalledAgentOptions(AgentOptions):
