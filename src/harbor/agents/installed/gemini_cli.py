@@ -1,6 +1,7 @@
 import base64
 import json
 import shlex
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, override
@@ -60,6 +61,11 @@ def _validate_gemini_reasoning_effort(value: Any) -> Any:
             f"Valid values: {', '.join(sorted(_REASONING_EFFORT_CHOICES))}"
         )
     return value
+
+
+def _int_token(tokens: Mapping[str, Any], key: str) -> int:
+    value = tokens.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 class GeminiCliOptions(InstalledAgentOptions):
@@ -445,6 +451,7 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
         total_input_tokens = 0
         total_output_tokens = 0
         total_cached_tokens = 0
+        all_usage_priced = True
 
         for message in messages:
             msg_type = message.get("type")
@@ -584,12 +591,12 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
 
                 # Build metrics
                 metrics: Metrics | None = None
-                if tokens:
-                    input_tokens = tokens.get("input", 0)
-                    output_tokens = tokens.get("output", 0)
-                    cached_tokens = tokens.get("cached", 0)
-                    thoughts_tokens = tokens.get("thoughts", 0)
-                    tool_tokens = tokens.get("tool", 0)
+                if isinstance(tokens, Mapping) and tokens:
+                    input_tokens = _int_token(tokens, "input")
+                    output_tokens = _int_token(tokens, "output")
+                    cached_tokens = _int_token(tokens, "cached")
+                    thoughts_tokens = _int_token(tokens, "thoughts")
+                    tool_tokens = _int_token(tokens, "tool")
 
                     # Calculate completion tokens (output + thoughts + tool)
                     completion_tokens = output_tokens + thoughts_tokens + tool_tokens
@@ -599,10 +606,22 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
                     total_output_tokens += completion_tokens
                     total_cached_tokens += cached_tokens
 
+                    cost_usd = self._compute_cost_from_pricing(
+                        input_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                        model_name=model_name or self.model_name,
+                    )
+                    if cost_usd is None and (
+                        input_tokens > 0 or completion_tokens > 0 or cached_tokens > 0
+                    ):
+                        all_usage_priced = False
+
                     metrics = Metrics(
                         prompt_tokens=input_tokens,
                         completion_tokens=completion_tokens,
                         cached_tokens=cached_tokens,
+                        cost_usd=cost_usd,
                         extra={
                             "thoughts_tokens": thoughts_tokens,
                             "tool_tokens": tool_tokens,
@@ -628,11 +647,20 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
         if not steps:
             return None
 
+        total_cost_usd: float | None = None
+        if all_usage_priced:
+            total_cost_usd = sum(
+                step.metrics.cost_usd
+                for step in steps
+                if step.metrics is not None and step.metrics.cost_usd is not None
+            )
+
         # Build final metrics
         final_metrics = FinalMetrics(
             total_prompt_tokens=total_input_tokens,
             total_completion_tokens=total_output_tokens,
             total_cached_tokens=total_cached_tokens,
+            total_cost_usd=total_cost_usd,
             total_steps=len(steps),
         )
 
@@ -685,11 +713,11 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
             pass
 
         metadata: dict[str, Any] = {}
-        message_ids: list[str] = []
-        messages_by_id: dict[str, dict[str, Any]] = {}
+        message_ids: list[str | int] = []
+        messages_by_id: dict[str | int, dict[str, Any]] = {}
         pending_updates: dict[str, list[dict[str, Any]]] = {}
 
-        for line in text.splitlines():
+        for line_number, line in enumerate(text.splitlines(), start=1):
             stripped = line.strip()
             if not stripped:
                 continue
@@ -702,11 +730,12 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
 
             if "$rewindTo" in record:
                 rewind_id = record["$rewindTo"]
-                if rewind_id in message_ids:
+                if isinstance(rewind_id, str) and rewind_id in message_ids:
                     idx = message_ids.index(rewind_id)
                     for removed in message_ids[idx:]:
                         messages_by_id.pop(removed, None)
-                        pending_updates.pop(removed, None)
+                        if isinstance(removed, str):
+                            pending_updates.pop(removed, None)
                     del message_ids[idx:]
                 else:
                     message_ids.clear()
@@ -716,22 +745,22 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
                 metadata.update(record["$set"])
             elif record.get("type") in {"user", "gemini"}:
                 mid = record.get("id")
-                if isinstance(mid, str) and mid in messages_by_id:
-                    message = messages_by_id[mid]
+                key = mid if isinstance(mid, str) and mid else line_number
+                if key in messages_by_id:
+                    message = messages_by_id[key]
                     message.update(record)
                 else:
                     message = record
-                    if isinstance(mid, str):
-                        message_ids.append(mid)
-                        messages_by_id[mid] = message
-                if isinstance(mid, str):
-                    for update in pending_updates.pop(mid, []):
+                    message_ids.append(key)
+                    messages_by_id[key] = message
+                if isinstance(key, str):
+                    for update in pending_updates.pop(key, []):
                         self._merge_message_update(message, update)
             elif record.get("type") == "message_update":
                 mid = record.get("id")
-                if isinstance(mid, str) and mid in messages_by_id:
+                if isinstance(mid, str) and mid and mid in messages_by_id:
                     self._merge_message_update(messages_by_id[mid], record)
-                elif isinstance(mid, str):
+                elif isinstance(mid, str) and mid:
                     pending_updates.setdefault(mid, []).append(record)
             elif "sessionId" in record:
                 for k, v in record.items():
@@ -755,10 +784,12 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
         prompt_tokens: int | None,
         completion_tokens: int | None,
         cached_tokens: int | None,
+        model_name: str | None = None,
     ) -> float | None:
         # Gemini CLI's session file has no cost field; back it out from
         # LiteLLM's pricing. Return None on miss rather than a misleading $0.
-        if not self.model_name:
+        model_name = model_name or self.model_name
+        if not model_name:
             return None
 
         try:
@@ -768,7 +799,8 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
             return None
 
         pricing: dict[str, Any] | None = None
-        for key in (self.model_name, self.model_name.split("/", 1)[-1]):
+        bare_model = model_name.split("/", 1)[-1]
+        for key in (model_name, f"gemini/{bare_model}", bare_model):
             entry = litellm.model_cost.get(key)
             if entry:
                 pricing = entry
@@ -777,13 +809,19 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
         if pricing is None:
             self.logger.debug(
                 "No LiteLLM pricing for '%s'; cost_usd left as None",
-                self.model_name,
+                model_name,
             )
             return None
 
-        input_rate = pricing.get("input_cost_per_token") or 0.0
-        output_rate = pricing.get("output_cost_per_token") or 0.0
-        cache_read_rate = pricing.get("cache_read_input_token_cost") or input_rate
+        input_rate = pricing.get("input_cost_per_token")
+        if input_rate is None:
+            input_rate = 0.0
+        output_rate = pricing.get("output_cost_per_token")
+        if output_rate is None:
+            output_rate = 0.0
+        cache_read_rate = pricing.get("cache_read_input_token_cost")
+        if cache_read_rate is None:
+            cache_read_rate = input_rate
 
         uncached = max(0, (prompt_tokens or 0) - (cached_tokens or 0))
         cached = cached_tokens or 0
@@ -813,14 +851,16 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
         n_cache_tokens = 0
         for message in gemini_trajectory.get("messages", []):
             if message.get("type") == "gemini":
-                tokens = message.get("tokens") or {}
-                n_input_tokens += tokens.get("input", 0)
+                tokens = message.get("tokens")
+                if not isinstance(tokens, Mapping):
+                    continue
+                n_input_tokens += _int_token(tokens, "input")
                 n_output_tokens += (
-                    tokens.get("output", 0)
-                    + tokens.get("tool", 0)
-                    + tokens.get("thoughts", 0)
+                    _int_token(tokens, "output")
+                    + _int_token(tokens, "tool")
+                    + _int_token(tokens, "thoughts")
                 )
-                n_cache_tokens += tokens.get("cached", 0)
+                n_cache_tokens += _int_token(tokens, "cached")
 
         context.n_input_tokens = n_input_tokens
         context.n_output_tokens = n_output_tokens
