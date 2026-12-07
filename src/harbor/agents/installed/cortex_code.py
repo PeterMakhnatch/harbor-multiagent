@@ -72,17 +72,18 @@ keeps eval runs reproducible.
 """
 
 import json
+import os
 import re
 import shlex
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any, override
 
-from harbor.agents.agent_auth_resolution import MissingModelCredentialError
-from harbor.agents.capabilities import AgentCapabilities
 from pydantic import Field
 
-
+from harbor.agents.agent_auth_resolution import MissingModelCredentialError
+from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_template
 from harbor.agents.options import InstalledAgentOptions
 from harbor.environments.base import BaseEnvironment
@@ -103,6 +104,7 @@ from harbor.utils.trajectory_utils import format_trajectory_json
 _OUTPUT_FILENAME = "cortex-code.txt"
 _SNAPSHOT_DIR = "cortex-code-snapshot"
 _CONVERSATIONS_DIR = "conversations"
+_MAX_TOOL_RESULT_DEPTH = 32
 
 # Agent modes accepted by the CLI's ``--mode`` flag. The CLI also has an
 # internal-only ``pi`` harness mode; it is deliberately not exposed here.
@@ -183,6 +185,25 @@ def _normalize_tool_patterns(value: Any, kwarg: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 # Conversation loading                                                        #
 # --------------------------------------------------------------------------- #
+def _contained(root: Path, path: Path, check: Callable[[Path], bool]) -> Path | None:
+    try:
+        root_resolved = root.resolve()
+        target = path.resolve(strict=True)
+        return (
+            target if target.is_relative_to(root_resolved) and check(target) else None
+        )
+    except (OSError, RuntimeError):
+        return None
+
+
+def _contained_file(root: Path, path: Path) -> Path | None:
+    return _contained(root, path, Path.is_file)
+
+
+def _contained_dir(root: Path, path: Path) -> Path | None:
+    return _contained(root, path, Path.is_dir)
+
+
 def _load_history_from_jsonl(jsonl_path: Path) -> list[dict[str, Any]]:
     """Load history entries from a ``.history.jsonl`` sidecar file."""
     entries: list[dict[str, Any]] = []
@@ -192,15 +213,18 @@ def _load_history_from_jsonl(jsonl_path: Path) -> list[dict[str, Any]]:
             if not line:
                 continue
             try:
-                entries.append(json.loads(line))
-            except json.JSONDecodeError:
+                if isinstance(entry := json.loads(line), dict):
+                    entries.append(entry)
+            except (json.JSONDecodeError, RecursionError):
                 continue
     except OSError:
         pass
     return entries
 
 
-def _maybe_load_history_sidecar(log_file: Path, parsed: dict[str, Any]) -> None:
+def _maybe_load_history_sidecar(
+    logs_dir: Path, log_file: Path, parsed: dict[str, Any]
+) -> None:
     """Backfill ``history`` from a ``.history.jsonl`` sidecar when needed.
 
     Newer Cortex Code versions split a session into a metadata ``.json`` file
@@ -209,8 +233,8 @@ def _maybe_load_history_sidecar(log_file: Path, parsed: dict[str, Any]) -> None:
     """
     if parsed.get("history"):
         return
-    sidecar = log_file.with_suffix(".history.jsonl")
-    if not sidecar.exists():
+    sidecar = _contained_file(logs_dir, log_file.with_suffix(".history.jsonl"))
+    if sidecar is None:
         return
     entries = _load_history_from_jsonl(sidecar)
     if entries:
@@ -219,8 +243,8 @@ def _maybe_load_history_sidecar(log_file: Path, parsed: dict[str, Any]) -> None:
 
 def _get_session_id_from_output(logs_dir: Path) -> str | None:
     """Read the session id from the first init record of the output stream."""
-    output_file = logs_dir / _OUTPUT_FILENAME
-    if not output_file.exists():
+    output_file = _contained_file(logs_dir, logs_dir / _OUTPUT_FILENAME)
+    if output_file is None:
         return None
     try:
         for line in output_file.read_text().splitlines():
@@ -233,7 +257,9 @@ def _get_session_id_from_output(logs_dir: Path) -> str | None:
                 continue
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
+                continue
+            if not isinstance(event, dict):
                 continue
             if event.get("type") == "system" and event.get("subtype") == "init":
                 session_id = event.get("session_id")
@@ -242,6 +268,17 @@ def _get_session_id_from_output(logs_dir: Path) -> str | None:
     except OSError:
         pass
     return None
+
+
+def _nonneg_int(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _first_nonneg_int(usage: dict[str, Any], *keys: str) -> int:
+    for key in keys:
+        if count := _nonneg_int(usage.get(key)):
+            return count
+    return 0
 
 
 def _parse_usage_from_output(logs_dir: Path) -> tuple[int, int, int]:
@@ -255,9 +292,9 @@ def _parse_usage_from_output(logs_dir: Path) -> tuple[int, int, int]:
     cached reads so they are added; OpenAI ``prompt_tokens`` already includes
     them).
     """
-    output_file = logs_dir / _OUTPUT_FILENAME
+    output_file = _contained_file(logs_dir, logs_dir / _OUTPUT_FILENAME)
     total_input = total_output = total_cache = 0
-    if not output_file.exists():
+    if output_file is None:
         return 0, 0, 0
     try:
         for line in output_file.read_text().splitlines():
@@ -266,31 +303,28 @@ def _parse_usage_from_output(logs_dir: Path) -> tuple[int, int, int]:
                 continue
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
+                continue
+            if not isinstance(event, dict):
                 continue
             usage = event.get("usage")
             if not isinstance(usage, dict):
                 continue
-            # `or 0` throughout guards explicit null values (interrupted/aborted
-            # runs can emit e.g. {"input_tokens": null}), which would crash a sum.
-            cache_read = (
-                usage.get("cache_read_input_tokens")
-                or usage.get("cached_input_tokens")
-                or usage.get("cached_tokens")
-                or 0
+            cache_read = _first_nonneg_int(
+                usage, "cache_read_input_tokens", "cached_input_tokens", "cached_tokens"
             )
             # Anthropic bills cache-write (cache_creation_input_tokens) as input
             # too; include it like claude_code does. OpenAI has no cache-write.
-            cache = cache_read + (usage.get("cache_creation_input_tokens") or 0)
+            cache = cache_read + _first_nonneg_int(usage, "cache_creation_input_tokens")
             # total_input is "input including cache". Anthropic-style input_tokens
             # EXCLUDES cached reads, so add them; OpenAI-style prompt_tokens ALREADY
             # includes cached tokens, so use it as-is (adding cache would inflate).
             if "input_tokens" in usage:
-                total_input += (usage.get("input_tokens") or 0) + cache
+                total_input += _first_nonneg_int(usage, "input_tokens") + cache
             else:
-                total_input += usage.get("prompt_tokens") or 0
-            total_output += (
-                usage.get("output_tokens") or usage.get("completion_tokens") or 0
+                total_input += _first_nonneg_int(usage, "prompt_tokens")
+            total_output += _first_nonneg_int(
+                usage, "output_tokens", "completion_tokens"
             )
             total_cache += cache
     except OSError:
@@ -308,21 +342,26 @@ def _load_main_conversation(
     session; otherwise the file with the latest ``last_updated`` wins (the
     main session outlives any Task-spawned subagents).
     """
-    conversation_dir = logs_dir / _SNAPSHOT_DIR / _CONVERSATIONS_DIR
-    if not conversation_dir.exists():
+    conversation_dir = _contained_dir(
+        logs_dir, logs_dir / _SNAPSHOT_DIR / _CONVERSATIONS_DIR
+    )
+    if conversation_dir is None:
         return None
 
     parsed: list[dict[str, Any]] = []
-    for log_file in conversation_dir.glob("*.json"):
+    for log_file in sorted(conversation_dir.glob("*.json")):
+        target = _contained_file(logs_dir, log_file)
+        if target is None:
+            continue
         try:
-            data = json.loads(log_file.read_text())
-        except (json.JSONDecodeError, OSError):
+            data = json.loads(target.read_text())
+        except (json.JSONDecodeError, RecursionError, OSError):
             continue
         # A log file that decodes to a list/scalar (not an object) would crash
         # the .get() lookups below -- skip it so one odd file can't fail the run.
         if not isinstance(data, dict):
             continue
-        _maybe_load_history_sidecar(log_file, data)
+        _maybe_load_history_sidecar(logs_dir, log_file, data)
         parsed.append(data)
 
     if not parsed:
@@ -337,7 +376,9 @@ def _load_main_conversation(
     if with_type:
         return with_type[0]
 
-    parsed.sort(key=lambda log: log.get("last_updated") or "")
+    parsed.sort(
+        key=lambda log: v if isinstance((v := log.get("last_updated")), str) else ""
+    )
     return parsed[-1]
 
 
@@ -365,6 +406,8 @@ def _stringify(value: Any) -> str:
         return value
     try:
         return json.dumps(value, ensure_ascii=False)
+    except RecursionError:
+        return "[content exceeds nesting limit]"
     except TypeError:
         return str(value)
 
@@ -410,8 +453,10 @@ def _extract_content_parts(
     return text, reasoning, tool_blocks
 
 
-def _parse_tool_result_content(content: Any) -> str | None:
+def _parse_tool_result_content(content: Any, _depth: int = 0) -> str | None:
     """Flatten Cortex Code tool-result content into a string."""
+    if _depth >= _MAX_TOOL_RESULT_DEPTH:
+        return _stringify(content)
     if content is None:
         return None
     if isinstance(content, list):
@@ -419,7 +464,7 @@ def _parse_tool_result_content(content: Any) -> str | None:
         for item in content:
             if isinstance(item, dict):
                 if "text" in item:
-                    parts.append(item["text"])
+                    parts.append(_stringify(item["text"]))
                 elif "json" in item:
                     parts.append(_stringify(item["json"]))
             elif isinstance(item, str):
@@ -427,13 +472,13 @@ def _parse_tool_result_content(content: Any) -> str | None:
         return "\n".join(parts) if parts else None
     if isinstance(content, str):
         try:
-            return _parse_tool_result_content(json.loads(content))
-        except json.JSONDecodeError:
+            return _parse_tool_result_content(json.loads(content), _depth + 1)
+        except (json.JSONDecodeError, RecursionError):
             return content
     if isinstance(content, dict):
         inner = content.get("content")
         if inner is not None:
-            return _parse_tool_result_content(inner)
+            return _parse_tool_result_content(inner, _depth + 1)
         return _stringify(content)
     return _stringify(content)
 
@@ -444,20 +489,20 @@ def _convert_conversation_to_trajectory(
     agent_version: str,
 ) -> Trajectory | None:
     """Convert a Cortex Code conversation log into an ATIF trajectory."""
-    session_id = conversation.get("session_id", "unknown")
+    raw_sid = conversation.get("session_id")
+    session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else "unknown"
     history = conversation.get("history", [])
-    if not history:
+    if not isinstance(history, list) or not history:
         return None
 
     agent_extra: dict[str, Any] = {}
-    if conversation.get("connection_name"):
-        agent_extra["connection_name"] = conversation["connection_name"]
-    if conversation.get("working_directory"):
-        agent_extra["working_directory"] = conversation["working_directory"]
+    for key in ("connection_name", "working_directory"):
+        if isinstance(value := conversation.get(key), str) and value:
+            agent_extra[key] = value
 
     default_model_name = model_name
     for entry in history:
-        if entry.get("role") == "assistant":
+        if isinstance(entry, dict) and entry.get("role") == "assistant":
             model = entry.get("model")
             if isinstance(model, str) and model:
                 default_model_name = model
@@ -468,12 +513,17 @@ def _convert_conversation_to_trajectory(
     pending_tool_calls: dict[str, dict[str, Any]] = {}
 
     for entry in history:
+        if not isinstance(entry, dict):
+            continue
         role = entry.get("role")
         content = entry.get("content", [])
         timestamp = _iso_or_none(entry.get("user_sent_time"))
 
         if role == "assistant":
-            event_model_name = entry.get("model") or default_model_name
+            model = entry.get("model")
+            event_model_name = (
+                model if isinstance(model, str) and model else default_model_name
+            )
             text, reasoning, tool_blocks = _extract_content_parts(content)
 
             if text:
@@ -491,11 +541,15 @@ def _convert_conversation_to_trajectory(
 
             for tool_block in tool_blocks:
                 tool_use = tool_block.get("tool_use", tool_block)
+                if not isinstance(tool_use, dict):
+                    continue
                 tool_id = tool_use.get("tool_use_id") or tool_use.get("id", "")
+                tool_id = tool_id if isinstance(tool_id, str) else ""
+                tool_name = tool_use.get("name")
                 tool_input = tool_use.get("input", {})
                 pending_tool_calls[tool_id] = {
                     "tool_id": tool_id,
-                    "tool_name": tool_use.get("name", ""),
+                    "tool_name": tool_name if isinstance(tool_name, str) else "",
                     "arguments": tool_input if isinstance(tool_input, dict) else {},
                     "reasoning": reasoning,
                     "model_name": event_model_name,
@@ -529,6 +583,8 @@ def _convert_conversation_to_trajectory(
                             and "tool_use_id" in tool_result
                         ):
                             tool_use_id = tool_result.get("tool_use_id", "")
+                            if not isinstance(tool_use_id, str):
+                                continue
                             parsed_result = _parse_tool_result_content(
                                 tool_result.get("content", "")
                             )
@@ -927,6 +983,14 @@ class CortexCode(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        try:
+            if trajectory_path.is_symlink() or trajectory_path.is_file():
+                trajectory_path.unlink()
+        except OSError as exc:
+            self.logger.debug(
+                f"Failed to remove stale trajectory {trajectory_path}: {exc}"
+            )
         session_id = _get_session_id_from_output(self.logs_dir)
         conversation = _load_main_conversation(self.logs_dir, session_id)
 
@@ -944,11 +1008,16 @@ class CortexCode(BaseInstalledAgent):
                 trajectory = None
 
             if trajectory is not None:
-                trajectory_path = self.logs_dir / "trajectory.json"
                 try:
-                    trajectory_path.write_text(
-                        format_trajectory_json(trajectory.to_json_dict())
+                    flags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0)
                     )
+                    fd = os.open(trajectory_path, flags, 0o644)
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(format_trajectory_json(trajectory.to_json_dict()))
                 except OSError as exc:
                     self.logger.debug(
                         f"Failed to write trajectory file {trajectory_path}: {exc}"
