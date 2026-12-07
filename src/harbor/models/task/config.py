@@ -850,6 +850,10 @@ class SeatConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    optional: bool = Field(
+        default=False,
+        description="Whether the trial may omit a participant for this seat.",
+    )
     under_test: bool = Field(
         default=True,
         description=(

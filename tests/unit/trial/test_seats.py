@@ -7,6 +7,8 @@ timeout cases rely on time.
 import asyncio
 import contextlib
 import json
+import shutil
+import subprocess
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,7 @@ from harbor.agents.installed.base import (
 )
 from harbor.agents.installed.codex import Codex
 from harbor.environments.base import BaseEnvironment, ExecResult
+from harbor.environments.docker.docker import DockerEnvironment
 from harbor.environments.seat import SeatEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.job.result import JobStats
@@ -111,20 +114,28 @@ class ScriptedAgent(BaseAgent):
 AGENT = f"{__name__}:ScriptedAgent"
 
 
-def _task_dir(root: Path, timeout_sec: float = 30, extra: str = "") -> Path:
+def _task_dir(
+    root: Path,
+    timeout_sec: float = 30,
+    extra: str = "",
+    *,
+    agents: dict[str, str] | None = None,
+) -> Path:
+    if agents is None:
+        agents = {"maya": "", "raj": "", "lee": "under_test = false"}
     task_dir = root / "hello"
     (task_dir / "environment").mkdir(parents=True)
     (task_dir / "environment" / "docker-compose.yaml").write_text(
-        "services:\n  main: {}\n  maya: {}\n  raj: {}\n  lee: {}\n"
+        "services:\n  main: {}\n" + "".join(f"  {seat}: {{}}\n" for seat in agents)
     )
     (task_dir / "instructions").mkdir()
-    for seat in ("maya", "raj", "lee"):
+    for seat in agents:
         (task_dir / "instructions" / f"{seat}.md").write_text(f"You are {seat}.")
     (task_dir / "tests").mkdir()
     (task_dir / "tests" / "test.sh").write_text("#!/bin/bash\n")
     (task_dir / "task.toml").write_text(
         f"[agent]\ntimeout_sec = {timeout_sec}\n{extra}\n"
-        "[agents.maya]\n[agents.raj]\n[agents.lee]\nunder_test = false\n"
+        + "".join(f"[agents.{seat}]\n{fields}\n" for seat, fields in agents.items())
     )
     return task_dir
 
@@ -195,6 +206,118 @@ async def test_trial_create_routes_seat_tasks(tmp_path: Path):
     assert trial.agent is trial.seats[0].agent
     assert trial.seats[2].under_test is False
     assert trial.seats[0].paths.agent_dir == trial.paths.trial_dir / "seats/maya/agent"
+    assert trial.agent_environment.task_env_config is trial.task.config.environment
+    assert "COMPOSE_PROFILES" not in trial.agent_environment.task_env_config.env
+
+
+@pytest.mark.parametrize(
+    ("optional", "task_profiles", "profiles"),
+    [
+        ([], None, ""),
+        (["opt2", "opt1"], None, "opt1,opt2"),
+        (["opt2", "opt1"], "${EXTRA_PROFILES}", "metrics,opt2,opt1"),
+        (["opt2"], "metrics", "metrics,opt2"),
+    ],
+)
+async def test_only_filled_optional_seats_run(
+    tmp_path: Path, monkeypatch, optional, task_profiles, profiles
+):
+    monkeypatch.setenv("EXTRA_PROFILES", " metrics, opt2 ,, metrics ")
+    monkeypatch.setenv("COMPOSE_PROFILES", "*")
+    task_env = {"OTHER": "value"}
+    if task_profiles is not None:
+        task_env["COMPOSE_PROFILES"] = task_profiles
+    task = _task_dir(
+        tmp_path,
+        extra="[environment.env]\n"
+        + "\n".join(f'{key} = "{value}"' for key, value in task_env.items()),
+        agents={"maya": "", "opt1": "optional = true", "opt2": "optional = true"},
+    )
+    trial = await _seats_trial(
+        _config(task, *(_participant(s) for s in [*optional, "maya"]))
+    )
+    expected = ["maya", *sorted(optional)]
+    assert [s.name for s in trial.seats] == expected
+    assert trial.task.config.environment.env == task_env
+    project = trial.agent_environment
+    assert isinstance(project, DockerEnvironment)
+    assert project.task_env_config.env == {**task_env, "COMPOSE_PROFILES": profiles}
+    assert project._compose_env_vars()["COMPOSE_PROFILES"] == profiles
+
+    result = await trial.run()
+    assert result.exception_info is None
+    assert list(_seat_results(result)) == expected
+    for event in ("setup", "run"):
+        assert {e[1] for e in EVENTS if e[0] == event} == set(expected)
+    assert {
+        e[2]
+        for e in EVENTS
+        if e[:2] == ("compose", "cp") and e[2].endswith(":/logs/agent/.")
+    } == {f"{s}:/logs/agent/." for s in expected}
+
+
+@pytest.mark.parametrize("participants", [[], ["support"], ["unknown"]])
+async def test_launch_requires_a_filled_seat_under_test(tmp_path: Path, participants):
+    task = _task_dir(
+        tmp_path,
+        agents={
+            "opt": "optional = true",
+            "support": "optional = true\nunder_test = false",
+        },
+    )
+    with pytest.raises(ValueError, match="at least one filled seat must be under_test"):
+        await Trial.create(_config(task, *(_participant(s) for s in participants)))
+
+
+async def test_optional_profiles_restored_on_environment_error(
+    tmp_path: Path, monkeypatch
+):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path, agents={"opt": "optional = true"}), _participant("opt")
+        )
+    )
+    original = trial.task.config.environment
+
+    def fail_init(self):
+        assert self.task.config.environment.env["COMPOSE_PROFILES"] == "opt"
+        raise ValueError("invalid environment")
+
+    monkeypatch.setattr(SingleStepTrial, "_init_agent_environment", fail_init)
+    with pytest.raises(ValueError, match="invalid environment"):
+        trial._init_agent_environment()
+    assert trial.task.config.environment is original
+    assert original.env == {}
+
+
+@pytest.mark.parametrize("filled", [False, True])
+async def test_compose_selects_only_filled_optional_services(
+    tmp_path: Path, monkeypatch, filled
+):
+    if (
+        not shutil.which("docker")
+        or subprocess.run(
+            ["docker", "compose", "version"], capture_output=True
+        ).returncode
+    ):
+        pytest.skip("Docker Compose is not installed")
+    monkeypatch.setenv("COMPOSE_PROFILES", "opt")
+    task = _task_dir(tmp_path, agents={"maya": "", "opt": "optional = true"})
+    compose_file = task / "environment" / "docker-compose.yaml"
+    compose_file.write_text(
+        "services:\n  main: {image: busybox}\n  maya: {image: busybox}\n"
+        "  opt: {image: busybox, profiles: [opt]}\n"
+    )
+    seats = ["maya", "opt"] if filled else ["maya"]
+    trial = await _seats_trial(_config(task, *(_participant(s) for s in seats)))
+    project = trial.agent_environment
+    assert isinstance(project, DockerEnvironment)
+    services = subprocess.check_output(
+        ["docker", "compose", "-f", str(compose_file), "config", "--services"],
+        env=project._compose_env_vars(),
+        text=True,
+    )
+    assert set(services.splitlines()) == {"main", *seats}
 
 
 async def test_trial_create_keeps_ordinary_tasks_single_step(tmp_path: Path):
