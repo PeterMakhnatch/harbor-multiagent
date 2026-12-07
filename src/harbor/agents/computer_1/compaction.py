@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from litellm import token_counter
@@ -40,8 +41,74 @@ KEEP_LAST_SCREENSHOTS = 3
 _SCREENSHOT_PLACEHOLDER = "(earlier screenshot removed to save context)"
 
 
+def _token_budget(value: Any, name: str, minimum: int = 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def _valid_part(part: Any) -> bool:
+    match part:
+        case {"type": "text", "text": str()}:
+            return True
+        case {"type": "image_url", "image_url": {"url": str()}}:
+            return True
+    return False
+
+
+def _history_layout(messages: list[Any]) -> tuple[list[int], int]:
+    """Return assistant-turn offsets and the end of the fully answered history."""
+    starts: list[int] = []
+    pending: set[str] = set()
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise ValueError("Invalid history message")
+        role, content = message.get("role"), message.get("content")
+        calls = message.get("tool_calls")
+        if isinstance(content, list):
+            if not all(map(_valid_part, content)):
+                raise ValueError("Invalid history content part")
+        elif not isinstance(content, str) and not (
+            content is None and role == "assistant" and calls
+        ):
+            raise ValueError("Invalid history content")
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            if not isinstance(call_id, str) or call_id not in pending:
+                raise ValueError("Unmatched tool result")
+            pending.remove(call_id)
+        else:
+            if pending:
+                raise ValueError("Incomplete tool call turn")
+            if role == "assistant":
+                starts.append(index)
+            elif role not in ("system", "developer", "user"):
+                raise ValueError("Invalid history role")
+        if calls is not None:
+            if role != "assistant" or not isinstance(calls, list):
+                raise ValueError("Invalid tool calls")
+            for call in calls:
+                match call:
+                    case {"function": {"name": str(), "arguments": str()}}:
+                        call_id = call.get("id")
+                        if call.get("type", "function") != "function":
+                            raise ValueError("Invalid tool call type")
+                    case _:
+                        raise ValueError("Invalid tool call")
+                if (
+                    not isinstance(call_id, str)
+                    or not call_id.strip()
+                    or call_id in pending
+                ):
+                    raise ValueError("Invalid tool call ID")
+                pending.add(call_id)
+    if pending and starts[-1] != len(messages) - 1:
+        raise ValueError("Incomplete tool call turn")
+    return starts, starts[-1] if pending else len(messages)
+
+
 def _is_image_part(part: Any) -> bool:
-    return isinstance(part, dict) and part.get("type") == "image_url"
+    return isinstance(part, dict) and bool(part.get("type") == "image_url")
 
 
 def _text_only_message(message: Any) -> Any:
@@ -114,9 +181,15 @@ class Computer1Compactor:
         self._logger = logger
         self._build_fresh_prompt = build_fresh_prompt
         self._record_context_compaction = record_context_compaction
+        _token_budget(proactive_free_tokens, "proactive_free_tokens")
+        _token_budget(unwind_target_free_tokens, "unwind_target_free_tokens")
         self._proactive_free_tokens = proactive_free_tokens
         self._unwind_target_free_tokens = unwind_target_free_tokens
         self.compaction_count = 0
+
+    def _context_limit(self, minimum: int = 1) -> int:
+        limit = self._llm.get_model_context_limit()
+        return _token_budget(limit, "context_limit", minimum)
 
     async def maybe_proactively_compact(
         self,
@@ -127,7 +200,7 @@ class Computer1Compactor:
         if not chat.messages:
             return None
 
-        context_limit = self._llm.get_model_context_limit()
+        context_limit = self._context_limit()
         free_tokens = context_limit - self._count_total_tokens(chat)
         if free_tokens >= self._proactive_free_tokens:
             return None
@@ -156,6 +229,7 @@ class Computer1Compactor:
     async def reactive_compaction(
         self, chat: Computer1Chat, current_prompt: str, original_instruction: str
     ) -> PromptPayload | None:
+        self._context_limit()
         self._trim_old_screenshots(chat)
         self._unwind_messages_to_free_tokens(chat, self._unwind_target_free_tokens)
 
@@ -169,11 +243,15 @@ class Computer1Compactor:
         self, chat: Computer1Chat, keep_last: int = KEEP_LAST_SCREENSHOTS
     ) -> int:
         """Strip ``image_url`` parts from all but the last *keep_last*
-        image-bearing turns (in place). Returns the number of images removed.
+        image-bearing turns. Returns the number of images removed.
         """
+        _token_budget(keep_last, "keep_last", minimum=0)
+        _history_layout(chat.messages)
         removed = 0
         image_turns_seen = 0
-        for message in reversed(chat.messages):
+        messages = chat.messages
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
             if not isinstance(message, dict):
                 continue
             content = message.get("content")
@@ -191,7 +269,11 @@ class Computer1Compactor:
                 for part in new_content
             ):
                 new_content.append({"type": "text", "text": _SCREENSHOT_PLACEHOLDER})
-            message["content"] = new_content
+            if messages is chat.messages:
+                messages = messages.copy()
+            messages[index] = {**message, "content": new_content}
+        if removed:
+            chat._messages = messages
         return removed
 
     async def _perform_compaction(
@@ -227,10 +309,12 @@ class Computer1Compactor:
         (litellm's own image accounting is a ~85-token flat rate, far
         below real screenshot cost).
         """
+        _history_layout(chat.messages)
         text_tokens = token_counter(
             model=self._model_name,
             messages=[_text_only_message(message) for message in chat.messages],
         )
+        _token_budget(text_tokens, "text_tokens", minimum=0)
         return text_tokens + _count_image_parts(chat.messages) * IMAGE_TOKEN_ESTIMATE
 
     def _unwind_messages_to_free_tokens(
@@ -238,29 +322,31 @@ class Computer1Compactor:
     ) -> None:
         """Drop the oldest turns until *target_free_tokens* are free.
 
-        Removes pairs from just after the initial instruction turn
-        (``messages[0]``), preserving the newest context; alternation is
-        kept since each drop removes one assistant + one user message.
+        Removes complete assistant turns and their associated tool results and
+        observations, preserving the instruction and newest context.
         """
-        context_limit = self._llm.get_model_context_limit()
-
-        while len(chat.messages) > 3:
+        _token_budget(target_free_tokens, "target_free_tokens")
+        context_limit = self._context_limit(minimum=0)
+        messages = chat.messages
+        starts, _ = _history_layout(messages)
+        for start in starts[1:]:
             current_tokens = self._count_total_tokens(chat)
             free_tokens = context_limit - current_tokens
             if free_tokens >= target_free_tokens:
                 break
-            chat._messages = [chat.messages[0], *chat.messages[3:]]
+            chat._messages = messages[: starts[0]] + messages[start:]
         chat.reset_response_chain()
 
     async def _build_summary_from_history(
         self, chat: Computer1Chat, original_instruction: str
     ) -> str | None:
-        if not chat.messages:
+        _, end = _history_layout(chat.messages)
+        if not end:
             return None
 
-        context_limit = self._llm.get_model_context_limit()
+        context_limit = self._context_limit()
         current_tokens = self._count_total_tokens(chat)
-        if current_tokens > int(context_limit * 0.9):
+        if current_tokens * 10 > context_limit * 9:
             self._logger.debug(
                 "Skipping full summary: %s tokens > 90%% of %s limit",
                 current_tokens,
@@ -281,11 +367,11 @@ class Computer1Compactor:
 
         try:
             response = await self._llm.call(
-                prompt=summary_prompt, message_history=chat.messages
+                prompt=summary_prompt, message_history=deepcopy(chat.messages[:end])
             )
             return response.content
-        except Exception as e:
-            self._logger.debug("Summary LLM call failed: %s", e)
+        except Exception:
+            self._logger.debug("Summary LLM call failed")
             return None
 
     async def _build_short_summary(
@@ -301,8 +387,8 @@ class Computer1Compactor:
         try:
             response = await self._llm.call(prompt=short_prompt)
             return f"{original_instruction}\n\nSummary: {response.content}"
-        except Exception as e:
-            self._logger.debug("Short summary LLM call failed: %s", e)
+        except Exception:
+            self._logger.debug("Short summary LLM call failed")
             return None
 
     def _replace_history_with_summary(
@@ -313,6 +399,7 @@ class Computer1Compactor:
         first_message = (
             _text_only_message(chat.messages[0])
             if chat.messages
+            and chat.messages[0].get("role") in ("system", "developer", "user")
             else {"role": "user", "content": ""}
         )
 
