@@ -13,6 +13,7 @@ from harbor.agents.installed.kimi_cli import (
     _PendingToolCall,
     _WireStep,
 )
+from harbor.models.agent.context import AgentContext
 
 # Captured from real kimi-cli --wire output (simple text-only response)
 WIRE_SIMPLE = [
@@ -849,3 +850,192 @@ def test_persisted_explicit_credential_selector_survives_rename(
     # Explicit authored overlays remain authored, including their variable names.
     assert agent.extra_env == {"HARBOR_KIMI_API_KEY": key}
     assert restored.model_api_key_name == "HARBOR_KIMI_API_KEY"
+
+
+@pytest.mark.parametrize("kind", ["escape", "dangling", "directory"])
+def test_unusable_wire_log_removes_stale_trajectory(tmp_path, kind):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    agent = KimiCli(logs_dir=logs, model_name="kimi/kimi-k2.5")
+    wire = logs / "kimi-cli.txt"
+    outside = tmp_path / "outside"
+    if kind == "directory":
+        wire.mkdir()
+    else:
+        if kind == "escape":
+            outside.write_text("\n".join(WIRE_SIMPLE))
+        wire.symlink_to(outside)
+    trajectory = logs / "trajectory.json"
+    trajectory.write_text("stale")
+    context = AgentContext()
+
+    agent.populate_context_post_run(context)
+
+    assert not trajectory.exists()
+    assert context.n_input_tokens is None
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_replaces_stale_trajectory_link_not_target(kimi_agent, tmp_path, dangling):
+    wire = tmp_path / "wire"
+    wire.write_text("\n".join(WIRE_SIMPLE))
+    (tmp_path / "kimi-cli.txt").symlink_to(wire)
+    target = tmp_path / "old"
+    if not dangling:
+        target.write_text("untouched")
+    trajectory = tmp_path / "trajectory.json"
+    trajectory.symlink_to(target)
+
+    kimi_agent.populate_context_post_run(AgentContext())
+
+    assert not trajectory.is_symlink()
+    assert json.loads(trajectory.read_text())["steps"][0]["message"] == "Hello there!"
+    if dangling:
+        assert not target.exists()
+    else:
+        assert target.read_text() == "untouched"
+
+
+def test_symlinked_logs_directory_is_not_modified(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    logs = tmp_path / "logs"
+    logs.symlink_to(outside, target_is_directory=True)
+    (outside / "kimi-cli.txt").write_text("\n".join(WIRE_SIMPLE))
+    (outside / "trajectory.json").write_text("untouched")
+    agent = KimiCli(logs_dir=logs, model_name="kimi/kimi-k2.5")
+    context = AgentContext()
+
+    agent.populate_context_post_run(context)
+
+    assert (outside / "trajectory.json").read_text() == "untouched"
+    assert context.n_input_tokens is None
+
+
+@pytest.fixture
+def deeply_nested_json():
+    return "[" * 100_000 + "0" + "]" * 100_000
+
+
+def test_wire_reader_recovers_from_invalid_bytes_and_nested_event(
+    kimi_agent, tmp_path, deeply_nested_json
+):
+    nested = '{"jsonrpc":"2.0","method":"event","params":' + deeply_nested_json + "}"
+    wire = [nested.encode(), WIRE_SIMPLE[1].encode()]
+    wire.append(WIRE_SIMPLE[2].encode().replace(b"Hello", b"Hi \xff"))
+    (tmp_path / "kimi-cli.txt").write_bytes(b"\n".join(wire))
+
+    kimi_agent.populate_context_post_run(AgentContext())
+
+    step = json.loads((tmp_path / "trajectory.json").read_text())["steps"][0]
+    assert step["message"] == "Hi \ufffd"
+
+
+@pytest.mark.parametrize("value", [None, [], 1, "not an object"])
+def test_non_object_wire_roots_and_params_are_ignored(value):
+    events = []
+    for message in (value, {"method": "event", "params": value}):
+        KimiCli._try_parse_event(json.dumps(message), events)
+    assert events == []
+
+
+def test_non_object_and_recursive_tool_arguments(deeply_nested_json):
+    step = _WireStep(n=1)
+    for call_id, arguments in (("array", "[1]"), ("nested", deeply_nested_json)):
+        step.pending_tool = _PendingToolCall(call_id, "ReadFile", arguments)
+        step.finalize_pending_tool()
+
+    assert [tc["arguments"] for tc in step.tool_calls] == [
+        {"raw": [1]},
+        {"raw": deeply_nested_json},
+    ]
+
+
+def test_malformed_fields_do_not_discard_valid_parts_of_step(kimi_agent):
+    def event(kind, **payload):
+        return {"type": kind, "payload": payload}
+
+    events = [
+        None,
+        event("StepBegin", n="bad"),
+        {"type": "StepBegin", "payload": []},
+        event("ContentPart", type="text", text=["bad"]),
+        event("ContentPart", type="think", think=1),
+        event("ContentPart", type="text", text="ok"),
+        event("ToolCall", id="bad", function=[]),
+        event("ToolCall", id=[], function={"name": "bad"}),
+        event("ToolCall", id="bad", function={"name": []}),
+        event("ToolCall", id="", function={"name": "bad"}),
+        event("ToolCall", id="call", function={"name": "ReadFile", "arguments": []}),
+        event("ToolCallPart", arguments_part=["bad"]),
+        event("ToolCallPart", arguments_part='{"path":"file"}'),
+        event("ToolResult", tool_call_id=[], return_value={"output": "bad"}),
+        event("ToolResult", tool_call_id="", return_value={"output": "bad"}),
+        event("ToolResult", tool_call_id="call", return_value=["bad"]),
+        event("StatusUpdate", token_usage={"output": 5}),
+        event("StatusUpdate", token_usage=["bad"]),
+        event("StatusUpdate", token_usage=None),
+    ]
+
+    trajectory = kimi_agent._convert_events_to_trajectory(events)
+
+    (step,) = trajectory.steps
+    assert step.message == "ok"
+    assert step.reasoning_content is None
+    (call,) = step.tool_calls
+    assert call.tool_call_id == "call"
+    assert call.arguments == {"path": "file"}
+    assert step.observation is None
+    assert step.metrics.completion_tokens == 5
+
+
+@pytest.mark.parametrize("invalid", [True, -3, "7", 1.5])
+def test_invalid_token_counts_do_not_inflate_or_reduce_totals(kimi_agent, invalid):
+    events = [json.loads(line)["params"] for line in WIRE_SIMPLE[:-1]]
+    events += [
+        {"type": "StepBegin", "payload": {"n": 2}},
+        {
+            "type": "StatusUpdate",
+            "payload": {
+                "token_usage": dict.fromkeys(
+                    (
+                        "input_other",
+                        "output",
+                        "input_cache_read",
+                        "input_cache_creation",
+                    ),
+                    invalid,
+                )
+            },
+        },
+    ]
+
+    trajectory = kimi_agent._convert_events_to_trajectory(events)
+
+    assert trajectory.steps[1].metrics.prompt_tokens == 0
+    assert trajectory.steps[1].metrics.completion_tokens == 0
+    assert trajectory.final_metrics.total_prompt_tokens == 6111
+    assert trajectory.final_metrics.total_completion_tokens == 8
+    assert trajectory.final_metrics.total_cached_tokens == 4864
+
+
+def test_exclusive_write_preserves_existing_file_and_context(
+    kimi_agent, tmp_path, monkeypatch
+):
+    (tmp_path / "kimi-cli.txt").write_text("\n".join(WIRE_SIMPLE))
+    trajectory = tmp_path / "trajectory.json"
+    real_open = os.open
+
+    def concurrent_create(path, flags, mode):
+        trajectory.write_text("other writer")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", concurrent_create)
+    context = AgentContext(cost_usd=1.0)
+    kimi_agent.populate_context_post_run(context)
+
+    assert trajectory.read_text() == "other writer"
+    assert context.n_input_tokens == 6111
+    assert context.n_output_tokens == 8
+    assert context.n_cache_tokens == 4864
+    assert context.cost_usd is None
