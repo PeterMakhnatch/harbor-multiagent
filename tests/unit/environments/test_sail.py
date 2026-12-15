@@ -198,7 +198,9 @@ def _compose_commands(sdk: SimpleNamespace) -> list[list[str]]:
         if argv[:2] != ["/usr/bin/docker", "compose"]:
             continue
         start = min(
-            argv.index(name) for name in ("build", "up", "exec") if name in argv
+            argv.index(name)
+            for name in ("config", "build", "up", "exec")
+            if name in argv
         )
         commands.append(argv[start:])
     return commands
@@ -1809,6 +1811,131 @@ class TestDinDReadiness:
 
 
 class TestDinDStart:
+    @pytest.mark.parametrize("phase_only", [False, True])
+    async def test_allowlist_mounts_host_ca_for_active_services(
+        self, temp_dir, sdk, phase_only
+    ):
+        env = _make_env(
+            temp_dir,
+            compose=True,
+            network_policy=None if phase_only else ALLOWLIST,
+            phase_network_policies=[ALLOWLIST] if phase_only else [],
+        )
+        target = "/etc/ssl/certs/sailbox-ca-bundle.crt"
+        services = {
+            "main": {
+                "environment": {"KEEP": "value"},
+                "volumes": [{"target": "/data"}],
+            },
+            "agent": {
+                "profiles": ["optional"],
+                "environment": {"SSL_CERT_FILE": "/custom"},
+            },
+            "worker": {"environment": {"NODE_EXTRA_CA_CERTS": "/custom"}},
+            "custom": {
+                "environment": {"SSL_CERT_FILE": "/ssl", "NODE_EXTRA_CA_CERTS": "/node"}
+            },
+            "mounted": {"volumes": [{"target": target}]},
+        }
+        remote = "/harbor/compose/docker-compose-ca.json"
+        written = {}
+
+        async def run(argv, **kwargs):
+            if argv[-3:] == ["config", "--format", "json"]:
+                assert remote not in argv
+                assert argv[-5:-3] == ["--profile", "*"]
+                return _run_result(stdout=json.dumps({"services": services}))
+            return _run_result()
+
+        async def upload(path, destination):
+            if destination == remote:
+                written.update(json.loads(path.read_text()))
+
+        sdk.run.side_effect = run
+        sdk.sailbox.fs.upload_file.aio.side_effect = upload
+        await env.start(force_build=False)
+        await env.wait_for_services(["agent"])
+
+        assert _compose_commands(sdk) == [
+            ["config", "--format", "json"],
+            ["build"],
+            ["up", "--detach", "--wait"],
+            [
+                "up",
+                "--detach",
+                "--wait",
+                "--no-deps",
+                "--no-recreate",
+                "--no-build",
+                "agent",
+            ],
+        ]
+        volume = [f"/etc/ssl/certs/ca-certificates.crt:{target}:ro"]
+        assert written == {
+            "services": {
+                "main": {
+                    "volumes": volume,
+                    "environment": {
+                        "SSL_CERT_FILE": target,
+                        "NODE_EXTRA_CA_CERTS": target,
+                    },
+                },
+                "agent": {
+                    "volumes": volume,
+                    "environment": {"NODE_EXTRA_CA_CERTS": target},
+                },
+                "worker": {"volumes": volume, "environment": {"SSL_CERT_FILE": target}},
+            }
+        }
+        commands = [call.args[0] for call in sdk.run.await_args_list]
+        for argv in commands:
+            if "build" not in argv and "up" not in argv:
+                continue
+            assert "--profile" not in argv
+            subcommand = "build" if "build" in argv else "up"
+            assert argv[argv.index(subcommand) - 2 : argv.index(subcommand)] == [
+                "-f",
+                remote,
+            ]
+        assert _dind(env)._compose_files()[-1] == remote
+
+    @pytest.mark.parametrize(
+        "compose, policy, probed",
+        [
+            (True, ALLOWLIST, True),
+            (True, NetworkPolicy(), False),
+            (False, ALLOWLIST, False),
+        ],
+    )
+    async def test_no_ca_override_without_host_ca_or_compose_allowlist(
+        self, temp_dir, sdk, compose, policy, probed
+    ):
+        env = _make_env(temp_dir, compose=compose, network_policy=policy)
+        marker = "/usr/local/share/ca-certificates/sailbox-mitm-ca.crt"
+        _fail_when(sdk, lambda argv: marker in argv[-1], exit_code=1)
+        await env.start(force_build=False)
+
+        commands = [call.args[0] for call in sdk.run.await_args_list]
+        probes = [argv[-1] for argv in commands if marker in argv[-1]]
+        assert bool(probes) == probed
+        if probed:
+            assert "/etc/ssl/certs/ca-certificates.crt" in probes[0]
+        assert not any("config" in argv for argv in commands)
+        if compose:
+            assert not any(
+                path.endswith("-ca.json") for path in _dind(env)._compose_files()
+            )
+
+    async def test_ca_override_reports_compose_config_errors(self, temp_dir, sdk):
+        env = _make_env(temp_dir, compose=True, network_policy=ALLOWLIST)
+        _fail_when(
+            sdk, lambda argv: "config" in argv, exit_code=1, stderr="bad project"
+        )
+        with pytest.raises(
+            RuntimeError, match="docker compose config failed: bad project"
+        ):
+            await env.start(force_build=False)
+
     async def test_builds_and_starts_the_project_in_the_vm(self, temp_dir, sdk):
         extra = temp_dir / "extra.yaml"
         extra.write_text("services:\n  sidecar:\n    image: redis:7\n")

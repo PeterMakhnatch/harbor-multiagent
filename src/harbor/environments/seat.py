@@ -22,20 +22,21 @@ process() {
   set -- ${stat##*) }
   printf '%s %s %s\n' "$2" "$1" "${20}"
 }
-container_cgroup() {
+process_cgroup() {
   group=$(cat "/proc/$1/cgroup" 2>/dev/null) || return 1
-  case "${group##*/}" in harbor-exec-*) group=${group%/*} ;; esac
   printf '%s\n' "${group%/}"
 }
-if ! group=$(container_cgroup "$$"); then
+if ! cleanup_group=$(process_cgroup "$$"); then
   echo "Could not read the seat's cgroup" >&2
   exit 1
 fi
+group=$cleanup_group
+case "$group" in */harbor-exec-*) group=${group%/*} ;; esac
 service_pid=
 service_start=
 for dir in /proc/[0-9]*; do
   pid=${dir#/proc/}
-  [ "$(container_cgroup "$pid")" = "$group" ] || continue
+  [ "$(process_cgroup "$pid")" = "$group" ] || continue
   info=$(process "$pid") || continue
   set -- $info
   [ "$1" = 0 ] || continue
@@ -56,14 +57,24 @@ while [ "$pid" -gt 0 ]; do
   info=$(process "$pid") || break
   pid=${info%% *}
 done
-while :; do
+scans=0
+while [ "$cleanup_group" = "$group" ] || [ "$scans" -lt 10 ]; do
+  scans=$((scans + 1))
   targets=""
   for dir in /proc/[0-9]*; do
     target=${dir#/proc/}
-    [ "$(container_cgroup "$target")" = "$group" ] || continue
+    target_group=$(process_cgroup "$target") || continue
+    case "$target_group" in
+      "$group"|"$group"/harbor-exec-*) ;;
+      *) continue ;;
+    esac
     info=$(process "$target") || continue
     set -- $info
     case "$2" in Z|X) continue ;; esac
+    if [ "$target_group" != "$group" ]; then
+      [ "$target_group" = "$cleanup_group" ] || targets="$targets $target:$3"
+      continue
+    fi
     pid=$target
     while [ "$pid" -gt 1 ]; do
       case "$own" in *" $pid "*) break ;; esac
@@ -73,7 +84,14 @@ while :; do
       info=$(process "$pid") || break
     done
   done
-  [ -z "$targets" ] && exit 0
+  if [ -z "$targets" ]; then
+    [ "$cleanup_group" != "$group" ] || exit 0
+    for scope in "/sys/fs/cgroup${group#0::}"/harbor-exec-*; do
+      [ "${scope##*/}" != "${cleanup_group##*/}" ] || continue
+      grep -qx 'populated 0' "$scope/cgroup.events" || continue 2
+    done
+    exit 0
+  fi
   for entry in $targets; do
     target=${entry%:*}
     started=${entry#*:}
@@ -90,6 +108,8 @@ while :; do
     fi
   done
 done
+echo "Could not drain the seat's exec cgroups" >&2
+exit 1
 """
 
 
@@ -183,8 +203,7 @@ class SeatEnvironment(BaseEnvironment):
 
     async def kill_exec_processes(self) -> None:
         """Kill the seat's exec processes and their descendants before grading.
-        The service's initial process and its descendants stay running, even
-        if another service owns PID 1 in a shared PID namespace."""
+        Preserve service processes, but not exec children reparented to them."""
         with self.project.scoped_output_callback(self._output_callback()):
             result = await self.project.service_exec(
                 _KILL_EXEC_PROCESSES, service=self.service, user="root"

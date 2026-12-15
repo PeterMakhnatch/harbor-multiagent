@@ -23,7 +23,8 @@ from harbor.agents.factory import AgentFactory
 from harbor.environments.seat import SeatEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
-from harbor.models.task.config import NetworkMode, merge_mcp_servers
+from harbor.models.environment_type import EnvironmentType
+from harbor.models.task.config import NetworkMode, NetworkPolicy, merge_mcp_servers
 from harbor.models.task.task import Task
 from harbor.models.task.verifier_mode import (
     VerifierEnvironmentMode,
@@ -86,11 +87,14 @@ def check_launch(config: TrialConfig, task: Task) -> None:
         None,
         verifier_mode=VerifierEnvironmentMode.SHARED,
     )
-    if any(
+    if config.environment.type != EnvironmentType.SAIL and any(
         policy.network_mode != NetworkMode.PUBLIC
         for policy in (plan.agent_env_baseline, plan.agent_phase, plan.verifier_phase)
     ):
-        problems.append("seat tasks support only public network_mode")
+        problems.append(
+            "non-public network_mode for seat tasks requires Sail to enforce "
+            "egress across all Compose services"
+        )
     if problems:
         raise ValueError(f"Task {task.name} cannot run: {'; '.join(problems)}.")
 
@@ -186,6 +190,10 @@ class SeatsTrial(SingleStepTrial):
             )
             self.seats.append(seat)
         self.agent = next(seat.agent for seat in self.seats if seat.under_test)
+
+    @override
+    def _inference_agents(self) -> list[BaseAgent]:
+        return [seat.agent for seat in self.seats]
 
     @override
     def _init_agent_environment(self) -> None:
@@ -302,6 +310,14 @@ class SeatsTrial(SingleStepTrial):
                 await seat.agent.setup(environment=environment)
 
     @override
+    async def _configure_web_tools(self, policy: NetworkPolicy) -> None:
+        for seat in self.seats:
+            with seat.environment.scoped_exec_env(seat.agent.extra_env):
+                await seat.agent.set_web_tools_disabled(
+                    policy.network_mode != NetworkMode.PUBLIC, seat.environment
+                )
+
+    @override
     async def _run(self) -> None:
         """Mirrors SingleStepTrial._run for one agent per seat: play, collect
         every seat and the task's artifacts, upload trial/seats/ to main's
@@ -311,7 +327,15 @@ class SeatsTrial(SingleStepTrial):
         execution = TimingInfo(started_at=self._now())
         self.result.agent_execution = execution
         try:
-            await self._play()
+            plan = self._network_plan(warn_unknown_inference=True)
+            self._seats_stopped = False
+            async with self._phase_network_policy(
+                self.agent_environment,
+                baseline_policy=plan.agent_env_baseline,
+                phase_policy=plan.agent_phase,
+                can_restore=lambda: self._seats_stopped,
+            ):
+                await self._play(plan.agent_phase)
         finally:
             execution.finished_at = self._now()
             await self._emit(TrialEvent.AGENT_END)
@@ -332,7 +356,7 @@ class SeatsTrial(SingleStepTrial):
         await self._collect_artifacts(stop_main_before_sidecars=False)
         await self._stop_agent_environment()
 
-    async def _play(self) -> None:
+    async def _play(self, policy: NetworkPolicy) -> None:
         """Start every seat at once. Play ends when every agent under test has
         ended or the agent timeout ([agent] timeout_sec) runs out; any runs
         still going are then cancelled, as Trial cancels a single agent at its
@@ -341,10 +365,11 @@ class SeatsTrial(SingleStepTrial):
         error is recorded on the seat and does not stop the others; the trial
         then grades by its error policy, as a single-agent trial does."""
         timeout_sec = self._agent_timeout_sec
-        tasks = {
-            seat.name: asyncio.create_task(self._play_seat(seat)) for seat in self.seats
-        }
+        tasks = {}
         try:
+            await self._configure_web_tools(policy)
+            for seat in self.seats:
+                tasks[seat.name] = asyncio.create_task(self._play_seat(seat))
             under_test = [tasks[seat.name] for seat in self.seats if seat.under_test]
             _, pending = await asyncio.wait(under_test, timeout=timeout_sec)
             for seat in self.seats:
@@ -356,12 +381,35 @@ class SeatsTrial(SingleStepTrial):
                     )
         finally:
             for seat in self.seats:
-                if not tasks[seat.name].done():
+                if (task := tasks.get(seat.name)) is not None and not task.done():
                     seat.stopped = True
-                    tasks[seat.name].cancel()
+                    task.cancel()
+            cleanup = asyncio.create_task(self._stop_seats(tasks))
+            cancellation = None
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+            cleanup.result()
+            self._seats_stopped = True
+            if cancellation is not None:
+                raise cancellation
+
+    async def _stop_seats(self, tasks: dict[str, asyncio.Task[None]]) -> None:
+        try:
             await asyncio.gather(*tasks.values(), return_exceptions=True)
-        for seat in self.seats:
-            await seat.environment.kill_exec_processes()
+        finally:
+            errors = []
+            for seat in self.seats:
+                try:
+                    await seat.environment.kill_exec_processes()
+                except (Exception, asyncio.CancelledError) as exc:
+                    errors.append(exc)
+            if errors:
+                for error in errors[1:]:
+                    errors[0].add_note(f"Additional seat cleanup failure: {error!r}")
+                raise errors[0]
 
     async def _play_seat(self, seat: Seat) -> None:
         """Mirrors Trial._run_agent_phase for one seat, without a timeout of

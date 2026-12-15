@@ -217,6 +217,32 @@ A job config takes the same `participants` list and uses it for every trial in t
 harbor run -c examples/configs/features/seats-job.yaml
 ```
 
+## Network policies
+
+On `sail`, use the usual [network policies](/tasks/network-policies). Agent installation
+uses the `[environment]` baseline (`public` by default). Harbor applies `[agent]`
+for play, restores the baseline after stopping seat processes, and applies `[verifier]`
+only during verification. An omitted phase inherits the baseline. If stopping
+seat processes fails, Harbor keeps the play policy in place through teardown.
+
+All Compose services share one Sailbox policy. For concurrent agents, Harbor adds
+the inference hosts of all filled, installed agents, including supporting agents,
+to the agent allowlist. With `no-network`, any such hosts turn the policy into
+an allowlist. Host-side agents and empty seats add nothing. **Every service can
+reach the combined list** during play; it does not isolate seats from each other.
+
+For projects with an allowlist, Harbor checks for the Sailbox CA and the VM's
+CA bundle before starting Compose. When both are present, Harbor mounts the
+bundle read-only at `/etc/ssl/certs/sailbox-ca-bundle.crt` and points
+`SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` at it. The override includes profiled
+services without activating their profiles. This lets clients
+verify TLS connections through Sail's proxy. Harbor preserves Compose values
+for either variable and skips services that already mount that path.
+
+Restricted play disables supported built-in web tools in each seat by default.
+Set `kwargs.disable_web_search` on a participant to override that default without
+changing VM egress.
+
 ## How a run works
 
 1. Harbor starts the Compose project and runs the task's healthcheck, as for any task.
@@ -276,7 +302,7 @@ The job summary reports each key.
 - Multi-agent tasks need an environment that can exec in, upload to and download from any Compose service: `docker`, `podman`, and the cloud environments that run Compose (`modal`, `daytona`, `sail`, `gke`, `ec2` and others). On the rest, Harbor raises `ServiceOperationsUnsupportedError` at the first operation the environment cannot perform in an agent's container.
 - On `modal`, use the VM runtime (`environment.kwargs: {modal_vm_runtime: true}`). Modal's default sandbox puts every Compose service on host networking, which fails any task that declares `networks:`.
 - The verifier runs in `main`; separate verifiers are not supported.
-- Network mode must be `public`.
+- Outside `sail`, network mode must be `public` for seat tasks.
 - Simulated users (`user_agent`) are not supported.
 - A multi-agent task cannot have `[[steps]]`.
 - Multi-agent trials cannot be regraded.

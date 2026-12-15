@@ -15,7 +15,7 @@ def _agent(tmp_path, name: str, **kwargs):
             name=name,
             model_name=(
                 "gemini/gemini-3-pro"
-                if name == "gemini-cli"
+                if name in ("gemini-cli", "antigravity-cli")
                 else "anthropic/claude-sonnet-5"
             ),
             kwargs=kwargs,
@@ -116,6 +116,17 @@ def test_gemini_cli_excludes_web_tools(tmp_path):
     assert config["tools"] == {"exclude": ["google_web_search", "web_fetch"]}
 
 
+def test_antigravity_cli_denies_every_web_tool(tmp_path):
+    entry = _agent(
+        tmp_path, "antigravity-cli", disable_web_search=True
+    )._web_tools_hook_entry()
+
+    assert (
+        "search_web|read_url_content|open_browser_url"
+        in (entry["PreToolUse"][0]["matcher"])
+    )
+
+
 @pytest.mark.parametrize("name", ["goose", "terminus-2", "computer-1", "dspy-rlm"])
 @pytest.mark.parametrize("disabled", [False, True])
 def test_unsupported_agent_accepts_the_common_option(name, disabled):
@@ -126,6 +137,7 @@ def test_unsupported_agent_accepts_the_common_option(name, disabled):
 
 
 WEB_TOOL_AGENTS = [
+    "antigravity-cli",
     "claude-code",
     "codex",
     "opencode",
@@ -237,8 +249,11 @@ async def test_claude_acp_config_refreshes_and_removes_policy_restriction(tmp_pa
 @pytest.mark.parametrize("name", WEB_TOOL_AGENTS)
 def test_web_tool_adapters_inherit_common_default(tmp_path, name):
     agent_class = AgentFactory.get_agent_class_from_config(AgentConfig(name=name))
+    assert agent_class.options_model is not None
     assert agent_class.options_model().disable_web_search is False
-    assert agent_class(logs_dir=tmp_path).options.disable_web_search is False
+    options = agent_class(logs_dir=tmp_path).options
+    assert options is not None
+    assert options.disable_web_search is False
 
 
 @pytest.mark.parametrize("configured_disabled", [None, False, True])

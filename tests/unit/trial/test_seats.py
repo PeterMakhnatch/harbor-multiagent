@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -28,9 +28,13 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.environments.seat import SeatEnvironment
 from harbor.models.agent.context import AgentContext
+from harbor.models.environment_type import EnvironmentType
 from harbor.models.job.result import JobStats
+from harbor.models.task.config import NetworkMode, NetworkPolicy
 from harbor.models.trial.config import (
     AgentConfig,
+    EnvironmentConfig,
+    Participant,
     SourceTrialConfig,
     TaskConfig,
     TrialConfig,
@@ -71,18 +75,22 @@ class ScriptedAgent(BaseAgent):
         self.fail = fail
 
     @staticmethod
+    @override
     def name() -> str:
         return "scripted"
 
+    @override
     def version(self) -> str:
         return "1.0"
 
+    @override
     async def setup(self, environment: BaseEnvironment) -> None:
         assert isinstance(environment, SeatEnvironment)
         note("setup", environment.service)
         if self.fail == "setup":
             await asyncio.Event().wait()
 
+    @override
     async def run(
         self, instruction: str, environment: BaseEnvironment, context: AgentContext
     ) -> None:
@@ -148,7 +156,7 @@ def _config(task_dir: Path, *participants: dict[str, Any], **kwargs) -> TrialCon
     return TrialConfig(
         task=TaskConfig(path=task_dir),
         trials_dir=task_dir.parent / "trials",
-        participants=list(participants),
+        participants=[Participant.model_validate(p) for p in participants],
         **kwargs,
     )
 
@@ -175,12 +183,23 @@ async def _seats_trial(config: TrialConfig) -> SeatsTrial:
     trial = await Trial.create(config)
     assert isinstance(trial, SeatsTrial)
     project = trial.agent_environment
-    project._run_docker_compose_command = AsyncMock(side_effect=compose)
-    project.start = AsyncMock()
-    project.stop = AsyncMock(side_effect=lambda delete: note("stop"))
-    trial._run_shared_verifier = AsyncMock(
-        side_effect=lambda **_: note("verify") or VerifierResult(rewards={"maya": 1})
+    mock = pytest.MonkeyPatch()
+    mock.setattr(project, "start", AsyncMock())
+    mock.setattr(project, "stop", AsyncMock(side_effect=lambda delete: note("stop")))
+    first = next(seat.name for seat in trial.seats if seat.under_test)
+    mock.setattr(
+        trial,
+        "_verify_with_timeout",
+        AsyncMock(
+            side_effect=lambda *_: note("verify") or VerifierResult(rewards={first: 1})
+        ),
     )
+    if config.environment.type == EnvironmentType.SAIL:
+        _mock_sail(project, mock)
+    else:
+        mock.setattr(
+            project, "_run_docker_compose_command", AsyncMock(side_effect=compose)
+        )
     return trial
 
 
@@ -435,12 +454,6 @@ async def test_regrade_refuses_seat_tasks(tmp_path: Path):
         (
             ["maya", "raj", "lee"],
             {},
-            "network_mode = 'no-network'",
-            "only public network_mode",
-        ),
-        (
-            ["maya", "raj", "lee"],
-            {},
             "[verifier]\nenvironment_mode = 'separate'",
             r"must run in main \(shared mode\)",
         ),
@@ -457,6 +470,334 @@ async def test_launch_refusals_come_before_any_environment(
 
     with pytest.raises(ValueError, match=message):
         await Trial.create(config)
+
+
+@pytest.mark.parametrize("provider", ["docker", "e2b", "modal"])
+@pytest.mark.parametrize("section", ["agent", "environment", "verifier"])
+async def test_restricted_seats_require_sail(tmp_path: Path, provider, section):
+    header = "" if section == "agent" else f"[{section}]\n"
+    config = _config(
+        _task_dir(
+            tmp_path, extra=header + "network_mode = 'no-network'", agents={"p1": ""}
+        ),
+        _participant("p1"),
+        environment={"type": provider},
+    )
+    with pytest.raises(ValueError, match="non-public network_mode.*requires Sail"):
+        await Trial.create(config)
+
+
+async def _sail_trial(config: TrialConfig) -> SeatsTrial:
+    pytest.importorskip("sail")
+    config.environment = EnvironmentConfig(type=EnvironmentType.SAIL)
+    return await _seats_trial(config)
+
+
+def _mock_sail(project: BaseEnvironment, mock: pytest.MonkeyPatch):
+    for method in ("wait_for_services", "upload_dir", "download_dir"):
+        mock.setattr(project, method, AsyncMock())
+    mock.setattr(
+        project,
+        "service_download_dir",
+        AsyncMock(side_effect=lambda *a, **kw: note("collect")),
+    )
+
+    async def service_exec(command, *, service, **kwargs):
+        if "/proc/" in command:
+            note("kill", service)
+        return ExecResult(stdout="1000", return_code=0)
+
+    mock.setattr(project, "service_exec", service_exec)
+    sailbox = MagicMock()
+    sailbox.set_egress_policy.aio = AsyncMock(
+        side_effect=lambda policy: note("egress", json.dumps(policy))
+    )
+    mock.setattr(project, "_sailbox", sailbox)
+
+
+def _egress_changes():
+    return [json.loads(event[1]) for event in EVENTS if event[0] == "egress"]
+
+
+async def test_unknown_seat_endpoint_warns_about_the_task_allowlist(tmp_path, caplog):
+    trial = await _sail_trial(
+        _config(
+            _task_dir(tmp_path, extra="network_mode = 'no-network'", agents={"p1": ""}),
+            _participant("p1"),
+        )
+    )
+    agent = MagicMock(spec=BaseInstalledAgent)
+    agent.model_connection.inference_base_url = None
+    trial.seats[0].agent = agent
+    trial._network_plan(warn_unknown_inference=True)
+
+    assert 'network_mode = "allowlist"' in caplog.text
+    assert "[agent]" in caplog.text and "allowed_hosts" in caplog.text
+    assert "--allow-agent-host" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "mode, hosts",
+    [
+        ("no-network", []),
+        ("allowlist", ["task.example", "primary.example"]),
+        ("public", []),
+    ],
+)
+async def test_sail_seat_inference_and_web_tools(
+    tmp_path: Path, monkeypatch, mode, hosts
+):
+    agents = {
+        "p1": "",
+        "p2": "",
+        "support": "under_test = false",
+        "host": "",
+        "empty": "optional = true",
+    }
+    extra = f"network_mode = '{mode}'\nallowed_hosts = {json.dumps(hosts)}"
+
+    def installed(seat, host, **kwargs):
+        return {
+            "seat": seat,
+            "name": "antigravity-cli" if seat == "support" else "codex",
+            "model_name": "gemini/gemini-3-pro"
+            if seat == "support"
+            else "openai/gpt-5",
+            "base_url": f"https://{host}/v1",
+            "env": {"SEAT": seat},
+            "kwargs": kwargs,
+        }
+
+    trial = await _sail_trial(
+        _config(
+            _task_dir(tmp_path, extra=extra, agents=agents),
+            installed("p1", "primary.example"),
+            installed("p2", "primary.example", disable_web_search=False),
+            installed("support", "support.example"),
+            _participant("host"),
+        )
+    )
+    restricted = mode != "public"
+    expected = NetworkPolicy()
+    if restricted:
+        expected = NetworkPolicy(
+            network_mode=NetworkMode.ALLOWLIST,
+            allowed_hosts=(["task.example"] if hosts else [])
+            + ["primary.example", "support.example"],
+        )
+    project = trial.agent_environment
+    assert project._phase_network_policies == [expected, NetworkPolicy()]
+    assert [s.name for s in trial.seats] == ["p1", "p2", "support", "host"]
+    observed = {}
+
+    async def setup(environment):
+        assert project.network_policy == NetworkPolicy()
+
+    async def refresh(environment):
+        assert project.network_policy == expected
+        assert environment._merge_env(None)["SEAT"] == environment.service
+        note("refresh", environment.service)
+
+    async def run(environment, **kwargs):
+        assert project.network_policy == expected
+        agent = next(s.agent for s in trial.seats if s.environment is environment)
+        assert agent.options is not None
+        observed[environment.service] = agent.options.disable_web_search
+
+    for seat in trial.seats[:3]:
+        monkeypatch.setattr(seat.agent, "setup", setup)
+        monkeypatch.setattr(seat.agent, "_refresh_web_tool_config", refresh)
+        monkeypatch.setattr(seat.agent, "run", run)
+    result = await trial.run()
+
+    assert result.exception_info is None
+    assert observed == {"p1": restricted, "p2": False, "support": restricted}
+    assert [e[1] for e in EVENTS if e[0] == "refresh"] == (
+        ["p1", "support"] if restricted else []
+    )
+    assert _egress_changes() == (
+        [{"allowlist": expected.allowed_hosts}, {}] if restricted else []
+    )
+    assert project.network_policy == NetworkPolicy()
+
+
+@pytest.mark.parametrize("mode", ["verify", "verify-error", "no-verifier", "install"])
+async def test_sail_seat_phase_order(tmp_path: Path, monkeypatch, mode):
+    extra = (
+        "network_mode = 'no-network'\n"
+        "[environment]\nnetwork_mode = 'allowlist'\nallowed_hosts = ['setup.example']\n"
+        "[verifier]\nnetwork_mode = 'allowlist'\nallowed_hosts = ['verify.example']"
+    )
+    trial = await _sail_trial(
+        _config(
+            _task_dir(tmp_path, extra=extra, agents={"p1": ""}),
+            _participant("p1"),
+            verifier=VerifierConfig(disable=mode == "no-verifier"),
+            install_only=mode == "install",
+        )
+    )
+    if mode == "verify-error":
+
+        async def fail(*_):
+            note("verify")
+            raise RuntimeError("verification failed")
+
+        monkeypatch.setattr(trial, "_verify_with_timeout", fail)
+    baseline = {"allowlist": ["setup.example"]}
+    verifier = {"allowlist": ["verify.example"]}
+    result = await trial.run()
+
+    if mode == "verify-error":
+        assert result.exception_info is not None
+        assert result.exception_info.exception_message == "verification failed"
+    else:
+        assert result.exception_info is None
+    assert trial.agent_environment.network_policy.allowed_hosts == ["setup.example"]
+    assert ("setup", "p1") in EVENTS
+    if mode == "install":
+        assert not trial.agent_environment._phase_network_policies
+        assert not _egress_changes()
+        assert not any(e[0] in ("run", "kill", "verify") for e in EVENTS)
+        return
+    expected = [{"no_network": True}, baseline]
+    if mode != "no-verifier":
+        expected.extend([verifier, baseline])
+    assert _egress_changes() == expected
+    switches = [i for i, event in enumerate(EVENTS) if event[0] == "egress"]
+    assert index("setup", "p1") < switches[0] < index("run", "p1", "You are p1.")
+    assert index("kill", "p1") < switches[1] < index("collect")
+    if mode == "no-verifier":
+        assert not _verified(trial)
+    else:
+        assert index("collect") < switches[2] < index("verify") < switches[3]
+
+
+@pytest.mark.parametrize("ending", ["crash", "cancel", "configure"])
+async def test_sail_restores_egress_after_failure_or_cancel(
+    tmp_path: Path, monkeypatch, ending
+):
+    trial = await _sail_trial(
+        _config(
+            _task_dir(
+                tmp_path,
+                extra="network_mode = 'no-network'",
+                agents={"p1": "", "support": "under_test = false"},
+            ),
+            _participant("p1", hold=True, fail=ending),
+            _participant("support", hold=True),
+            verifier=VerifierConfig(disable=True),
+        )
+    )
+    if ending == "configure":
+        monkeypatch.setattr(
+            trial.seats[1].agent,
+            "set_web_tools_disabled",
+            AsyncMock(side_effect=RuntimeError("configuration failed")),
+        )
+    if ending == "cancel":
+        run = asyncio.create_task(trial.run())
+        await seen("run", "support", "You are support.")
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        result = await trial.run()
+        assert result.exception_info is not None
+        assert result.exception_info.exception_type == "RuntimeError"
+
+    assert _egress_changes() == [{"no_network": True}, {}]
+    restored = index("egress", "{}")
+    assert restored < index("collect") < index("stop")
+    if ending == "configure":
+        assert not any(e[0] == "run" for e in EVENTS)
+    for seat in trial.seats:
+        assert index("kill", seat.name) < restored
+        if ending == "cancel":
+            assert index("stopped", seat.name) < index("kill", seat.name)
+
+
+async def _restricted_trial(tmp_path: Path) -> SeatsTrial:
+    return await _sail_trial(
+        _config(
+            _task_dir(
+                tmp_path,
+                extra="network_mode = 'no-network'",
+                agents={"p1": "", "support": "under_test = false"},
+            ),
+            _participant("p1"),
+            _participant("support", hold=True),
+        )
+    )
+
+
+@pytest.mark.parametrize("during", ["drain", "kill"])
+async def test_cancellation_waits_for_all_seat_cleanup(tmp_path, monkeypatch, during):
+    trial = await _restricted_trial(tmp_path)
+    first, support = trial.seats
+    release = asyncio.Event()
+
+    async def pause():
+        note("paused")
+        await release.wait()
+        note("resumed")
+
+    if during == "drain":
+        run_support = support.agent.run
+
+        async def run(**kwargs):
+            try:
+                await run_support(**kwargs)
+            finally:
+                await pause()
+
+        monkeypatch.setattr(support.agent, "run", run)
+    else:
+        kill = first.environment.kill_exec_processes
+
+        async def stop():
+            await pause()
+            await kill()
+
+        monkeypatch.setattr(first.environment, "kill_exec_processes", stop)
+
+    task = asyncio.create_task(trial.run())
+    await seen("paused")
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert _egress_changes() == [{"no_network": True}, {}]
+    for seat in trial.seats:
+        assert index("resumed") < index("kill", seat.name) < index("egress", "{}")
+    assert not _verified(trial)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_failed_seat_cleanup_keeps_restricted_egress(
+    tmp_path, monkeypatch, cancel
+):
+    trial = await _restricted_trial(tmp_path)
+
+    async def fail():
+        note("kill", "p1")
+        if cancel:
+            raise asyncio.CancelledError
+        raise RuntimeError("seat cleanup failed")
+
+    monkeypatch.setattr(trial.seats[0].environment, "kill_exec_processes", fail)
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await trial.run()
+    else:
+        result = await trial.run()
+        assert result.exception_info is not None
+        assert result.exception_info.exception_message == "seat cleanup failed"
+
+    assert index("kill", "p1") < index("kill", "support") < index("stop")
+    assert _egress_changes() == [{"no_network": True}]
+    assert trial.agent_environment.network_policy.network_mode == NetworkMode.NO_NETWORK
+    assert not _verified(trial)
 
 
 async def test_launch_refusals_are_one_error(tmp_path: Path):
@@ -741,7 +1082,7 @@ async def test_an_error_while_stopping_a_seat_does_not_fail_the_trial(
 
 
 async def test_a_verifier_error_after_a_seat_error_is_the_trials_error(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ):
     trial = await _seats_trial(
         _config(
@@ -751,7 +1092,9 @@ async def test_a_verifier_error_after_a_seat_error_is_the_trials_error(
             _participant("lee"),
         )
     )
-    trial._run_shared_verifier = AsyncMock(side_effect=RuntimeError("no reward"))
+    monkeypatch.setattr(
+        trial, "_run_shared_verifier", AsyncMock(side_effect=RuntimeError("no reward"))
+    )
 
     result = await trial.run()
 
@@ -767,7 +1110,7 @@ async def test_a_verifier_error_after_a_seat_error_is_the_trials_error(
 
 
 async def test_a_failed_log_download_warns_and_continues(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch
 ):
     trial = await _seats_trial(
         _config(
@@ -778,7 +1121,11 @@ async def test_a_failed_log_download_warns_and_continues(
         )
     )
     raj = trial.seats[1]
-    raj.environment.download_dir = AsyncMock(side_effect=RuntimeError("cp failed"))
+    monkeypatch.setattr(
+        raj.environment,
+        "download_dir",
+        AsyncMock(side_effect=RuntimeError("cp failed")),
+    )
 
     with caplog.at_level("ERROR"):
         result = await trial.run()

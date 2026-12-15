@@ -259,6 +259,9 @@ class Trial(ABC):
     def _now() -> datetime:
         return datetime.now(timezone.utc)
 
+    def _inference_agents(self) -> Sequence[BaseAgent | None]:
+        return (self.agent, self.user_agent)
+
     def _network_plan(
         self,
         step_cfg: StepConfig | None = None,
@@ -312,7 +315,7 @@ class Trial(ABC):
             return plan
 
         hosts = []
-        for agent in (self.agent, self.user_agent):
+        for agent in self._inference_agents():
             # Host-side inference does not need sandbox egress permissions.
             if not isinstance(agent, BaseInstalledAgent):
                 continue
@@ -332,13 +335,19 @@ class Trial(ABC):
                 warn_unknown_inference
                 and agent.name() not in self._warned_inference_agents
             ):
-                guidance = (
-                    "Use --allow-agent-host <hostname> to allow the required destination."
-                    if dynamic_network_policy
-                    else "Use --allow-environment-host <hostname> and include the host in "
-                    "any explicit agent/shared-verifier allowlists; all policies in a "
-                    "static sandbox must match."
-                )
+                if self.task.config.agents:
+                    guidance = (
+                        'Set network_mode = "allowlist" and add the hostname to '
+                        "allowed_hosts in the task's [agent] table."
+                    )
+                elif dynamic_network_policy:
+                    guidance = "Use --allow-agent-host <hostname> to allow the required destination."
+                else:
+                    guidance = (
+                        "Use --allow-environment-host <hostname> and include the host in "
+                        "any explicit agent/shared-verifier allowlists; all policies in a "
+                        "static sandbox must match."
+                    )
                 self.logger.warning(
                     "Harbor could not determine or estimate the inference endpoint for agent '%s'; "
                     "no inference hosts were automatically added for this agent. "
@@ -456,6 +465,7 @@ class Trial(ABC):
         *,
         baseline_policy: NetworkPolicy,
         phase_policy: NetworkPolicy,
+        can_restore: Callable[[], bool] | None = None,
     ) -> AsyncGenerator[None, None]:
         if phase_policy == baseline_policy:
             yield
@@ -465,7 +475,8 @@ class Trial(ABC):
         try:
             yield
         finally:
-            await environment.set_network_policy(baseline_policy)
+            if can_restore is None or can_restore():
+                await environment.set_network_policy(baseline_policy)
 
     @classmethod
     async def create(

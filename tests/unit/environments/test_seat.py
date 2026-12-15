@@ -260,6 +260,73 @@ async def test_seat_output_streams_through_its_own_callbacks(project, seat):
     assert seen == ["hello\n"]
 
 
+def _mock_cleanup_filesystem(project, temp_dir, prelude):
+    cleanup = temp_dir / "cgroup/harbor-exec-cleanup"
+    cleanup.mkdir(parents=True)
+    (cleanup / "cgroup.events").write_text("populated 1\n")
+    setup = f"""
+mkdir "proc/$$"
+printf '%s\\n' '0::/harbor-exec-cleanup' > "proc/$$/cgroup"
+printf '%s\\n' "$$ (sh) S 0{" 0" * 17} 7" > "proc/$$/stat"
+"""
+
+    async def runner(command, **_):
+        assert command[:6] == ["exec", "-u", "root", "maya", "sh", "-c"]
+        script = (
+            command[-1].replace("/proc/", "proc/").replace("/sys/fs/cgroup", "cgroup")
+        )
+        result = subprocess.run(
+            ["sh", "-ec", setup + prelude + script],
+            cwd=temp_dir,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return ExecResult(
+            stdout=result.stdout, stderr=result.stderr, return_code=result.returncode
+        )
+
+    project._run_docker_compose_command = AsyncMock(side_effect=runner)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX sh")
+@pytest.mark.parametrize("drains", [True, False])
+async def test_seat_cleanup_rechecks_fork_during_proc_scan(
+    project, seat, temp_dir, drains
+):
+    proc = temp_dir / "proc"
+    for pid, parent, group in [(1, 0, "/"), (2, 1, "/"), (3, 0, "/harbor-exec-agent")]:
+        path = proc / str(pid)
+        path.mkdir(parents=True)
+        (path / "stat").write_text(f"{pid} (sh) S {parent}" + " 0" * 17 + f" {pid}\n")
+        (path / "cgroup").write_text(f"0::{group}\n")
+    scope = temp_dir / "cgroup/harbor-exec-agent"
+    scope.mkdir(parents=True)
+    (scope / "cgroup.events").write_text("populated 1\n")
+    prelude = f"""
+cat() {{
+  if [ "$1" = proc/3/stat ]; then
+    mv proc/3 proc/4
+    echo "4 (child) S 1{" 0" * 17} 4" > proc/4/stat
+  fi
+  command cat "$@"
+}}
+kill() {{
+  [ "$2" = 4 ] || return 1
+  rm -r proc/4
+  echo "populated {0 if drains else 1}" > cgroup/harbor-exec-agent/cgroup.events
+}}
+"""
+    _mock_cleanup_filesystem(project, temp_dir, prelude)
+    if drains:
+        await seat.kill_exec_processes()
+    else:
+        with pytest.raises(RuntimeError, match="Could not drain"):
+            await seat.kill_exec_processes()
+    assert (proc / "1").exists() and (proc / "2").exists()
+    assert not (proc / "3").exists() and not (proc / "4").exists()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX sh")
 @pytest.mark.parametrize("vanishes", [True, False], ids=["vanished", "survives"])
 async def test_seat_cleanup_handles_signal_races(project, seat, temp_dir, vanishes):
@@ -271,6 +338,9 @@ async def test_seat_cleanup_handles_signal_races(project, seat, temp_dir, vanish
         (9000002, 0, 4, "/harbor-exec-agent"),
         (9000003, 0, 5, "/harbor-exec-agent"),
         (9000004, 0, 6, "/../display"),
+        (9000005, 1, 7, "/harbor-exec-finished"),
+        (9000006, 9000000, 8, "/harbor-exec-finished"),
+        (9000007, 1, 9, "/../display/harbor-exec-other"),
     ]:
         path = proc / str(pid)
         path.mkdir(parents=True)
@@ -281,42 +351,28 @@ async def test_seat_cleanup_handles_signal_races(project, seat, temp_dir, vanish
 
     remove = "rm -r proc/9000002" if vanishes else ":"
     prelude = f"""
-mkdir "proc/$$"
-printf '%s\\n' '0::/harbor-exec-cleanup' > "proc/$$/cgroup"
-printf '%s\\n' "$$ (sh) S 0{" 0" * 17} 7" > "proc/$$/stat"
 kill() {{
   case "$2" in
     9000002)
       {remove}
       echo 'kill: process not found or permission denied' >&2
       return 1 ;;
-    9000003) rm -r proc/9000003 ;;
+    9000003|9000005|9000006) rm -r "proc/$2" ;;
     *) echo "Unexpected cleanup target: $2" >&2; return 1 ;;
   esac
 }}
 """
 
-    async def runner(command, **_):
-        assert command[:6] == ["exec", "-u", "root", "maya", "sh", "-c"]
-        result = subprocess.run(
-            ["sh", "-ec", prelude + command[-1].replace("/proc/", "proc/")],
-            cwd=temp_dir,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return ExecResult(
-            stdout=result.stdout, stderr=result.stderr, return_code=result.returncode
-        )
-
-    project._run_docker_compose_command = AsyncMock(side_effect=runner)
+    _mock_cleanup_filesystem(project, temp_dir, prelude)
     if vanishes:
         await seat.kill_exec_processes()
-        assert not (proc / "9000003").exists()
+        for pid in (9000003, 9000005, 9000006):
+            assert not (proc / str(pid)).exists()
     else:
         with pytest.raises(RuntimeError, match=r"\(exit 1\): PID 9000002: kill:"):
             await seat.kill_exec_processes()
-    assert all((proc / str(pid)).exists() for pid in (9000000, 9000001, 9000004))
+    for pid in (1, 9000000, 9000001, 9000004, 9000007):
+        assert (proc / str(pid)).exists()
 
 
 async def test_seat_refuses_start_and_stop(seat):

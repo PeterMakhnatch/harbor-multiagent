@@ -2,10 +2,15 @@
 
 import asyncio
 import json
+import logging
 import os
+import shutil
 import subprocess
+import sys
 import tarfile
+import traceback
 from contextvars import ContextVar
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
@@ -17,7 +22,7 @@ from harbor.agents.agent_auth_resolution import resolve_agent_model_connection
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
 from harbor.models.trial.config import AgentConfig
-from harbor.environments.base import BaseEnvironment
+from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.models.model_api_format import ModelApiFormat
 
 
@@ -2231,6 +2236,328 @@ class TestAntigravityCliEnvForwarding:
         await self._agent(temp_dir).run("do the task", env, AsyncMock())
 
         assert "AGY_SOMETHING_ELSE" not in _agy_call(env).kwargs["env"]
+
+
+class TestAntigravityWebTools:
+    """disable_web_search denies agy's backend-hosted web tools with a hook."""
+
+    HOOK = "harbor-disable-web-search"
+    SCRIPT = "/usr/local/lib/harbor/agy-deny-web-tools.sh"
+    PATH = '"$HOME/.gemini/config/hooks.json"'
+    MARKER = "SECRET_HOOK_MARKER_12345"
+
+    def _agent(self, temp_dir, **kwargs):
+        return AntigravityCli(
+            logs_dir=temp_dir, model_name="gemini/gemini-3-pro-preview", **kwargs
+        )
+
+    @staticmethod
+    def _environment(
+        hooks: Any = None, raw: str | None = None, state: str = "", strip=False
+    ):
+        """Mock environment whose probe reports the given hooks.json."""
+        if not state:
+            state = "file" if hooks is not None or raw is not None else "missing"
+        content = raw if raw is not None else json.dumps(hooks)
+        env = _mock_environment()
+
+        async def _exec(**kwargs):
+            stdout = ""
+            if "HARBOR_AGY_HOOKS_STATE" in kwargs["command"]:
+                stdout = f"HARBOR_AGY_HOOKS_STATE {state}\n"
+                if strip:
+                    stdout = stdout.rstrip()
+            return AsyncMock(return_code=0, stdout=stdout, stderr="")
+
+        def _download(source, target):
+            Path(target).write_text(content)
+
+        def _upload(source, target):
+            env.uploaded_hooks = json.loads(Path(source).read_bytes())
+
+        env.exec.side_effect = _exec
+        env.download_file.side_effect = _download
+        env.upload_file.side_effect = _upload
+        return env
+
+    @staticmethod
+    def _writes(env, user=None):
+        """Policy writes, optionally only for one user."""
+        return [
+            c.kwargs["command"]
+            for c in env.exec.call_args_list
+            if "HARBOR_AGY_HOOKS_STATE" not in c.kwargs["command"]
+            and "rm -rf /tmp/harbor-agy-" not in c.kwargs["command"]
+            and (user is None or (c.kwargs.get("user") == "root") == (user == "root"))
+        ]
+
+    def test_declares_native_web_tools(self, temp_dir):
+        assert self._agent(temp_dir).capabilities.native_web_tools
+
+    @pytest.mark.asyncio
+    async def test_hook_installed_before_agy_runs(self, temp_dir, monkeypatch):
+        monkeypatch.setenv("GEMINI_API_KEY", "k")
+        env = self._environment()
+
+        await self._agent(temp_dir, disable_web_search=True).run(
+            "do the task", env, AsyncMock()
+        )
+
+        commands = _commands(env)
+        hook = next(i for i, c in enumerate(commands) if f"> {self.PATH}" in c)
+        settings = next(i for i, c in enumerate(commands) if "settings.json" in c)
+        models = next(i for i, c in enumerate(commands) if "agy models" in c)
+        agy = next(i for i, c in enumerate(commands) if "--prompt=" in c)
+        assert hook < settings < models < agy
+        entry = env.uploaded_hooks[self.HOOK]["PreToolUse"][0]
+        assert entry["matcher"] == (
+            "^(search_web|read_url_content|open_browser_url|read_browser_page"
+            "|browser_subagent)$"
+        )
+        assert entry["hooks"][0]["command"] == self.SCRIPT
+
+    @pytest.mark.asyncio
+    async def test_script_is_root_owned_and_hooks_written_as_agent(self, temp_dir):
+        env = self._environment()
+
+        await self._agent(temp_dir, disable_web_search=True)._apply_web_tools_policy(
+            env
+        )
+
+        (script,) = self._writes(env, "root")
+        assert (
+            "mkdir -p /usr/local/lib/harbor && chown 0:0 /usr/local/lib/harbor "
+            "&& chmod 755 /usr/local/lib/harbor &&" in script
+        )
+        assert f"chown 0:0 {self.SCRIPT} && chmod 755 {self.SCRIPT}" in script
+        assert "hooks.json" not in script
+        (hooks,) = self._writes(env, "agent")
+        assert hooks.endswith(
+            f"cat < {env.upload_file.call_args.args[1]} > {self.PATH}"
+        )
+        assert "rm -f" not in hooks
+
+    @pytest.mark.asyncio
+    async def test_install_keeps_existing_hooks(self, temp_dir):
+        env = self._environment({"audit": {"PreToolUse": []}})
+
+        await self._agent(temp_dir, disable_web_search=True)._apply_web_tools_policy(
+            env
+        )
+
+        (command,) = self._writes(env, "agent")
+        assert env.upload_file.call_args.args[1] in command
+        assert set(env.uploaded_hooks) == {"audit", self.HOOK}
+
+    @pytest.mark.asyncio
+    async def test_install_accepts_stripped_probe_output(self, temp_dir):
+        env = self._environment(strip=True)
+
+        await self._agent(temp_dir, disable_web_search=True)._apply_web_tools_policy(
+            env
+        )
+
+        (command,) = self._writes(env, "agent")
+        assert env.upload_file.call_args.args[1] in command
+        assert set(env.uploaded_hooks) == {self.HOOK}
+
+    @pytest.mark.asyncio
+    async def test_install_fails_without_probe_output(self, temp_dir):
+        with pytest.raises(RuntimeError, match="hooks.json"):
+            await self._agent(
+                temp_dir, disable_web_search=True
+            )._apply_web_tools_policy(_mock_environment())
+
+    @pytest.mark.asyncio
+    async def test_install_refuses_to_replace_an_unreadable_file(self, temp_dir):
+        env = self._environment(state="unreadable")
+
+        with pytest.raises(RuntimeError, match="Cannot read"):
+            await self._agent(
+                temp_dir, disable_web_search=True
+            )._apply_web_tools_policy(env)
+
+        assert self._writes(env) == []
+
+    @pytest.mark.asyncio
+    async def test_install_keeps_a_copy_of_an_invalid_file(self, temp_dir):
+        env = self._environment(raw="{not json")
+
+        await self._agent(temp_dir, disable_web_search=True)._apply_web_tools_policy(
+            env
+        )
+
+        (command,) = self._writes(env, "agent")
+        assert (
+            f'cp {self.PATH} "$HOME/.gemini/config/hooks.json.harbor-invalid"'
+            in command
+        )
+        assert set(env.uploaded_hooks) == {self.HOOK}
+
+    @pytest.mark.asyncio
+    async def test_removal_keeps_other_hooks(self, temp_dir):
+        env = self._environment({self.HOOK: {}, "audit": {"PreToolUse": []}})
+
+        await self._agent(temp_dir)._apply_web_tools_policy(env)
+
+        (command,) = self._writes(env)
+        assert env.upload_file.call_args.args[1] in command
+        assert env.uploaded_hooks == {"audit": {"PreToolUse": []}}
+
+    @pytest.mark.asyncio
+    async def test_removal_empties_a_file_it_cannot_unlink(self, temp_dir):
+        env = self._environment({self.HOOK: {}})
+
+        await self._agent(temp_dir)._apply_web_tools_policy(env)
+
+        (command,) = self._writes(env)
+        assert command.endswith(
+            f"rm -f {self.PATH} 2>/dev/null || cat < {env.upload_file.call_args.args[1]} > {self.PATH}"
+        )
+        assert env.uploaded_hooks == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "hooks, raw, state",
+        [
+            ({"project-harbor-disable-web-search": {}, "audit": {}}, None, ""),
+            (None, "not json harbor-disable-web-search", ""),
+            (None, None, ""),
+            (None, None, "unreadable"),
+        ],
+    )
+    async def test_removal_leaves_foreign_files_alone(
+        self, temp_dir, hooks, raw, state
+    ):
+        env = self._environment(hooks, raw, state)
+
+        await self._agent(temp_dir)._apply_web_tools_policy(env)
+
+        assert self._writes(env) == []
+
+    @staticmethod
+    def _shell_environment(tmp_path, *, fail_write=False):
+        env = _mock_environment()
+        env.outputs = []
+        env.upload_file.side_effect = shutil.copyfile
+        env.download_file.side_effect = shutil.copyfile
+
+        async def _exec(**kwargs):
+            if kwargs.get("user") == "root":
+                return ExecResult(return_code=0, stdout="", stderr="")
+            flags = "-Cc" if fail_write else "-c"
+            result = subprocess.run(
+                ["sh", flags, kwargs["command"]],
+                env={**os.environ, "HOME": str(tmp_path)},
+                capture_output=True,
+                text=True,
+            )
+            env.outputs.extend([result.stdout, result.stderr])
+            return ExecResult(
+                return_code=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+            )
+
+        env.exec.side_effect = _exec
+        return env
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="the probe and hook run under a POSIX shell"
+    )
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("original", [{}, {"audit": {}}])
+    async def test_policy_round_trip_under_sh(self, temp_dir, tmp_path, original):
+        config = tmp_path / ".gemini" / "config"
+        config.mkdir(parents=True)
+        dotfile = tmp_path / "dotfiles-hooks.json"
+        dotfile.write_text(json.dumps(original))
+        (config / "hooks.json").symlink_to(dotfile)
+        env = self._shell_environment(tmp_path)
+        await self._agent(temp_dir, disable_web_search=True)._apply_web_tools_policy(
+            env
+        )
+        assert (config / "hooks.json").is_symlink()
+        assert set(json.loads(dotfile.read_text())) == {*original, self.HOOK}
+
+        await self._agent(temp_dir)._apply_web_tools_policy(env)
+        assert (config / "hooks.json").is_symlink()
+        assert json.loads(dotfile.read_text()) == original
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX shell")
+    @pytest.mark.parametrize("fail_write", [False, True])
+    async def test_hook_contents_stay_out_of_logs(
+        self, temp_dir, tmp_path, caplog, fail_write
+    ):
+        caplog.set_level(logging.DEBUG)
+        marker = self.MARKER
+        original = {"audit": {"command": f"check {marker}"}}
+        path = tmp_path / ".gemini" / "config" / "hooks.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(original))
+        env = self._shell_environment(tmp_path, fail_write=fail_write)
+        agent = self._agent(temp_dir, disable_web_search=True)
+        if fail_write:
+            with pytest.raises(RuntimeError, match="Command failed") as error:
+                await agent._apply_web_tools_policy(env)
+            assert marker not in str(error.value)
+            assert self.PATH in str(error.value)
+            assert "Command failed" in caplog.text
+        else:
+            await agent._apply_web_tools_policy(env)
+            assert json.loads(path.read_bytes()) == {
+                **original,
+                self.HOOK: agent._web_tools_hook_entry(),
+            }
+            await self._agent(temp_dir)._apply_web_tools_policy(env)
+
+        assert json.loads(path.read_bytes()) == original
+        assert "Running command:" in caplog.text
+        assert marker not in caplog.text
+        assert all(marker not in str(vars(record)) for record in caplog.records)
+        assert all(marker not in text for text in [*_commands(env), *env.outputs])
+        for call in env.upload_file.call_args_list:
+            assert not Path(call.args[1]).parent.exists()
+
+    @pytest.mark.parametrize("operation", ["download", "upload"])
+    async def test_hook_transfer_errors_do_not_expose_contents(
+        self, temp_dir, caplog, operation
+    ):
+        caplog.set_level(logging.DEBUG)
+        env = self._environment({"audit": {"command": self.MARKER}})
+        getattr(env, f"{operation}_file").side_effect = OSError(self.MARKER)
+        agent = self._agent(temp_dir, disable_web_search=True)
+        with pytest.raises(RuntimeError, match=f"Cannot {operation}") as error:
+            await agent._apply_web_tools_policy(env)
+        assert self.MARKER not in "".join(traceback.format_exception(error.value))
+        assert self.MARKER not in caplog.text
+        assert "rm -rf /tmp/harbor-agy-" in _commands(env)[-1]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="the hook is a sh script")
+    @pytest.mark.asyncio
+    async def test_hook_script_denies(self, temp_dir, tmp_path):
+        env = self._environment()
+        await self._agent(temp_dir, disable_web_search=True)._apply_web_tools_policy(
+            env
+        )
+        (install,) = self._writes(env, "root")
+        subprocess.run(
+            [
+                "sh",
+                "-ec",
+                "umask 077; chown() { :; }; "
+                + install.replace("/usr/local/lib/", "./"),
+            ],
+            cwd=tmp_path,
+            check=True,
+        )
+        script = tmp_path / "harbor" / "agy-deny-web-tools.sh"
+        assert script.parent.stat().st_mode & 0o777 == 0o755
+        assert script.stat().st_mode & 0o777 == 0o755
+        result = subprocess.run(
+            [str(script)], input=b'{"tool_name": "search_web"}', capture_output=True
+        )
+        assert json.loads(result.stdout)["decision"] == "deny"
 
 
 class TestInstallBinaryPath:
