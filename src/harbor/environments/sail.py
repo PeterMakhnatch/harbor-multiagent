@@ -320,6 +320,7 @@ class _SailDinD(DinDComposeOps, _SailStrategy):
     def __init__(self, env: SailEnvironment):
         super().__init__(env)
         self._use_prebuilt = False
+        self._ca_compose_file: str | None = None
         self._resolved_task_env = resolve_env_vars(env.task_env_config.env)
 
     # ── DinDComposeOps primitives ────────────────────────────────────────
@@ -438,7 +439,50 @@ class _SailDinD(DinDComposeOps, _SailStrategy):
             # volume on a Harbor-managed path such as /logs/agent must not replace
             # the self-bind mount that downloads read from.
             f"{self._COMPOSE_DIR}/{self._MOUNTS_COMPOSE_NAME}",
+            *([self._ca_compose_file] if self._ca_compose_file else []),
         ]
+
+    async def _stage_ca_bundle(self) -> None:
+        self._ca_compose_file = None
+        policies = [self._env.network_policy, *self._env._phase_network_policies]
+        if not any(p.network_mode == NetworkMode.ALLOWLIST for p in policies):
+            return
+        bundle = "/etc/ssl/certs/ca-certificates.crt"
+        target = "/etc/ssl/certs/sailbox-ca-bundle.crt"
+        probe = await self._host_exec(
+            "test -s /usr/local/share/ca-certificates/sailbox-mitm-ca.crt "
+            f"&& test -s {bundle}"
+        )
+        if probe.return_code != 0:
+            return
+
+        config = await self._compose_exec(
+            ["--profile", "*", "config", "--format", "json"]
+        )
+        if config.return_code != 0:
+            raise RuntimeError(f"docker compose config failed: {config.stderr}")
+        overrides = {}
+        for name, service in json.loads(config.stdout or "")["services"].items():
+            environment = {
+                key: target
+                for key in ("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS")
+                if key not in service.get("environment", {})
+            }
+            if not environment or any(
+                volume["target"] == target for volume in service.get("volumes", [])
+            ):
+                continue
+            overrides[name] = {
+                "volumes": [f"{bundle}:{target}:ro"],
+                "environment": environment,
+            }
+        if overrides:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                path = Path(temp_dir) / "docker-compose-ca.json"
+                path.write_text(json.dumps({"services": overrides}))
+                remote = f"{self._COMPOSE_DIR}/{path.name}"
+                await self._stage_file_to_host(path, remote)
+                self._ca_compose_file = remote
 
     def _resolve_volumes(self) -> list[ServiceVolumeConfig]:
         """Materialize Trial's mount intent for the VM filesystem (self-bind).
@@ -604,6 +648,7 @@ class _SailDinD(DinDComposeOps, _SailStrategy):
 
         volumes = self._resolve_volumes()
         await self._stage_mounts_compose_file(volumes)
+        await self._stage_ca_bundle()
 
         # Ensure each bind-mount source dir exists on the VM and is writable
         # by non-root agent/verifier users.

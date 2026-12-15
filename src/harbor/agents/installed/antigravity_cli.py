@@ -1,11 +1,14 @@
 import base64
 import json
+import re
 import shlex
+import tempfile
 from collections.abc import Iterable
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, ClassVar, Literal, override
+from uuid import uuid4
 
 from pydantic import BeforeValidator, Field
 
@@ -59,6 +62,13 @@ _FLASH_ONLY_REASONING_EFFORTS = frozenset(("minimal",))
 _CURRENT_TRANSCRIPT_TYPES = frozenset(("USER_INPUT", "PLANNER_RESPONSE"))
 _INTERNAL_TRANSCRIPT_TYPES = frozenset(
     ("CHECKPOINT", "CONVERSATION_HISTORY", "EPHEMERAL_MESSAGE")
+)
+_WEB_TOOLS = (
+    "search_web",
+    "read_url_content",
+    "open_browser_url",
+    "read_browser_page",
+    "browser_subagent",
 )
 
 
@@ -120,6 +130,13 @@ class AntigravityCli(BaseInstalledAgent):
     ``AGY_CLI_*`` environment variables from ``--ae`` or the host are forwarded
     to agy, and ``binary_path`` uploads a local agy build in place of the
     released installer.
+
+    ``disable_web_search`` adds a global PreToolUse hook that denies agy's
+    web tools (``search_web``, ``read_url_content`` and the browser tools).
+    They run through Google's backend, so the sandbox network policy alone
+    does not stop them, and agy 1.5.21 settings (``disabledTools``,
+    ``permissions.deny``) do not remove them. The deny script is root-owned,
+    but the agent can still edit its own hooks.json.
     """
 
     @override
@@ -129,6 +146,7 @@ class AntigravityCli(BaseInstalledAgent):
     capabilities = AgentCapabilities(
         base_url=True,
         reasoning_effort=True,
+        native_web_tools=True,
         atif=True,
         skills=True,
         mcp_servers=True,
@@ -1554,6 +1572,145 @@ class AntigravityCli(BaseInstalledAgent):
             )
         return command
 
+    _WEB_TOOLS_HOOK_NAME = "harbor-disable-web-search"
+    _WEB_TOOLS_HOOK_SCRIPT = "/usr/local/lib/harbor/agy-deny-web-tools.sh"
+    _WEB_TOOLS_DENY_REASON = (
+        "Web access is disabled for this run (Harbor disable_web_search)."
+    )
+    _HOOKS_PROBE_MARKER = "HARBOR_AGY_HOOKS_STATE"
+
+    def _web_tools_hook_entry(self) -> dict[str, Any]:
+        return {
+            "PreToolUse": [
+                {
+                    "matcher": "^(" + "|".join(_WEB_TOOLS) + ")$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": self._WEB_TOOLS_HOOK_SCRIPT,
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def _web_tools_hook_script(self) -> str:
+        decision = json.dumps(
+            {"decision": "deny", "reason": self._WEB_TOOLS_DENY_REASON}
+        )
+        return f"#!/bin/sh\ncat >/dev/null\necho {shlex.quote(decision)}\n"
+
+    _HOOKS_PATH = '"$HOME/.gemini/config/hooks.json"'
+
+    async def _apply_web_tools_policy(self, environment: BaseEnvironment) -> None:
+        """Transfer hooks privately, outside of logged commands and their output."""
+        disabled = self.options.disable_web_search
+        marker = self._HOOKS_PROBE_MARKER
+        path = self._HOOKS_PATH
+        stage = f"/tmp/harbor-agy-{uuid4().hex}"
+        prepare = (
+            'mkdir -p "$HOME/.gemini/config" && '
+            if disabled
+            else f"if [ ! -e {path} ]; then exit 0; fi; "
+        )
+        probe = await self.exec_as_agent(
+            environment,
+            command=(
+                f"{prepare}mkdir -m 700 {stage} && "
+                f"if [ ! -e {path} ]; then printf '{marker} missing\\n'; "
+                f"elif [ -f {path} ] && cat < {path} > {stage}/current; "
+                f"then printf '{marker} file\\n'; "
+                f"else printf '{marker} unreadable\\n'; fi"
+            ),
+        )
+        state = re.search(
+            rf"^{marker} (missing|file|unreadable)$", probe.stdout or "", re.MULTILINE
+        )
+        if state is None:
+            if disabled:
+                raise RuntimeError(
+                    "Could not inspect the agent's hooks.json to disable agy web tools"
+                )
+            return
+        try:
+            await self._update_agent_hooks(environment, stage, state.group(1))
+        finally:
+            await self.exec_as_agent(environment, command=f"rm -rf {stage}")
+
+    async def _update_agent_hooks(
+        self, environment: BaseEnvironment, stage: str, state: str
+    ) -> None:
+        """Edit in place as the agent to preserve symlinks and bind mounts."""
+        disabled = self.options.disable_web_search
+        path = self._HOOKS_PATH
+        if state == "unreadable":
+            if disabled:
+                raise RuntimeError(
+                    "Cannot read ~/.gemini/config/hooks.json to add the agy web-tool "
+                    "deny hook; leaving it unchanged"
+                )
+            return
+        hooks: dict[str, Any] | None = {}
+        if state == "file":
+            with tempfile.TemporaryDirectory() as tmp:
+                current = Path(tmp) / "current"
+                try:
+                    await environment.download_file(f"{stage}/current", current)
+                    content = current.read_bytes()
+                except Exception:
+                    raise RuntimeError("Cannot download agy hooks.json") from None
+            try:
+                parsed = json.loads(content)
+            except (ValueError, RecursionError):
+                parsed = None
+            hooks = parsed if isinstance(parsed, dict) else None
+
+        before_write = ""
+        if not disabled:
+            if hooks is None or self._WEB_TOOLS_HOOK_NAME not in hooks:
+                return
+            del hooks[self._WEB_TOOLS_HOOK_NAME]
+            if not hooks:
+                before_write = f"[ ! -L {path} ] && rm -f {path} 2>/dev/null || "
+        else:
+            if hooks is None:
+                self.logger.warning(
+                    "Replacing unparseable ~/.gemini/config/hooks.json to disable agy "
+                    "web tools; the original is kept as hooks.json.harbor-invalid"
+                )
+                before_write = (
+                    f'cp {path} "$HOME/.gemini/config/hooks.json.harbor-invalid" && '
+                )
+                hooks = {}
+            hooks[self._WEB_TOOLS_HOOK_NAME] = self._web_tools_hook_entry()
+            script = shlex.quote(self._WEB_TOOLS_HOOK_SCRIPT)
+            script_dir = shlex.quote(
+                str(PurePosixPath(self._WEB_TOOLS_HOOK_SCRIPT).parent)
+            )
+            await self.exec_as_root(
+                environment,
+                command=(
+                    f"mkdir -p {script_dir} && chown 0:0 {script_dir} && "
+                    f"chmod 755 {script_dir} && "
+                    f"printf %s {shlex.quote(self._web_tools_hook_script())} > {script} && "
+                    f"chown 0:0 {script} && chmod 755 {script}"
+                ),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            updated = Path(tmp) / "updated"
+            updated.write_text(json.dumps(hooks, indent=2))
+            updated.chmod(0o644)
+            try:
+                await environment.upload_file(updated, f"{stage}/updated")
+            except Exception:
+                raise RuntimeError("Cannot upload agy hooks.json") from None
+        await self.exec_as_agent(
+            environment,
+            command=before_write + f"cat < {stage}/updated > {path}",
+        )
+
     def _forwarded_cli_env(self) -> dict[str, str]:
         """Collect non-empty ``AGY_CLI_*`` variables across env sources in precedence order."""
         forwarded: dict[str, str] = {}
@@ -1656,6 +1813,7 @@ class AntigravityCli(BaseInstalledAgent):
         skills_command = self._build_register_skills_command()
         if skills_command:
             await self.exec_as_agent(environment, command=skills_command)
+        await self._apply_web_tools_policy(environment)
 
         # Settings first: `agy models` below needs the auth opt-in
         # (modelProvider + key) already on disk to fetch the listing.

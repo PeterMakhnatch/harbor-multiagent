@@ -150,6 +150,13 @@ Sandbox network restrictions apply independently. Enabling web tools does not
 allow blocked sandbox connections; provider-hosted searches may run outside the
 sandbox. Arbitrary MCP tools are not covered by this option.
 
+For `antigravity-cli`, agy's provider-hosted web tools can run even when sandbox
+egress is blocked. Harbor uses the PreToolUse deny hook proposed in
+[harbor-framework/harbor#4569](https://github.com/harbor-framework/harbor/pull/4569),
+preserving other hooks in
+`~/.gemini/config/hooks.json`. The script is root-owned, but the agent can edit
+its own hook configuration. Treat this as a guard, not a security boundary.
+
 ## Why phases?
 
 Often, task authors want to enforce different network policies for the agent (or verifier), but do not want those policies enforced when setting up an agent in the environment. For example, you may want to be able to install Claude Code into the environment but then turn off all network access except for Anthropic's API during the rollout.

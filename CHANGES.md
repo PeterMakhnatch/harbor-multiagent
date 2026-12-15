@@ -14,6 +14,32 @@ of agents without duplicating the task. Only filled seats run and appear in
 the task must put an optional service in a matching Compose profile to keep
 its container from starting when the seat is empty.
 
+## Network policies for seats
+
+Upstream `Trial` infers destinations for one agent and its optional simulated
+user. `SeatsTrial` supplies all filled seats to the same planner so concurrent
+installed agents can reach their inference endpoints. On Sail, one egress policy
+covers the VM: every service can reach the union of allowed hosts during play.
+Harbor waits for all seat cleanups before restoring the baseline, even on
+cancellation. On Sail, Harbor checks that the seat's other exec cgroups are
+empty after sweeping processes. A child that forks during the scan and is
+reparented keeps its cgroup populated, so Harbor scans again. If cleanup
+fails, the play policy stays in effect through teardown. Other providers still
+require `public` for seat tasks.
+
+Sail's allowlist can present certificates signed by a CA trusted by the VM
+but missing from service images. For Compose projects with an allowlist, Harbor
+mounts the VM's CA bundle read-only when the Sailbox CA is present and sets
+`SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` unless already set in Compose.
+TLS verification stays enabled.
+
+Native web tools follow the agent phase separately for each participant.
+Provider-hosted tools can still run when sandbox egress is restricted. The
+`antigravity-cli` integration uses the deny hook proposed in
+[harbor-framework/harbor#4569](https://github.com/harbor-framework/harbor/pull/4569)
+and preserves symlinks when removing the last hook. The agent can edit its hook
+configuration, so this is a guard against accidental use, not a security boundary.
+
 ## Harbor files touched
 
 | File | Why |
