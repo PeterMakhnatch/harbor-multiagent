@@ -436,6 +436,13 @@ class RegradeTrial(Trial):
                 f"Source trial '{source_dir.name}' has no readable result.json; "
                 "nothing to regrade."
             )
+        source = self.config.source_trial
+        expected_id = source.trial_id if source is not None else None
+        if expected_id is not None and expected_id != self._source_result.id:
+            raise RegradeError(
+                f"Source trial ID mismatch: expected {expected_id} but "
+                f"'{source_dir.name}/result.json' records {self._source_result.id}."
+            )
         if self.config.verifier.disable:
             raise RegradeError("Regrade with verification disabled does nothing.")
         task_error = check_task_regradable(self.task.task_dir)
