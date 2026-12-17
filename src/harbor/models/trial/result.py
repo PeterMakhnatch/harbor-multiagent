@@ -179,6 +179,23 @@ class TrialResult(BaseModel):
         The cost is None when a seat that ran a model has no cost: the total
         is unknown, not the other seats' sum.
         """
+        n_input, n_cache, n_output, cost = self.compute_reported_usage()
+        if self.has_unpriced_model_seat():
+            cost = None
+        return n_input, n_cache, n_output, cost
+
+    def has_unpriced_model_seat(self) -> bool:
+        return any(
+            seat.agent_result is not None
+            and seat.agent_result.cost_usd is None
+            and seat.agent_info is not None
+            and seat.agent_info.model_info is not None
+            for seat in self.seat_results or []
+        )
+
+    def compute_reported_usage(
+        self,
+    ) -> tuple[int | None, int | None, int | None, float | None]:
         if self.agent_result is not None:
             contexts = [self.agent_result]
         elif self.step_results or self.seat_results:
@@ -206,13 +223,5 @@ class TrialResult(BaseModel):
                 n_output = (n_output or 0) + ctx.n_output_tokens
             if ctx.cost_usd is not None:
                 cost = (cost or 0.0) + ctx.cost_usd
-        if any(
-            seat.agent_result is not None
-            and seat.agent_result.cost_usd is None
-            and seat.agent_info is not None
-            and seat.agent_info.model_info is not None
-            for seat in self.seat_results or []
-        ):
-            cost = None
 
         return n_input, n_cache, n_output, cost
