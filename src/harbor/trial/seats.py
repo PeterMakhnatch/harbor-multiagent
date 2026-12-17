@@ -125,6 +125,14 @@ class SeatsTrial(SingleStepTrial):
     ):
         if _task is not None:
             check_launch(config, _task)
+            seats_dir = config.trials_dir / config.trial_name / "seats"
+            try:
+                seats_dir.mkdir(parents=True)
+            except FileExistsError as exc:
+                raise FileExistsError(
+                    f"Seat output path {seats_dir} already exists. Choose a new trial "
+                    "name or trials directory to avoid reusing prior evidence."
+                ) from exc
         super().__init__(
             config,
             _task=_task,
