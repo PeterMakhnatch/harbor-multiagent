@@ -256,6 +256,44 @@ async def test_only_filled_optional_seats_run(
     } == {f"{s}:/logs/agent/." for s in expected}
 
 
+async def test_omitted_seat_cannot_supply_evidence_from_an_earlier_trial(
+    tmp_path: Path,
+):
+    task = _task_dir(tmp_path, agents={"maya": "", "opt": "optional = true"})
+    first = await _seats_trial(
+        _config(task, _participant("maya"), _participant("opt"), trial_name="compare")
+    )
+    receipt = first.paths.trial_dir / "seats/opt/agent/receipt.txt"
+    receipt.write_text("previous contribution")
+    result = await first.run()
+    assert result.exception_info is None
+    lock = first.paths.lock_path.read_bytes()
+
+    with pytest.raises(FileExistsError, match="seats.*new trial name"):
+        await Trial.create(_config(task, _participant("maya"), trial_name="compare"))
+
+    assert first.paths.lock_path.read_bytes() == lock
+    assert receipt.read_text() == "previous contribution"
+
+    fresh = await _seats_trial(
+        _config(task, _participant("maya"), trial_name="compare-solo")
+    )
+    assert list(_seat_results(await fresh.run())) == ["maya"]
+    assert not (fresh.paths.trial_dir / "seats/opt").exists()
+
+
+async def test_seat_output_is_reserved_even_before_the_first_log(tmp_path: Path):
+    task = _task_dir(tmp_path, agents={"maya": ""})
+    config = _config(task, _participant("maya"))
+    trial_dir = config.trials_dir / config.trial_name
+    (trial_dir / "seats").mkdir(parents=True)
+
+    with pytest.raises(FileExistsError, match="seats.*new trial name"):
+        await Trial.create(config)
+
+    assert not (trial_dir / "lock.json").exists()
+
+
 @pytest.mark.parametrize("participants", [[], ["support"], ["unknown"]])
 async def test_launch_requires_a_filled_seat_under_test(tmp_path: Path, participants):
     task = _task_dir(
