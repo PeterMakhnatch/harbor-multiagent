@@ -111,6 +111,11 @@ async def _seat_tasks() -> AsyncIterator[asyncio.TaskGroup]:
         current = asyncio.current_task()
         if current is not None and current.cancelling():
             raise asyncio.CancelledError
+        # TaskGroup lists errors during sibling teardown before the error
+        # raised by the group body that initiated that teardown.
+        for error in errors.exceptions:
+            if isinstance(error, SeatPhaseCancelledError):
+                raise error
         raise errors.exceptions[0]
 
 

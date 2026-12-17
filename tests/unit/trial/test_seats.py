@@ -829,7 +829,10 @@ async def test_cancelled_seat_phase_cannot_produce_a_valid_reward(
     assert ("stop",) in EVENTS
 
 
-async def test_self_cancelled_setup_does_not_wait_for_a_blocked_partner(tmp_path: Path):
+@pytest.mark.parametrize("teardown_fails", [False, True])
+async def test_self_cancelled_setup_stops_a_blocked_partner(
+    tmp_path: Path, teardown_fails: bool
+):
     trial = await _seats_trial(
         _config(
             _task_dir(tmp_path, agents={"maya": "", "raj": ""}),
@@ -844,6 +847,10 @@ async def test_self_cancelled_setup_does_not_wait_for_a_blocked_partner(tmp_path
         blocked.set()
         try:
             await asyncio.Event().wait()
+        except asyncio.CancelledError as exc:
+            if teardown_fails:
+                raise RuntimeError("teardown failed") from exc
+            raise
         finally:
             stopped.set()
 
@@ -861,7 +868,13 @@ async def test_self_cancelled_setup_does_not_wait_for_a_blocked_partner(tmp_path
     assert stopped.is_set()
     assert result.exception_info is not None
     assert result.exception_info.exception_type == "SeatPhaseCancelledError"
-    assert _seat_results(result)["maya"].exception_info is None
+    assert "raj" in result.exception_info.exception_message
+    partner_error = _seat_results(result)["maya"].exception_info
+    if teardown_fails:
+        assert partner_error is not None
+        assert partner_error.exception_message == "teardown failed"
+    else:
+        assert partner_error is None
     assert not _verified(trial)
 
 
