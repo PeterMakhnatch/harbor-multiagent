@@ -36,6 +36,7 @@ from harbor.models.trial.config import (
 from harbor.models.trial.result import TrialResult
 from harbor.models.verifier.result import VerifierResult
 from harbor.trial.seats import SeatsTrial
+from harbor.trial.seats_regrade import SeatsRegradeTrial
 from harbor.trial.single_step import SingleStepTrial
 from harbor.trial.trial import Trial
 
@@ -280,17 +281,34 @@ async def test_seat_trajectory_sync_wraps_play_and_finishes_before_collection(
         assert index("sync-stop", seat.name) < index(*download)
 
 
-async def test_regrade_refuses_seat_tasks(tmp_path: Path):
+async def test_seat_regrade_refuses_missing_record_before_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     config = _config(
         _task_dir(tmp_path),
         _participant("maya"),
         _participant("raj"),
         _participant("lee"),
-        source_trial=SourceTrialConfig(action="regrade", type="local", path=tmp_path),
+        source_trial=SourceTrialConfig(
+            action="regrade", type="local", path=tmp_path / "missing"
+        ),
     )
 
-    with pytest.raises(ValueError, match="Regrade does not support seat tasks"):
-        await Trial.create(config)
+    trial_id = uuid4()
+    trial = await Trial.create(config, trial_id=trial_id)
+    assert isinstance(trial, SeatsRegradeTrial)
+    assert trial.id == trial_id
+    start, verify = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(trial.agent_environment, "start", start)
+    monkeypatch.setattr(trial, "_run_separate_verifier", verify)
+    result = await trial.run()
+
+    assert result.exception_info is not None
+    assert result.exception_info.exception_type == "RegradeError"
+    assert "no readable result.json" in result.exception_info.exception_message
+    assert result.verifier_result is None
+    start.assert_not_awaited()
+    verify.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

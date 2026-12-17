@@ -487,8 +487,6 @@ class Trial(ABC):
                 "agent, not participants."
             )
         if config.source_trial is not None:
-            if task.config.agents:
-                raise ValueError(f"Regrade does not support seat tasks ({task.name}).")
             # TODO: one example could be harbor analyze
             if config.source_trial.action != "regrade":
                 raise NotImplementedError(
@@ -496,8 +494,7 @@ class Trial(ABC):
                     "is not implemented."
                 )
             from harbor.trial.regrade import (
-                MultiStepRegradeTrial,
-                RegradeTrial,
+                regrade_trial_class,
                 resolve_source_trial_dir,
             )
 
@@ -506,10 +503,7 @@ class Trial(ABC):
                 source_trial_id=config.source_trial.trial_id,
                 trials_dir=config.trials_dir,
             )
-            regrade_trial_cls = (
-                MultiStepRegradeTrial if task.has_steps else RegradeTrial
-            )
-            return regrade_trial_cls(
+            return regrade_trial_class(task, source_trial_dir)(
                 config,
                 _task=task,
                 _task_download_result=task_download_result,

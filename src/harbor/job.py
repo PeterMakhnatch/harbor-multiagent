@@ -609,15 +609,12 @@ class Job:
                 # runtime).
                 # The validated result embeds the original run config even
                 # when its separate config.json is unreadable.
-                source_agent = trial_result.config.agent
-                source_artifacts = trial_result.config.artifacts
                 try:
                     source_trial_config = TrialConfig.model_validate_json(
                         trial_paths.config_path.read_text()
                     )
-                    source_agent = source_trial_config.agent
-                    source_artifacts = source_trial_config.artifacts
                 except (OSError, UnicodeError, ValidationError) as e:
+                    source_trial_config = trial_result.config
                     logger.warning(
                         "Could not parse source trial config at %s (%s); "
                         "using the agent config and artifacts recorded in "
@@ -639,11 +636,12 @@ class Job:
                         environment_build_timeout_multiplier=(
                             self.config.environment_build_timeout_multiplier
                         ),
-                        agent=source_agent,
+                        agent=source_trial_config.agent,
+                        participants=source_trial_config.participants,
                         environment=self.config.environment,
                         verifier=self.config.verifier,
                         override_error_policy=self.config.override_error_policy,
-                        artifacts=source_artifacts,
+                        artifacts=source_trial_config.artifacts,
                         job_id=self._id,
                         # Trials from a hub job are hub trials: record only
                         # their hub UUID; the downloaded bytes are seeded
