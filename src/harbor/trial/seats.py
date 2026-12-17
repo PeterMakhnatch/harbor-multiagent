@@ -43,6 +43,7 @@ from harbor.trial.network_policy import resolve_trial_network_plan
 from harbor.trial.single_step import SingleStepTrial
 from harbor.trial.sync_trajectory import sync_trajectory
 from harbor.utils.env import resolve_env_vars
+from harbor.utils.scripts import quote_shell_arg
 from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
 
 
@@ -348,12 +349,30 @@ class SeatsTrial(SingleStepTrial):
         self._record_seat_errors()
         await self._collect_artifacts()
         if not self.config.verifier.disable:
-            await self.agent_environment.upload_dir(
-                self.paths.trial_dir / "seats",
-                (self.agent_env_paths.logs_dir / "seats").as_posix(),
-            )
+            await self._upload_seat_logs()
         await self._run_verifier()
         await self._stop_agent_environment()
+
+    async def _upload_seat_logs(self) -> None:
+        target = self.agent_env_paths.logs_dir / "seats"
+        path = quote_shell_arg(target, self.agent_environment.os)
+        parent = quote_shell_arg(target.parent, self.agent_environment.os)
+        check = await self.agent_environment.exec(
+            f"test ! -L {path} && "
+            f"if test -e {path}; then "
+            f"test -d {path} && "
+            f"entry=$(find {path} -mindepth 1 -maxdepth 1 -print -quit) && "
+            'test -z "$entry"; '
+            f"else test -x {parent}; fi"
+        )
+        if check.return_code != 0:
+            raise RuntimeError(
+                f"Cannot confirm a fresh seat log destination at {target}. "
+                "Provide an empty directory or omit it before grading."
+            )
+        await self.agent_environment.upload_dir(
+            self.paths.trial_dir / "seats", target.as_posix()
+        )
 
     @override
     async def _recover_outputs(self) -> None:
