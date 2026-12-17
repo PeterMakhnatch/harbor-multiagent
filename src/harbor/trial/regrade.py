@@ -930,10 +930,7 @@ def regrade_trial_class(task: Task, source_trial_dir: Path) -> type[RegradeTrial
 async def create_regrade_trial(
     config: TrialConfig, *, trial_id: UUID | None = None
 ) -> RegradeTrial:
-    """Load the task, resolve the source and build the matching regrade trial.
-
-    ``Trial.create`` refuses seat tasks; this also builds seat regrades.
-    """
+    """Load the task, resolve the source and build the matching regrade trial."""
     source = config.source_trial
     if source is None or source.action != "regrade":
         raise ValueError("create_regrade_trial requires a regrade source_trial.")

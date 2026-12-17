@@ -6,14 +6,16 @@ from pathlib import Path, PurePosixPath
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from typer.testing import CliRunner
 
-from harbor.cli.trials import regrade
+from harbor.cli.trials import regrade, trials_app
 from harbor.job import Job
 from harbor.models.job.config import JobConfig, SourceJobConfig
 from harbor.models.trial.config import AgentConfig, ArtifactConfig, TaskConfig
 from harbor.models.trial.paths import TrialPaths
 from harbor.models.trial.result import TrialResult
 from harbor.models.verifier.result import VerifierResult
+from harbor.trial.seats_regrade import SeatsRegradeTrial
 from harbor.trial.trial import Trial
 from tests.unit.artifact_uploads import record_uploads
 from tests.unit.test_regrade import (
@@ -22,6 +24,12 @@ from tests.unit.test_regrade import (
     _stock_mock_env,
     _write_multi_step_source_trial,
     _write_source_trial,
+)
+from tests.unit.trial.test_seats_regrade import (
+    _participants,
+    _source_trial,
+    _task_dir,
+    _tree,
 )
 
 pytestmark = pytest.mark.unit
@@ -208,3 +216,72 @@ def test_missing_config_still_requires_valid_trial_result(
                     )
                 )
         create.assert_not_called()
+
+
+@pytest.mark.parametrize("entrypoint", ["trial", "job"])
+@pytest.mark.parametrize("missing_config", [False, True])
+def test_regrade_dispatch_preserves_recorded_participants(
+    tmp_path: Path, entrypoint: str, missing_config: bool
+):
+    task = _task_dir(tmp_path)
+    source_job = tmp_path / "source-job"
+    source = _source_trial(source_job, task)
+    if missing_config:
+        (source / "config.json").unlink()
+    before = _tree(source)
+    agent = _stock_mock_env()
+    output = tmp_path / "regraded"
+    with (
+        patch(
+            "harbor.trial.trial.EnvironmentFactory.create_environment_from_config",
+            return_value=agent,
+        ),
+        patch.object(
+            SeatsRegradeTrial,
+            "_run_separate_verifier",
+            return_value=VerifierResult(rewards={"maya": 1}),
+        ) as verify,
+    ):
+        if entrypoint == "trial":
+            invocation = CliRunner().invoke(
+                trials_app,
+                [
+                    "regrade",
+                    str(source),
+                    "-p",
+                    str(task),
+                    "--trials-dir",
+                    str(output),
+                    "--trial-name",
+                    "replay",
+                ],
+            )
+            assert invocation.exit_code == 0, invocation.exception
+            paths = TrialPaths(trial_dir=output / "replay")
+        else:
+            job = asyncio.run(
+                Job.create(
+                    JobConfig(
+                        source_jobs=[
+                            SourceJobConfig(
+                                action="regrade", type="local", path=source_job
+                            )
+                        ],
+                        tasks=[TaskConfig(path=task)],
+                        jobs_dir=output,
+                    )
+                )
+            )
+            (config,) = job._trial_configs
+            trial = asyncio.run(Trial.create(config))
+            asyncio.run(trial.run())
+            paths = trial.paths
+
+    verify.assert_awaited_once()
+    agent.start.assert_not_awaited()
+    result = TrialResult.model_validate_json(paths.result_path.read_text())
+    assert result.exception_info is None
+    assert result.config.participants == _participants()
+    assert [seat.seat for seat in result.seat_results or []] == ["maya", "raj"]
+    assert _tree(paths.trial_dir / "seats") == _tree(source / "seats")
+    assert _tree(source) == before

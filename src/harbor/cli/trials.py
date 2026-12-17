@@ -1283,7 +1283,8 @@ def regrade(
     trial's agent logs and artifacts, then runs the given task's verifier
     against them in a separate verifier environment. Multi-step tasks are
     supported when every step uses a separate verifier and the source contains
-    the same completed step sequence.
+    the same completed step sequence. Seat tasks require recorded seat logs
+    and results, matching seats, and a separate verifier with its own image.
     """
     from uuid import UUID
 
@@ -1445,15 +1446,12 @@ def regrade(
     # trial's real inputs (the agent itself is never re-run).
     # result.json was validated above and embeds the original run config.
     # Losing config.json must not silently remove verifier inputs or identity.
-    source_agent = source_result.config.agent
-    source_artifacts = source_result.config.artifacts
     try:
         source_config = TrialConfig.model_validate_json(
             source_paths.config_path.read_text()
         )
-        source_agent = source_config.agent
-        source_artifacts = source_config.artifacts
     except Exception:
+        source_config = source_result.config
         console.print(
             "[yellow]Warning:[/yellow] could not parse the source trial's "
             "config.json; using the agent config and artifacts recorded in "
@@ -1464,10 +1462,11 @@ def regrade(
         task=TaskConfig(path=new_task_dir, source=source_result.source),
         trial_name=trial_name or "",
         trials_dir=trials_dir,
-        agent=source_agent,
+        agent=source_config.agent,
+        participants=source_config.participants,
         environment=environment_config,
         verifier=verifier_config,
-        artifacts=source_artifacts,
+        artifacts=source_config.artifacts,
         source_trial=(
             SourceTrialConfig(action="regrade", type="hub", trial_id=source_trial_id)
             if source_trial_id is not None
