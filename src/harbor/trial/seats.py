@@ -13,7 +13,7 @@ container still up.
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any, override
 from uuid import UUID
@@ -33,7 +33,11 @@ from harbor.models.trial.config import AgentConfig, Participant, TrialConfig
 from harbor.models.trial.paths import TrialPaths
 from harbor.models.trial.result import ExceptionInfo, SeatResult, TimingInfo
 from harbor.tasks.client import TaskDownloadResult
-from harbor.trial.errors import AgentSetupTimeoutError, AgentTimeoutError
+from harbor.trial.errors import (
+    AgentSetupTimeoutError,
+    AgentTimeoutError,
+    SeatPhaseCancelledError,
+)
 from harbor.trial.hooks import TrialEvent
 from harbor.trial.network_policy import resolve_trial_network_plan
 from harbor.trial.single_step import SingleStepTrial
@@ -249,15 +253,35 @@ class SeatsTrial(SingleStepTrial):
             await self.agent_environment.wait_for_services(
                 [seat.name for seat in self.seats]
             )
-            async with _seat_tasks() as group:
-                for seat in self.seats:
-                    group.create_task(self._setup_seat(seat))
+            await self._run_seat_phase("setup", self._setup_seat)
         finally:
             setup.finished_at = self._now()
             self._write_stream_handle()
         for seat in self.seats:
             seat.result.agent_info = seat.agent.to_agent_info()
         self.result.agent_info = self.agent.to_agent_info()
+
+    async def _run_seat_phase(
+        self, phase: str, operation: Callable[[Seat], Coroutine[Any, Any, None]]
+    ) -> None:
+        async with _seat_tasks() as group:
+            workers = {group.create_task(operation(seat)): seat for seat in self.seats}
+            # Wait in the group body. On Python 3.12 an error first observed in
+            # TaskGroup.__aexit__ can leave an internal cancellation on the job.
+            finished: asyncio.Queue[asyncio.Task[None]] = asyncio.Queue(len(workers))
+            for worker in workers:
+                worker.add_done_callback(finished.put_nowait)
+            for _ in workers:
+                worker = await finished.get()
+                if not worker.cancelled():
+                    continue
+                seat = workers[worker]
+                error = SeatPhaseCancelledError(
+                    f"Seat {seat.name!r}: {phase} was cancelled"
+                )
+                if seat.result.exception_info is None:
+                    seat.result.exception_info = self._exception_info(error)
+                raise error
 
     async def _setup_seat(self, seat: Seat) -> None:
         """Mirrors Trial._setup_agent for one seat, recording a failure on the
@@ -328,7 +352,10 @@ class SeatsTrial(SingleStepTrial):
 
     @override
     async def _recover_outputs(self) -> None:
-        await self._collect_seats()
+        try:
+            await self._collect_seats()
+        except SeatPhaseCancelledError as exc:
+            self.logger.warning("Incomplete seat logs during recovery: %s", exc)
         await self._collect_artifacts(stop_main_before_sidecars=False)
         await self._stop_agent_environment()
 
@@ -394,9 +421,7 @@ class SeatsTrial(SingleStepTrial):
         """Mirrors Trial._sync_agent_output for every seat, under test or not."""
         if self._are_agent_logs_downloaded:
             return
-        async with _seat_tasks() as group:
-            for seat in self.seats:
-                group.create_task(self._collect_seat(seat))
+        await self._run_seat_phase("collection", self._collect_seat)
         self._are_agent_logs_downloaded = True
 
     async def _collect_seat(self, seat: Seat) -> None:
