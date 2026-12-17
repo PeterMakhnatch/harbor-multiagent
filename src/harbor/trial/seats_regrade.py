@@ -13,14 +13,18 @@ import shutil
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import override
+from uuid import UUID
 
 from harbor.environments.base import BaseEnvironment
+from harbor.models.task.task import Task
 from harbor.models.task.verifier_mode import (
     VerifierEnvironmentDefinition,
     resolve_verifier_environment_definition,
 )
+from harbor.models.trial.config import TrialConfig
 from harbor.models.trial.paths import EnvironmentPaths
 from harbor.models.trial.result import SeatResult
+from harbor.tasks.client import TaskDownloadResult
 from harbor.trial.network_policy import TrialNetworkPlan
 from harbor.trial.regrade import RegradeError, RegradeTrial
 from harbor.utils.path_safety import validate_directory_copy, validate_output_path
@@ -36,6 +40,33 @@ class SeatsRegradeTrial(RegradeTrial):
     copied and uploaded to the verifier, and their results are carried over so
     the fresh rewards stay attributable to each seat's agent.
     """
+
+    def __init__(
+        self,
+        config: TrialConfig,
+        *,
+        _task: Task | None = None,
+        _task_download_result: TaskDownloadResult,
+        _trial_id: UUID | None = None,
+        _source_trial_dir: Path | None = None,
+    ):
+        # Trial.__init__ writes lock.json, so claim the destination first.
+        if _task is not None:
+            destination = config.trials_dir / config.trial_name
+            try:
+                destination.mkdir(parents=True)
+            except FileExistsError as exc:
+                raise RegradeError(
+                    f"Seat regrade destination '{destination}' already exists. "
+                    "Choose a new trial name or trials directory to preserve prior evidence."
+                ) from exc
+        super().__init__(
+            config,
+            _task=_task,
+            _task_download_result=_task_download_result,
+            _trial_id=_trial_id,
+            _source_trial_dir=_source_trial_dir,
+        )
 
     @property
     def _source_seats_dir(self) -> Path:
@@ -159,7 +190,12 @@ class SeatsRegradeTrial(RegradeTrial):
                 f"'{self._source_paths.trial_dir.name}': {exc}"
             ) from exc
         super()._seed_from_source()
-        shutil.copytree(source, target, symlinks=False, dirs_exist_ok=True)
+        try:
+            shutil.copytree(source, target, symlinks=False)
+        except FileExistsError as exc:
+            raise RegradeError(
+                f"Cannot restore seats into '{target}': the destination already exists."
+            ) from exc
 
     @override
     @contextlib.asynccontextmanager

@@ -37,6 +37,7 @@ from harbor.models.trial.result import (
 from harbor.models.verifier.result import VerifierResult
 from harbor.trial.regrade import (
     MultiStepRegradeTrial,
+    RegradeError,
     RegradeTrial,
     create_regrade_trial,
     is_seats_source_trial,
@@ -96,10 +97,10 @@ def _source_trial(root: Path, task_dir: Path) -> Path:
     for seat in SEATS:
         agent_dir = trial_dir / "seats" / seat / "agent"
         agent_dir.mkdir(parents=True)
-        (agent_dir / "log.txt").write_text(f"{seat} log\n")
+        (agent_dir / "log.txt").write_bytes(f"{seat} log\n".encode())
     convention = paths.artifacts_dir / "logs" / "artifacts"
     convention.mkdir(parents=True)
-    (convention / "board.json").write_text('{"winner": "maya"}\n')
+    (convention / "board.json").write_bytes(b'{"winner": "maya"}\n')
     paths.artifacts_manifest_path.write_text(json.dumps([CONVENTION_ENTRY]))
     config = TrialConfig(
         task=TaskConfig(path=task_dir),
@@ -218,6 +219,52 @@ async def _assert_refused(trial: RegradeTrial, envs, source_dir: Path, match: st
     envs.verifier.start.assert_not_awaited()
     envs.verifier.upload_dir.assert_not_awaited()
     assert _tree(source_dir) == recorded
+
+
+@pytest.mark.parametrize("with_seats", [False, True])
+async def test_existing_regrade_is_untouched_before_lock_write(
+    tmp_path: Path, envs, with_seats: bool
+):
+    task_dir = _task_dir(tmp_path)
+    source_dir = _source_trial(tmp_path, task_dir)
+    destination = tmp_path / "regraded/regrade-trial"
+    destination.mkdir(parents=True)
+    (destination / "lock.json").write_text("previous lock")
+    if with_seats:
+        receipt = destination / "seats/maya/agent/other-trial.txt"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text("absent from source")
+    previous = _tree(destination)
+    recorded = _tree(source_dir)
+
+    with pytest.raises(RegradeError, match="new trial name"):
+        await _regrade_trial(source_dir, task_dir, tmp_path)
+
+    assert _tree(destination) == previous
+    assert _tree(source_dir) == recorded
+    envs.verifier.start.assert_not_awaited()
+    envs.verifier.upload_dir.assert_not_awaited()
+
+
+async def test_seats_appearing_after_creation_are_never_merged(tmp_path: Path, envs):
+    task_dir = _task_dir(tmp_path)
+    source_dir = _source_trial(tmp_path, task_dir)
+    trial = await _regrade_trial(source_dir, task_dir, tmp_path)
+    seats = trial.paths.trial_dir / "seats"
+    receipt = seats / "maya/agent/other-trial.txt"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text("absent from source")
+    previous = _tree(seats)
+    trial.paths.reward_json_path.write_text('{"maya": 1, "raj": 0}')
+
+    result = await trial.run()
+
+    assert result.exception_info is not None
+    assert result.exception_info.exception_type == "RegradeError"
+    assert result.verifier_result is None
+    assert _tree(seats) == previous
+    envs.verifier.start.assert_not_awaited()
+    envs.verifier.upload_dir.assert_not_awaited()
 
 
 async def test_regrades_recorded_seats_in_a_fresh_verifier(tmp_path: Path, envs):
@@ -339,7 +386,9 @@ async def test_missing_declared_artifacts_are_refused(tmp_path: Path, envs):
 
 
 def _link_seat_log_outside(source_dir: Path) -> None:
-    (source_dir / "seats/maya/agent/leak.txt").symlink_to("../../../../host.txt")
+    target = source_dir.parent / "host.txt"
+    assert target.is_file()
+    (source_dir / "seats/maya/agent/leak.txt").symlink_to(target)
 
 
 def _link_seat_dir_outside(source_dir: Path) -> None:
