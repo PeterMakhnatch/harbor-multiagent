@@ -450,3 +450,79 @@ def test_dispatch_keeps_single_and_multi_step_regrades(tmp_path: Path):
     assert regrade_trial_class(steps_task, plain_source) is MultiStepRegradeTrial
     assert regrade_trial_class(seat_task, plain_source) is SeatsRegradeTrial
     assert regrade_trial_class(plain_task, seat_source) is SeatsRegradeTrial
+
+
+@pytest.mark.parametrize(
+    ("recorded", "optional", "leftover", "error"),
+    [
+        (("maya",), {"raj"}, None, None),
+        (("maya",), set(), None, "Seat mismatch"),
+        ((), {"maya", "raj"}, None, "Seat mismatch"),
+        (("maya", "maya"), {"raj"}, None, "Seat mismatch"),
+        (("maya",), {"raj"}, "raj", "unrecorded seat directories.*raj"),
+        (("maya", "raj"), set(), "former", "unrecorded seat directories.*former"),
+    ],
+)
+async def test_regrade_uses_the_recorded_roster(
+    tmp_path: Path,
+    envs,
+    recorded: tuple[str, ...],
+    optional: set[str],
+    leftover: str | None,
+    error: str | None,
+):
+    task = _task_dir(tmp_path)
+    source = _source_trial(tmp_path, task)
+    result = TrialResult.model_validate_json((source / "result.json").read_text())
+    seats = {seat.seat: seat for seat in result.seat_results or []}
+    result.seat_results = [seats[name] for name in recorded]
+    result.config.participants = [p for p in _participants() if p.seat in recorded]
+    (source / "result.json").write_text(result.model_dump_json())
+    (source / "config.json").write_text(
+        result.config.model_dump_json(exclude={"agent"})
+    )
+    for name in seats.keys() - set(recorded):
+        shutil.rmtree(source / "seats" / name)
+    if leftover:
+        extra = source / "seats" / leftover / "agent"
+        extra.mkdir(parents=True)
+        (extra / "log.txt").write_text("Another run")
+    (source / "seats" / "metadata.json").write_text("{}")
+    trial = await create_regrade_trial(
+        TrialConfig(
+            task=TaskConfig(path=task),
+            trials_dir=tmp_path / "regraded",
+            participants=result.config.participants,
+            source_trial=SourceTrialConfig(action="regrade", type="local", path=source),
+        )
+    )
+    for name in optional:
+        seat = trial.task.config.agents[name]
+        trial.task.config.agents[name] = seat.model_copy(update={"optional": True})
+
+    if error:
+        await _assert_refused(trial, envs, source, error)
+        return
+
+    trial.paths.reward_json_path.write_text('{"maya": 1}')
+    replay = await trial.run()
+
+    assert replay.exception_info is None
+    assert [seat.seat for seat in replay.seat_results or []] == list(recorded)
+    assert _tree(trial.paths.trial_dir / "seats") == _tree(source / "seats")
+    envs.agent.start.assert_not_awaited()
+    envs.verifier.start.assert_awaited_once()
+
+
+async def test_explicit_participants_cannot_omit_a_recorded_seat(tmp_path: Path, envs):
+    task = _task_dir(tmp_path)
+    source = _source_trial(tmp_path, task)
+    trial = await create_regrade_trial(
+        TrialConfig(
+            task=TaskConfig(path=task),
+            trials_dir=tmp_path / "regraded",
+            participants=_participants()[:1],
+            source_trial=SourceTrialConfig(action="regrade", type="local", path=source),
+        )
+    )
+    await _assert_refused(trial, envs, source, "Participants do not match")
