@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Literal, Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 from harbor.models.trial.result import TrialResult
 
@@ -25,6 +25,17 @@ class AgentDatasetStats(BaseModel):
     )
 
 
+class PartialJobCost(BaseModel):
+    n_unpriced_trials: int = 0
+    priced_trials_usd: float | None = None
+    reported_in_unpriced_trials_usd: float = 0.0
+
+    @computed_field
+    @property
+    def known_cost_usd(self) -> float:
+        return (self.priced_trials_usd or 0.0) + self.reported_in_unpriced_trials_usd
+
+
 class JobStats(BaseModel):
     n_completed_trials: int = 0
     n_errored_trials: int = 0
@@ -39,6 +50,9 @@ class JobStats(BaseModel):
     n_cache_tokens: int | None = None
     n_output_tokens: int | None = None
     cost_usd: float | None = None
+    partial_cost: PartialJobCost | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -126,6 +140,43 @@ class JobStats(BaseModel):
             self.n_cancelled_trials = n_cancelled_trials
         self.n_retries = n_retries
 
+    def _update_cost(
+        self, trial: TrialResult, reported: float | None, delta: Literal[1, -1]
+    ) -> None:
+        if trial.has_unpriced_model_seat():
+            if self.partial_cost is None:
+                if delta < 0:
+                    return
+                self.partial_cost = PartialJobCost(
+                    priced_trials_usd=self.cost_usd
+                    if self.n_completed_trials > 1
+                    else None
+                )
+                self.cost_usd = None
+            partial = self.partial_cost
+            partial.n_unpriced_trials += delta
+            partial.reported_in_unpriced_trials_usd = max(
+                0.0, partial.reported_in_unpriced_trials_usd + delta * (reported or 0.0)
+            )
+            if not partial.n_unpriced_trials:
+                self.cost_usd = partial.priced_trials_usd
+                self.partial_cost = None
+        elif reported is not None:
+            partial = self.partial_cost
+            previous = partial.priced_trials_usd if partial else self.cost_usd
+            if delta > 0:
+                updated = (previous or 0.0) + reported
+            elif previous is not None:
+                updated = max(0.0, previous - reported)
+            else:
+                return
+            if partial is None:
+                self.cost_usd = updated
+            elif self.n_completed_trials == partial.n_unpriced_trials:
+                partial.priced_trials_usd = None
+            else:
+                partial.priced_trials_usd = updated
+
     def increment(self, trial_result: TrialResult) -> None:
         self.n_completed_trials += 1
 
@@ -163,15 +214,14 @@ class JobStats(BaseModel):
             if "CancelledError" in exception_types:
                 self.n_cancelled_trials += 1
 
-        n_input, n_cache, n_output, cost = trial_result.compute_token_cost_totals()
+        n_input, n_cache, n_output, cost = trial_result.compute_reported_usage()
         if n_input is not None:
             self.n_input_tokens = (self.n_input_tokens or 0) + n_input
         if n_cache is not None:
             self.n_cache_tokens = (self.n_cache_tokens or 0) + n_cache
         if n_output is not None:
             self.n_output_tokens = (self.n_output_tokens or 0) + n_output
-        if cost is not None:
-            self.cost_usd = (self.cost_usd or 0.0) + cost
+        self._update_cost(trial_result, cost, 1)
 
     def remove_trial(self, trial_result: TrialResult) -> None:
         """Remove a trial's contributions from stats."""
@@ -211,15 +261,14 @@ class JobStats(BaseModel):
             if "CancelledError" in exception_types:
                 self.n_cancelled_trials -= 1
 
-        n_input, n_cache, n_output, cost = trial_result.compute_token_cost_totals()
+        n_input, n_cache, n_output, cost = trial_result.compute_reported_usage()
         if n_input is not None and self.n_input_tokens is not None:
             self.n_input_tokens = max(0, self.n_input_tokens - n_input)
         if n_cache is not None and self.n_cache_tokens is not None:
             self.n_cache_tokens = max(0, self.n_cache_tokens - n_cache)
         if n_output is not None and self.n_output_tokens is not None:
             self.n_output_tokens = max(0, self.n_output_tokens - n_output)
-        if cost is not None and self.cost_usd is not None:
-            self.cost_usd = max(0.0, self.cost_usd - cost)
+        self._update_cost(trial_result, cost, -1)
 
     def update_trial(
         self,
