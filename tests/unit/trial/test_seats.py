@@ -94,6 +94,8 @@ class ScriptedAgent(BaseAgent):
         for key, value in self.extra_env.items():
             (self.logs_dir / "log.txt").write_text(f"{key}={value}\n")
         try:
+            if self.fail == "cancel":
+                raise asyncio.CancelledError("agent stopped")
             if self.fail == "exit":
                 raise NonZeroAgentExitCodeError("exit 1")
             if self.fail == "auth":
@@ -503,6 +505,53 @@ async def test_play_ends_when_agents_under_test_end_and_the_rest_are_stopped(
     assert seats["lee"].exception_info is None
     assert seats["maya"].agent_result.cost_usd == 0.5
     assert result.compute_token_cost_totals()[3] == 1.0
+
+
+@pytest.mark.parametrize("drain", [False, True])
+@pytest.mark.parametrize("name", ["maya", "lee"])
+async def test_independent_play_cancellation_is_not_a_successful_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, drain: bool
+):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path, timeout_sec=0.3 if drain and name == "maya" else 30),
+            _participant("maya", fail="cancel" if name == "maya" else ""),
+            _participant("raj", hold=True),
+            _participant("lee", fail="cancel" if name == "lee" else ""),
+        )
+    )
+
+    @contextlib.asynccontextmanager
+    async def delayed_sync(environment, agent, directory):
+        try:
+            yield
+        except asyncio.CancelledError:
+            if environment.service == name:
+                note("draining", name)
+                await asyncio.Event().wait()
+            raise
+
+    if drain:
+        monkeypatch.setattr("harbor.trial.seats.sync_trajectory", delayed_sync)
+    run = asyncio.create_task(trial.run())
+    await asyncio.wait_for(seen("draining" if drain else "stopped", name), timeout=5)
+    assert not run.done()
+    RELEASE["raj"].set()
+    result = await run
+
+    assert ("ended", "raj") in EVENTS
+    assert not _verified(trial)
+    assert not result.reward_valid
+    assert result.verifier_result is None
+    assert result.exception_info is not None
+    assert result.exception_info.exception_type == "SeatPhaseCancelledError"
+    assert result.exception_info.policy.should_retry
+    assert not result.exception_info.policy.should_grade
+    assert (
+        result.exception_info.exception_message == f"Seat {name!r}: play was cancelled"
+    )
+    assert _seat_results(result)[name].exception_info is not None
+    assert _seat_results(result)["raj"].exception_info is None
 
 
 async def test_a_cancelled_trial_stays_cancelled_over_seat_errors(tmp_path: Path):
