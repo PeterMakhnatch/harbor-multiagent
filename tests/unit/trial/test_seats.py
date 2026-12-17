@@ -10,7 +10,7 @@ import json
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -281,7 +281,9 @@ async def test_seat_trajectory_sync_wraps_play_and_finishes_before_collection(
         assert index("sync-stop", seat.name) < index(*download)
 
 
-async def test_seat_regrade_refuses_missing_record_before_start(tmp_path: Path):
+async def test_seat_regrade_refuses_missing_record_before_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     config = _config(
         _task_dir(tmp_path),
         _participant("maya"),
@@ -296,11 +298,10 @@ async def test_seat_regrade_refuses_missing_record_before_start(tmp_path: Path):
     trial = await Trial.create(config, trial_id=trial_id)
     assert isinstance(trial, SeatsRegradeTrial)
     assert trial.id == trial_id
-    with (
-        patch.object(trial.agent_environment, "start") as start,
-        patch.object(trial, "_run_separate_verifier") as verify,
-    ):
-        result = await trial.run()
+    start, verify = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(trial.agent_environment, "start", start)
+    monkeypatch.setattr(trial, "_run_separate_verifier", verify)
+    result = await trial.run()
 
     assert result.exception_info is not None
     assert result.exception_info.exception_type == "RegradeError"
