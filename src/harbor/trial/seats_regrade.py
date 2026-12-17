@@ -98,7 +98,7 @@ class SeatsRegradeTrial(RegradeTrial):
             )
 
     def _validate_recorded_seats(self) -> None:
-        """The record must hold exactly the task's seats, each with its logs."""
+        """Require every mandatory seat and exactly the logs of the recorded roster."""
         source_name = self._source_paths.trial_dir.name
         source = self._source_result
         seat_results = source.seat_results if source is not None else None
@@ -107,21 +107,29 @@ class SeatsRegradeTrial(RegradeTrial):
                 f"Source trial '{source_name}' has no seat_results; it is not a "
                 "recorded multi-agent trial."
             )
-        expected = sorted(self.task.config.agents)
-        recorded = sorted(seat.seat for seat in seat_results)
-        if recorded != expected:
+        agents = self.task.config.agents
+        required = {
+            name
+            for name, seat in agents.items()
+            if not getattr(seat, "optional", False)
+        }
+        recorded = {seat.seat for seat in seat_results}
+        if (
+            not recorded
+            or len(recorded) != len(seat_results)
+            or not required <= recorded <= agents.keys()
+        ):
             raise RegradeError(
                 f"Seat mismatch for source trial '{source_name}': the record "
-                f"contains {recorded} but the provided task declares {expected}. "
-                "Regrade requires the same seats so rewards remain attributable."
+                f"contains {sorted(seat.seat for seat in seat_results)}. "
+                f"Expected a nonempty, unique roster containing all required "
+                f"seats {sorted(required)} and only declared seats {sorted(agents)}."
             )
-        unknown = sorted(
-            {participant.seat for participant in self.config.participants}
-            - set(expected)
-        )
-        if unknown:
+        participants = [p.seat for p in self.config.participants]
+        if participants and sorted(participants) != sorted(recorded):
             raise RegradeError(
-                f"Participants for seats the task does not have: {unknown}."
+                f"Participants do not match the recorded seats in '{source_name}': "
+                f"got {sorted(participants)}, expected {sorted(recorded)}."
             )
         seats_dir = self._source_seats_dir
         if seats_dir.is_symlink() or not seats_dir.is_dir():
@@ -131,13 +139,22 @@ class SeatsRegradeTrial(RegradeTrial):
             )
         missing = [
             seat
-            for seat in expected
+            for seat in sorted(recorded)
             if (seats_dir / seat).is_symlink() or not (seats_dir / seat).is_dir()
         ]
         if missing:
             raise RegradeError(
                 f"Source trial '{source_name}' has no recorded "
                 f"{SEATS_DIRNAME}/<seat> directory for {missing}."
+            )
+        extra = sorted(
+            path.name
+            for path in seats_dir.iterdir()
+            if path.name not in recorded and path.is_dir()
+        )
+        if extra:
+            raise RegradeError(
+                f"Source trial '{source_name}' has unrecorded seat directories: {extra}."
             )
 
     @override
