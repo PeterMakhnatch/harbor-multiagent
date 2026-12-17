@@ -380,7 +380,7 @@ class SeatsTrial(SingleStepTrial):
             under_test = [tasks[seat.name] for seat in self.seats if seat.under_test]
             _, pending = await asyncio.wait(under_test, timeout=timeout_sec)
             for seat in self.seats:
-                if pending and seat.under_test and not tasks[seat.name].done():
+                if seat.result.exception_info is None and tasks[seat.name] in pending:
                     seat.result.exception_info = self._exception_info(
                         AgentTimeoutError(
                             f"Agent execution timed out after {timeout_sec} seconds"
@@ -393,7 +393,15 @@ class SeatsTrial(SingleStepTrial):
                     tasks[seat.name].cancel()
             await asyncio.gather(*tasks.values(), return_exceptions=True)
         for seat in self.seats:
+            if tasks[seat.name].cancelled():
+                self._record_play_cancellation(seat)
             await seat.environment.kill_exec_processes()
+
+    def _record_play_cancellation(self, seat: Seat) -> None:
+        if not seat.stopped and seat.result.exception_info is None:
+            seat.result.exception_info = self._exception_info(
+                SeatPhaseCancelledError("play was cancelled")
+            )
 
     async def _play_seat(self, seat: Seat) -> None:
         """Mirrors Trial._run_agent_phase for one seat, without a timeout of
@@ -409,13 +417,17 @@ class SeatsTrial(SingleStepTrial):
                     async with sync_trajectory(
                         seat.environment, seat.agent, seat.paths.agent_dir
                     ):
-                        await seat.agent.run(
-                            instruction=seat.instruction,
-                            environment=seat.environment,
-                            context=context,
-                        )
+                        try:
+                            await seat.agent.run(
+                                instruction=seat.instruction,
+                                environment=seat.environment,
+                                context=context,
+                            )
+                        except asyncio.CancelledError:
+                            self._record_play_cancellation(seat)
+                            raise
         except Exception as exc:
-            if seat.stopped:
+            if seat.stopped or seat.result.exception_info is not None:
                 seat.logger.warning(f"Seat {seat.name!r} failed while stopping: {exc}")
             else:
                 seat.result.exception_info = self._exception_info(exc)
