@@ -527,6 +527,68 @@ async def test_a_cancelled_trial_stays_cancelled_over_seat_errors(tmp_path: Path
     assert not _verified(trial)
 
 
+@pytest.mark.parametrize(
+    "state", ["absent", "empty", "previous", "hidden", "error", "disabled"]
+)
+async def test_shared_seat_upload_requires_a_fresh_destination(
+    tmp_path: Path, state: str
+):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path, agents={"maya": "", "raj": ""}),
+            _participant("maya"),
+            _participant("raj"),
+            verifier=VerifierConfig(disable=state == "disabled"),
+        )
+    )
+    logs = tmp_path / "main" / "logs"
+    logs.mkdir(parents=True)
+    target = logs / "seats"
+    if state != "absent":
+        target.mkdir()
+    previous = target / (".receipt" if state == "hidden" else "receipt")
+    if state in {"previous", "hidden", "disabled"}:
+        previous.write_text("old")
+    original = trial.agent_environment.exec
+
+    async def execute(command: str, **kwargs: Any) -> ExecResult:
+        if "/logs/seats" not in command:
+            return await original(command, **kwargs)
+        note("probe")
+        if state == "error":
+            return ExecResult(stdout="", return_code=2)
+        check = subprocess.run(
+            ["sh", "-c", command.replace("/logs", "./logs")],
+            cwd=logs.parent,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return ExecResult(stdout=check.stdout, return_code=check.returncode)
+
+    trial.agent_environment.exec = AsyncMock(side_effect=execute)
+    result = await trial.run()
+
+    upload = next((e for e in EVENTS if e[-1] == "main:/logs/seats"), None)
+    if state in {"previous", "hidden", "disabled"}:
+        assert previous.read_text() == "old"
+    if state in {"absent", "empty"}:
+        assert result.exception_info is None
+        assert upload is not None
+        assert index("probe") < index(*upload) < index("verify")
+    else:
+        assert upload is None
+        assert not _verified(trial)
+        if state == "disabled":
+            assert ("probe",) not in EVENTS
+            assert result.exception_info is None
+        else:
+            assert result.exception_info is not None
+            assert "/logs/seats" in result.exception_info.exception_message
+            assert result.verifier_result is None
+            assert not result.reward_valid
+
+
 async def test_every_seat_gets_its_own_instruction(tmp_path: Path):
     trial = await _seats_trial(
         _config(
