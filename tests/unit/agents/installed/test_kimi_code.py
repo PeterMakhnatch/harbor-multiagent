@@ -34,6 +34,7 @@ def successful_environment() -> AsyncMock:
 def test_agent_metadata(agent: KimiCode):
     assert agent.name() == "kimi-code"
     assert agent.capabilities.atif is True
+    assert agent.capabilities.reasoning_effort is True
     assert agent.capabilities.resume is True
     assert AgentFactory.get_agent_class(AgentName.KIMI_CODE) is KimiCode
 
@@ -324,3 +325,106 @@ async def test_instruction_handoff_executes_losslessly_without_inherited_marker(
         name.startswith("KIMI_CODE_INSTRUCTION_") for name in captured["env_names"]
     )
     assert not injected.exists()
+
+
+def test_build_runtime_config_toml_uses_api_key_env_and_support_efforts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import tomllib
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-secret")
+    agent = KimiCode(
+        logs_dir=tmp_path,
+        model_name="openrouter/moonshotai/kimi-k3.1-pro",
+        reasoning_effort="max",
+        extra_env={
+            "KIMI_MODEL_MAX_CONTEXT_SIZE": "1048576",
+            "KIMI_MODEL_CAPABILITIES": "image_in,thinking,tool_use",
+        },
+    )
+
+    config_toml = agent._build_runtime_config_toml(agent._runtime_env())
+    assert config_toml is not None
+    assert "sk-or-secret" not in config_toml
+    parsed = tomllib.loads(config_toml)
+    assert parsed == {
+        "default_model": "runtime",
+        "thinking": {"effort": "max"},
+        "providers": {
+            "runtime": {
+                "type": "openai",
+                "base_url": "https://openrouter.ai/api/v1",
+                "api_key_env": "KIMI_MODEL_API_KEY",
+            }
+        },
+        "models": {
+            "runtime": {
+                "provider": "runtime",
+                "model": "moonshotai/kimi-k3.1-pro",
+                "max_context_size": 1048576,
+                "capabilities": ["image_in", "thinking", "tool_use"],
+                "support_efforts": ["low", "medium", "high", "xhigh", "max"],
+                "default_effort": "max",
+            }
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_with_reasoning_effort_writes_config_toml_and_unsets_model_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-secret")
+    agent = KimiCode(
+        logs_dir=tmp_path,
+        model_name="openrouter/moonshotai/kimi-k3.1-pro",
+        reasoning_effort="max",
+        extra_env={"KIMI_MODEL_MAX_CONTEXT_SIZE": "1048576"},
+    )
+    environment = successful_environment()
+
+    await agent.run("solve", environment, AgentContext())
+
+    assert environment.exec.call_count == 2
+    config_call = environment.exec.call_args_list[0].kwargs
+    run_call = environment.exec.call_args_list[1].kwargs
+    assert '"$KIMI_CODE_HOME/config.toml"' in config_call["command"]
+    assert "sk-or-secret" not in config_call["command"]
+    assert config_call["env"] == {"KIMI_CODE_HOME": "/logs/agent/.kimi-code"}
+    assert "unset KIMI_MODEL_NAME;" in run_call["command"]
+    assert "KIMI_MODEL_NAME" not in run_call["env"]
+    assert run_call["env"]["KIMI_MODEL_API_KEY"] == "sk-or-secret"
+
+
+@pytest.mark.asyncio
+async def test_run_with_reasoning_effort_custom_endpoint_skip_model_parsing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import tomllib
+
+    monkeypatch.setenv("CUSTOM_KEY", "sk-custom")
+    agent = KimiCode(
+        logs_dir=tmp_path,
+        model_name="kimi-k3.1-pro",
+        skip_model_parsing=True,
+        base_url="https://endpoint.example/openai/v1",
+        model_api_key_name="CUSTOM_KEY",
+        model_api_format="openai_chat_completions",
+        reasoning_effort="high",
+    )
+    config_toml = agent._build_runtime_config_toml(agent._runtime_env())
+    assert config_toml is not None
+    assert "sk-custom" not in config_toml
+    parsed = tomllib.loads(config_toml)
+    assert parsed["thinking"] == {"effort": "high"}
+    assert parsed["providers"]["runtime"] == {
+        "type": "openai",
+        "base_url": "https://endpoint.example/openai/v1",
+        "api_key_env": "KIMI_MODEL_API_KEY",
+    }
+    assert parsed["models"]["runtime"]["model"] == "kimi-k3.1-pro"
+    assert parsed["models"]["runtime"]["max_context_size"] == 262144
+    assert parsed["models"]["runtime"]["default_effort"] == "high"
