@@ -28,6 +28,9 @@ from harbor.utils.trajectory_utils import format_trajectory_json
 _PACKAGE_NAME = "@moonshot-ai/kimi-code"
 _KIMI_CODE_HOME = EnvironmentPaths.agent_dir / ".kimi-code"
 _OUTPUT_PATH = EnvironmentPaths.agent_dir / "kimi-code.txt"
+_DEFAULT_MAX_CONTEXT_SIZE = 262144
+_DEFAULT_CAPABILITIES = ("image_in", "thinking")
+_STANDARD_THINKING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _NODE_PATH_SETUP = (
     'if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh"; fi; '
     'export PATH="$HOME/.local/bin:$PATH"; '
@@ -72,7 +75,12 @@ class KimiCode(BaseInstalledAgent):
     """
 
     capabilities = AgentCapabilities(
-        base_url=True, atif=True, resume=True, skills=True, mcp_servers=True
+        base_url=True,
+        reasoning_effort=True,
+        atif=True,
+        resume=True,
+        skills=True,
+        mcp_servers=True,
     )
     MODEL_CONNECTION = ModelConnectionSpec(
         supported_api_formats=[
@@ -92,6 +100,7 @@ class KimiCode(BaseInstalledAgent):
         },
     )
     options_model = InstalledAgentOptions
+    options: InstalledAgentOptions
 
     @classmethod
     @override
@@ -315,6 +324,114 @@ npm install --global --prefix "$HOME/.local" {_PACKAGE_NAME}{version_spec}
 
         return json.dumps({"mcpServers": servers}, separators=(",", ":"))
 
+    def _parse_positive_int_env(self, name: str) -> int | None:
+        raw = self.extra_env.get(name)
+        if raw is None or not raw.strip():
+            return None
+        value = raw.strip()
+        if not value.isdigit() or int(value) <= 0:
+            raise ValueError(f"{name} must be a positive integer, got {raw!r}.")
+        return int(value)
+
+    def _build_runtime_config_toml(self, env: dict[str, str]) -> str | None:
+        raw_effort = self.options.reasoning_effort
+        if raw_effort is None or not raw_effort.strip():
+            return None
+        model = env.get("KIMI_MODEL_NAME")
+        if not model:
+            return None
+
+        effort = raw_effort.strip()
+        provider_type = (
+            env.get("KIMI_MODEL_PROVIDER_TYPE")
+            or self.extra_env.get("KIMI_MODEL_PROVIDER_TYPE")
+            or "kimi"
+        )
+        base_url = env.get("KIMI_MODEL_BASE_URL") or self.extra_env.get(
+            "KIMI_MODEL_BASE_URL"
+        )
+        has_api_key = bool(
+            env.get("KIMI_MODEL_API_KEY") or self.extra_env.get("KIMI_MODEL_API_KEY")
+        )
+        max_context_size = (
+            self._parse_positive_int_env("KIMI_MODEL_MAX_CONTEXT_SIZE")
+            or _DEFAULT_MAX_CONTEXT_SIZE
+        )
+        max_output_size = self._parse_positive_int_env("KIMI_MODEL_MAX_OUTPUT_SIZE")
+
+        raw_caps = self.extra_env.get("KIMI_MODEL_CAPABILITIES")
+        if raw_caps is not None and raw_caps.strip():
+            capabilities = [
+                cap.strip().lower() for cap in raw_caps.split(",") if cap.strip()
+            ]
+        else:
+            capabilities = list(_DEFAULT_CAPABILITIES)
+        if (
+            effort != "off"
+            and "thinking" not in capabilities
+            and "always_thinking" not in capabilities
+        ):
+            capabilities.append("thinking")
+
+        reasoning_key = (self.extra_env.get("KIMI_MODEL_REASONING_KEY") or "").strip()
+        support_efforts = list(_STANDARD_THINKING_EFFORTS)
+        if effort not in ("off", "on") and effort not in support_efforts:
+            support_efforts.append(effort)
+
+        lines = [
+            'default_model = "runtime"',
+            "",
+            "[thinking]",
+            f"effort = {json.dumps(effort)}",
+            "",
+            "[providers.runtime]",
+            f"type = {json.dumps(provider_type)}",
+        ]
+        if base_url:
+            lines.append(f"base_url = {json.dumps(base_url)}")
+        if has_api_key:
+            lines.append('api_key_env = "KIMI_MODEL_API_KEY"')
+
+        lines.extend(
+            [
+                "",
+                "[models.runtime]",
+                'provider = "runtime"',
+                f"model = {json.dumps(model)}",
+                f"max_context_size = {max_context_size}",
+            ]
+        )
+        if max_output_size is not None:
+            lines.append(f"max_output_size = {max_output_size}")
+        lines.append(f"capabilities = {json.dumps(capabilities)}")
+        if reasoning_key:
+            lines.append(f"reasoning_key = {json.dumps(reasoning_key)}")
+        lines.append(f"support_efforts = {json.dumps(support_efforts)}")
+        if effort not in ("off", "on"):
+            lines.append(f"default_effort = {json.dumps(effort)}")
+        lines.append("")
+        return "\n".join(lines)
+
+    async def _configure_runtime_config(
+        self,
+        environment: BaseEnvironment,
+        env: dict[str, str],
+    ) -> bool:
+        config_toml = self._build_runtime_config_toml(env)
+        if config_toml is None:
+            return False
+
+        await self.exec_as_agent(
+            environment,
+            command=(
+                'mkdir -p "$KIMI_CODE_HOME" && '
+                f"printf '%s' {shlex.quote(config_toml)} > "
+                '"$KIMI_CODE_HOME/config.toml"'
+            ),
+            env={"KIMI_CODE_HOME": env["KIMI_CODE_HOME"]},
+        )
+        return True
+
     async def _configure_mcp_servers(
         self,
         environment: BaseEnvironment,
@@ -343,6 +460,7 @@ npm install --global --prefix "$HOME/.local" {_PACKAGE_NAME}{version_spec}
         context: AgentContext,
     ) -> None:
         env = self._runtime_env()
+        wrote_runtime_config = await self._configure_runtime_config(environment, env)
         await self._configure_mcp_servers(environment, env)
 
         resume_flag = "--continue " if self._resume else ""
@@ -353,11 +471,16 @@ npm install --global --prefix "$HOME/.local" {_PACKAGE_NAME}{version_spec}
         instruction_shell_var = f"kimi_code_instruction_{uuid.uuid4().hex}"
         instruction_env_var = instruction_shell_var.upper()
         run_env = {**env, instruction_env_var: instruction}
+        unset_model_name = ""
+        if wrote_runtime_config:
+            run_env.pop("KIMI_MODEL_NAME", None)
+            unset_model_name = "unset KIMI_MODEL_NAME; "
 
         await self.exec_as_agent(
             environment,
             command=(
                 f"{_NODE_PATH_SETUP}"
+                f"{unset_model_name}"
                 f'{instruction_shell_var}="${instruction_env_var}"; '
                 f"unset {instruction_env_var}; "
                 f"kimi {resume_flag}{skills_flag}"
