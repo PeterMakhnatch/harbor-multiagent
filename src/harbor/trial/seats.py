@@ -310,11 +310,22 @@ class SeatsTrial(SingleStepTrial):
         await self._emit(TrialEvent.AGENT_START)
         execution = TimingInfo(started_at=self._now())
         self.result.agent_execution = execution
+        interrupted = False
         try:
             await self._play()
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            interrupted = True
+            raise
         finally:
             execution.finished_at = self._now()
-            await self._emit(TrialEvent.AGENT_END)
+            try:
+                await self._emit(TrialEvent.AGENT_END)
+            except Exception:
+                if not interrupted:
+                    raise
+                self.logger.warning(
+                    "Agent end hook failed during team cancellation", exc_info=True
+                )
         await self._collect_seats()
         self._record_seat_errors()
         await self._collect_artifacts()
