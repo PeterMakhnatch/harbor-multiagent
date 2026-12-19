@@ -92,6 +92,7 @@ class StepResult(BaseModel):
 
 SeatTraceStatus = Literal[
     "written",
+    "written_partial",
     "already_present",
     "filtered",
     "unsupported",
