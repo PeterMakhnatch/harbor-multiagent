@@ -790,6 +790,158 @@ async def test_a_failed_log_download_warns_and_continues(
     assert _verified(trial)
 
 
+@pytest.mark.parametrize("seed", [8, 91, 2601])
+async def test_native_trace_collection_is_local_to_requested_seats(
+    tmp_path: Path, monkeypatch, seed: int
+):
+    from random import Random
+    from types import SimpleNamespace
+
+    from harbor.trial import native_trace
+
+    consolidated = json.dumps(
+        {
+            "type": "meta",
+            "meta": {"document_type": "trajectories", "schema_version": "ATIF-v2.0"},
+        }
+    )
+    decks = [
+        "invalid",
+        "success",
+        "ambiguous",
+        "convert",
+        "existing",
+        "download",
+        "filtered",
+        "unavailable",
+    ]
+    Random(seed).shuffle(decks)
+    outcomes = {
+        "invalid": "conversion_failed",
+        "success": "written",
+        "ambiguous": "ambiguous",
+        "convert": "conversion_failed",
+        "existing": "already_present",
+        "download": "download_failed",
+        "filtered": "filtered",
+        "unavailable": "adapter_missing",
+    }
+    monkeypatch.setattr(
+        ScriptedAgent,
+        "remote_session_logs_dir",
+        Path("/logs/agent/sessions"),
+        raising=False,
+    )
+    for fault in decks:
+        root = tmp_path / fault
+        root.mkdir()
+        selected = dict(_participant("maya"), native_atif_v2=True)
+        if fault == "filtered":
+            selected["exclude_logs"] = ["*.atif.jsonl"]
+        trial = await _seats_trial(
+            _config(_task_dir(root), selected, _participant("raj"), _participant("lee"))
+        )
+        seat = next(item for item in trial.seats if item.name == "maya")
+        logs = seat.paths.agent_dir
+        sessions = logs / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        session = sessions / "top.jsonl"
+        session.write_text("one")
+        v1 = logs / "trajectory.json"
+        v1.write_text("{}")
+        v2 = logs / "trajectory.atif.jsonl"
+        if fault == "existing":
+            v2.write_text("already supplied")
+        if fault == "download":
+            seat.environment.download_dir = AsyncMock(
+                side_effect=OSError("unavailable")
+            )
+        adapters = SimpleNamespace(
+            list_adapters=lambda: [SimpleNamespace(format="scripted")],
+            discover_sessions=lambda *args, **kwargs: (
+                [SimpleNamespace(path=session, parent_session_id=None)]
+                * (2 if fault == "ambiguous" else 1)
+            ),
+        )
+
+        def convert(source, dest, **kwargs):
+            if kwargs["from_format"] == "scripted":
+                assert source == session
+                dest.write_text("events")
+            elif fault == "convert":
+                dest.write_text("partial")
+                raise ValueError("conversion failed")
+            else:
+                assert kwargs["from_format"] == "atif-e@2.0"
+                assert source.read_text() == "events"
+                dest.write_text("{}" if fault == "invalid" else consolidated)
+
+        def load_module(name):
+            assert name == "atif.adapters"
+            if fault == "unavailable":
+                raise ModuleNotFoundError(name="atif")
+            return adapters
+
+        adapters.convert = convert
+        monkeypatch.setattr(
+            native_trace, "importlib", SimpleNamespace(import_module=load_module)
+        )
+        result = await trial.run()
+        seated = _seat_results(result)
+        assert _verified(trial) and result.exception_info is None
+        assert seated["maya"].native_atif_v2 == outcomes[fault]
+        assert v1.read_text() == "{}"
+        assert session.read_text() == "one"
+        assert "native_atif_v2" not in seated["raj"].model_dump()
+        assert not (
+            trial.paths.trial_dir / "seats/raj/agent/trajectory.atif.jsonl"
+        ).exists()
+        if fault in ("existing", "success"):
+            assert v2.read_text() == (
+                "already supplied" if fault == "existing" else consolidated
+            )
+        else:
+            assert not v2.exists()
+
+
+async def test_cancellation_waits_for_seat_trace_publication(
+    tmp_path: Path, monkeypatch
+):
+    import threading
+
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya"),
+            _participant("raj"),
+            _participant("lee"),
+        )
+    )
+    started = asyncio.Event()
+    finish = threading.Event()
+    loop = asyncio.get_running_loop()
+    seat = trial.seats[0]
+
+    def export(*args):
+        loop.call_soon_threadsafe(started.set)
+        if not finish.wait(5):
+            raise TimeoutError()
+        return "written"
+
+    monkeypatch.setattr("harbor.trial.seats.save_native_trace", export)
+    worker = asyncio.create_task(trial._save_native_trace(seat))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    worker.cancel()
+    await asyncio.sleep(0)
+    try:
+        assert not worker.done()
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+    assert seat.result.native_atif_v2 == "written"
+
+
 async def test_any_setup_failure_fails_the_trial_before_play(tmp_path: Path):
     trial = await _seats_trial(
         _config(

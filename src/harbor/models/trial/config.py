@@ -218,6 +218,17 @@ class Participant(AgentConfig):
     """
 
     seat: str
+    native_atif_v2: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda enabled: not enabled,
+        description=(
+            "Consolidate one downloaded native session into this seat's "
+            "trajectory.atif.jsonl with an installed ATIF v2 adapter. "
+            "Keeps trajectory.json and respects participant log filters. "
+            "See the seat result for the conversion status."
+        ),
+    )
 
     @model_validator(mode="after")
     def _refuse_per_agent_run_settings(self):

@@ -35,6 +35,7 @@ from harbor.models.trial.result import ExceptionInfo, SeatResult, TimingInfo
 from harbor.tasks.client import TaskDownloadResult
 from harbor.trial.errors import AgentSetupTimeoutError, AgentTimeoutError
 from harbor.trial.hooks import TrialEvent
+from harbor.trial.native_trace import save_native_trace
 from harbor.trial.network_policy import resolve_trial_network_plan
 from harbor.trial.single_step import SingleStepTrial
 from harbor.trial.sync_trajectory import sync_trajectory
@@ -417,10 +418,15 @@ class SeatsTrial(SingleStepTrial):
                     source_dir=source_dir, target_dir=seat.paths.agent_dir
                 )
         except Exception as e:
+            if participant.native_atif_v2:
+                seat.result.native_atif_v2 = "download_failed"
             seat.logger.error(
                 f"Failed to download logs to {seat.paths.agent_dir}: {e}",
                 exc_info=True,
             )
+        else:
+            if participant.native_atif_v2:
+                await self._save_native_trace(seat)
         context = seat.result.agent_result
         if context is None:
             return
@@ -429,6 +435,31 @@ class SeatsTrial(SingleStepTrial):
         if context.model_usage is None:
             context.model_usage = load_model_usage_from_trajectory(
                 seat.agent.logs_dir / "trajectory.json"
+            )
+
+    async def _save_native_trace(self, seat: Seat) -> None:
+        try:
+            export = asyncio.create_task(
+                asyncio.to_thread(
+                    save_native_trace,
+                    seat.agent.name(),
+                    getattr(seat.agent, "remote_session_logs_dir", None),
+                    seat.paths.agent_dir,
+                    seat.participant,
+                )
+            )
+            try:
+                seat.result.native_atif_v2 = await asyncio.shield(export)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    seat.result.native_atif_v2 = await export
+                raise
+        except Exception as error:
+            seat.result.native_atif_v2 = "conversion_failed"
+            seat.logger.warning(
+                "Could not export native ATIF v2 for seat %s (%s)",
+                seat.name,
+                type(error).__name__,
             )
 
     def _record_seat_errors(self) -> None:
