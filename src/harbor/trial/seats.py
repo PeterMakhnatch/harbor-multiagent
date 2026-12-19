@@ -328,7 +328,7 @@ class SeatsTrial(SingleStepTrial):
 
     @override
     async def _recover_outputs(self) -> None:
-        await self._collect_seats()
+        await self._collect_seats(recovering=True)
         await self._collect_artifacts(stop_main_before_sidecars=False)
         await self._stop_agent_environment()
 
@@ -390,14 +390,29 @@ class SeatsTrial(SingleStepTrial):
         finally:
             execution.finished_at = self._now()
 
-    async def _collect_seats(self) -> None:
-        """Mirrors Trial._sync_agent_output for every seat, under test or not."""
+    async def _collect_seats(self, *, recovering: bool = False) -> None:
+        """Finish every seat before surfacing a collection failure."""
         if self._are_agent_logs_downloaded:
             return
+        failures: dict[str, Exception] = {}
+
+        async def collect(seat: Seat) -> None:
+            try:
+                await self._collect_seat(seat)
+            except Exception as exc:
+                failures[seat.name] = exc
+                if seat.result.exception_info is None:
+                    seat.result.exception_info = self._exception_info(exc)
+                seat.logger.exception(
+                    "Failed to collect outputs for seat %r", seat.name
+                )
+
         async with _seat_tasks() as group:
             for seat in self.seats:
-                group.create_task(self._collect_seat(seat))
+                group.create_task(collect(seat))
         self._are_agent_logs_downloaded = True
+        if failures and not recovering:
+            raise next(failures[s.name] for s in self.seats if s.name in failures)
 
     async def _collect_seat(self, seat: Seat) -> None:
         """Mirrors Trial._download_role_logs into trial/seats/<seat>/agent,
