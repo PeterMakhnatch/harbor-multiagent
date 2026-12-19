@@ -255,9 +255,6 @@ class SeatsTrial(SingleStepTrial):
         finally:
             setup.finished_at = self._now()
             self._write_stream_handle()
-        for seat in self.seats:
-            seat.result.agent_info = seat.agent.to_agent_info()
-        self.result.agent_info = self.agent.to_agent_info()
 
     async def _setup_seat(self, seat: Seat) -> None:
         """Mirrors Trial._setup_agent for one seat, recording a failure on the
@@ -278,6 +275,11 @@ class SeatsTrial(SingleStepTrial):
         except Exception as exc:
             seat.result.exception_info = self._exception_info(exc)
             raise
+        else:
+            info = seat.agent.to_agent_info()
+            seat.result.agent_info = info
+            if seat.agent is self.agent:
+                self.result.agent_info = info.model_copy(deep=True)
         finally:
             setup.finished_at = self._now()
 
