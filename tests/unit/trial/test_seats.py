@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import pytest
 
+import harbor.trial.hooks as hooks
 from harbor.agents.base import BaseAgent
 from harbor.agents.installed.base import (
     AgentAuthenticationError,
@@ -525,6 +526,66 @@ async def test_a_cancelled_trial_stays_cancelled_over_seat_errors(tmp_path: Path
     assert trial.result.exception_info is not None
     assert trial.result.exception_info.exception_type == "CancelledError"
     assert not _verified(trial)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_agent_end_hook_error_respects_team_cancellation(
+    tmp_path: Path, cancel: bool
+):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya", hold=cancel),
+            _participant("raj"),
+            _participant("lee", hold=True),
+        )
+    )
+    report = AsyncMock(side_effect=OSError("progress update failed"))
+    cancelled = AsyncMock()
+    trial.add_hook(hooks.TrialEvent.AGENT_END, report)
+    trial.add_hook(hooks.TrialEvent.CANCEL, cancelled)
+
+    run = asyncio.create_task(trial.run())
+    if cancel:
+        await seen("ended", "raj")
+        run.cancel("caller stopped the team")
+        with pytest.raises(asyncio.CancelledError, match="caller stopped the team"):
+            await run
+        cancelled.assert_awaited_once()
+    else:
+        await run
+        cancelled.assert_not_awaited()
+
+    report.assert_awaited_once()
+    assert not _verified(trial)
+    written = TrialResult.model_validate_json(trial.paths.result_path.read_text())
+    assert written.exception_info is not None
+    assert written.exception_info.exception_type == (
+        "CancelledError" if cancel else "OSError"
+    )
+    assert _seat_results(written)["raj"].agent_result.cost_usd == 0.5
+
+
+async def test_agent_end_hook_error_respects_team_interrupt(tmp_path: Path):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya"),
+            _participant("raj"),
+            _participant("lee"),
+        )
+    )
+    trial._play = AsyncMock(side_effect=KeyboardInterrupt)
+    trial.add_hook(
+        hooks.TrialEvent.AGENT_END, AsyncMock(side_effect=OSError("lost update"))
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        await trial.run()
+
+    assert not _verified(trial)
+    assert trial.result.exception_info is not None
+    assert trial.result.exception_info.exception_type == "CancelledError"
 
 
 async def test_every_seat_gets_its_own_instruction(tmp_path: Path):
