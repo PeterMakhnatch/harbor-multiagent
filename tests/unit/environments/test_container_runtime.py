@@ -1,9 +1,14 @@
 """Unit tests for the shared Docker/Podman ContainerRuntime."""
 
+import asyncio
 import subprocess
+import sys
+
+import pytest
 
 from harbor.environments.docker.runtime import (
     DOCKER_RUNTIME,
+    ContainerRuntime,
     resolve_podman_runtime,
 )
 
@@ -110,3 +115,128 @@ def test_resolve_podman_detects_podman_compose_provider_without_banner() -> None
     assert runtime.compose == ("podman", "compose", "--in-pod=false")
     assert runtime.supports_compose_cp is False
     assert runtime.supports_compose_project_directory is False
+
+
+@pytest.mark.parametrize("field", ["engine", "compose"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        (),
+        ("",),
+        (" ",),
+        ("podman", "\u2003"),
+        ("podman", "arg\x00"),
+        ("podman", "arg\r"),
+        ("podman", "arg\n"),
+        ("podman", "arg\t"),
+        ("podman", "arg\x1f"),
+        ("podman", "arg\x7f"),
+        ("podman", "arg\x80"),
+        ("podman", "arg\x9f"),
+    ],
+)
+def test_runtime_rejects_invalid_command_prefix(field, command) -> None:
+    prefixes = {"engine": ("podman",), "compose": ("podman", "compose")}
+    prefixes[field] = command
+    with pytest.raises(ValueError, match=field):
+        ContainerRuntime(**prefixes)
+
+
+def test_runtime_preserves_spaces_and_dynamic_arguments() -> None:
+    runtime = ContainerRuntime(
+        engine=("/path with spaces/podman",),
+        compose=("/path with spaces/podman", "compose", "--flag=with spaces"),
+    )
+    args = ("exec", "", "first\nsecond")
+    assert runtime.engine_cmd(*args) == [*runtime.engine, *args]
+    assert runtime.compose_cmd(*args) == [*runtime.compose, *args]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("probe unavailable"),
+        subprocess.SubprocessError("probe failed"),
+        subprocess.TimeoutExpired(["podman"], 10),
+    ],
+)
+def test_resolve_podman_falls_back_on_probe_errors(error) -> None:
+    def run(argv, **kwargs):
+        raise error
+
+    runtime = resolve_podman_runtime(which=lambda name: f"/usr/bin/{name}", run=run)
+    assert runtime.compose == ("podman-compose", "--in-pod=false")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError,
+        RuntimeError,
+        AssertionError,
+        KeyboardInterrupt,
+        asyncio.CancelledError,
+    ],
+)
+def test_resolve_podman_propagates_unexpected_probe_errors(error) -> None:
+    def run(argv, **kwargs):
+        raise error
+
+    with pytest.raises(error):
+        resolve_podman_runtime(which=lambda name: f"/usr/bin/{name}", run=run)
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize(
+    "malformed", [b"\x00", b"x" * (64 * 1024)], ids=["nul", "oversized"]
+)
+def test_resolve_podman_rejects_malformed_help(stream, malformed) -> None:
+    def run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, **{stream: malformed + b"--detach"})
+
+    runtime = resolve_podman_runtime(which=lambda name: f"/usr/bin/{name}", run=run)
+    assert runtime.compose == ("podman-compose", "--in-pod=false")
+
+
+def test_resolve_podman_accepts_help_on_stderr_without_decoding() -> None:
+    def run(argv, **kwargs):
+        output = b"\xff--detach" if argv[2] == "up" else b"\xffUsage"
+        return subprocess.CompletedProcess(argv, 0, stderr=output)
+
+    runtime = resolve_podman_runtime(which=lambda name: f"/usr/bin/{name}", run=run)
+    assert runtime.compose == ("podman", "compose")
+    assert runtime.supports_compose_cp is True
+
+
+def test_resolve_podman_does_not_match_flags_across_streams() -> None:
+    def run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout=b"--de", stderr=b"tach")
+
+    runtime = resolve_podman_runtime(which=lambda name: f"/usr/bin/{name}", run=run)
+    assert runtime.compose == ("podman-compose", "--in-pod=false")
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        (100, ("podman", "compose")),
+        (1024 * 1024, ("podman-compose", "--in-pod=false")),
+    ],
+    ids=["bounded", "oversized"],
+)
+def test_resolve_podman_streams_real_process_output(
+    monkeypatch, size, expected
+) -> None:
+    subprocess_run = subprocess.run
+
+    def run(argv, **kwargs):
+        marker = b"--detach" if argv[2] == "up" else b"Usage"
+        script = f"import sys; sys.stderr.buffer.write(b'x' * {size} + {marker!r})"
+        result = subprocess_run([sys.executable, "-c", script], **kwargs)
+        assert result.returncode == 0
+        assert result.stdout is None and result.stderr is None
+        return result
+
+    monkeypatch.setattr(subprocess, "run", run)
+    runtime = resolve_podman_runtime(which=lambda name: f"/usr/bin/{name}")
+    assert runtime.compose == expected

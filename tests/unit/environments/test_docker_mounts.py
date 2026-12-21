@@ -1,13 +1,19 @@
 """DockerEnvironment volume generation is driven by the explicit `mounts` list."""
 
 import json
+import logging
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from harbor.environments.docker import self_bind_mount
-from harbor.environments.docker.compose_env import ComposeInfraEnvVars
+from harbor.environments.docker.compose_env import (
+    ComposeInfraEnvVars,
+    legacy_log_mount_env_vars,
+    merge_compose_env,
+)
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.config import ServiceVolumeConfig
@@ -57,6 +63,165 @@ class TestComposeEnvVars:
         ):
             assert forbidden not in fields, (
                 f"ComposeInfraEnvVars should not declare {forbidden!r}"
+            )
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "main_image_name",
+            "context_dir",
+            "prebuilt_image_name",
+            "egress_control_sidecar_image_name",
+            "egress_control_initial_network_mode",
+            "egress_control_initial_allowed_hosts",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "control", ["\x00", "\n", "\r", "\t", "\x1f", "\x7f", "\x9f"]
+    )
+    def test_infra_rejects_control_characters(self, field, control):
+        fields = {"main_image_name": "test", "context_dir": "/some path"}
+        fields[field] = f"bad{control}value"
+        with pytest.raises(ValueError, match="control characters"):
+            ComposeInfraEnvVars(**fields)
+
+    def test_infra_rejects_invalid_assignment(self):
+        infra = ComposeInfraEnvVars(main_image_name="test", context_dir="/some path")
+        with pytest.raises(ValueError, match="control characters"):
+            infra.egress_control_sidecar_image_name = "bad\nimage"
+        assert infra.egress_control_sidecar_image_name is None
+
+    @pytest.mark.parametrize(
+        "cpus", [0, -1, -0.5, float("nan"), float("inf"), float("-inf")]
+    )
+    def test_infra_rejects_invalid_cpus(self, cpus):
+        with pytest.raises(ValueError, match="finite and positive"):
+            ComposeInfraEnvVars(
+                main_image_name="test", context_dir="/some path", cpus=cpus
+            )
+
+    @pytest.mark.parametrize(
+        "char", [" ", "\u00a0", "\t", "\n", "\x00", "\x7f", "\x9f"]
+    )
+    def test_infra_rejects_memory_whitespace_and_controls(self, char):
+        with pytest.raises(ValueError, match="whitespace or control characters"):
+            ComposeInfraEnvVars(
+                main_image_name="test", context_dir="/some path", memory=f"512{char}M"
+            )
+
+    @pytest.mark.parametrize("cpus", [None, 2, 0.5])
+    def test_infra_preserves_valid_values(self, cpus):
+        result = ComposeInfraEnvVars(
+            main_image_name="test",
+            context_dir="/some path",
+            egress_control_initial_allowed_hosts="one.example two.example",
+            memory="512M",
+            cpus=cpus,
+        ).to_env_dict()
+        expected = {
+            "MAIN_IMAGE_NAME": "test",
+            "CONTEXT_DIR": "/some path",
+            "EGRESS_CONTROL_INITIAL_ALLOWED_HOSTS": "one.example two.example",
+            "MEMORY": "512M",
+        }
+        if cpus is not None:
+            expected["CPUS"] = str(cpus)
+        assert result == expected
+
+    @pytest.mark.parametrize("layer", ["base_env", "user_env", "infra_env"])
+    @pytest.mark.parametrize(
+        "control", ["\x00", "\n", "\r", "\t", "\x1f", "\x7f", "\x9f"]
+    )
+    def test_merge_rejects_invalid_keys_before_collisions(self, layer, control, caplog):
+        layers = {
+            "base_env": {"RESERVED": "base"},
+            "user_env": {"RESERVED": "user"},
+            "infra_env": {"RESERVED": "infra"},
+        }
+        layers[layer][f"BAD{control}KEY"] = "value"
+        with pytest.raises(
+            ValueError, match="keys must not contain control characters"
+        ):
+            merge_compose_env(**layers, logger=logging.getLogger(__name__))
+        assert not caplog.records
+
+    @pytest.mark.parametrize("layer", ["base_env", "user_env", "infra_env"])
+    def test_merge_rejects_nul_values_before_collisions(self, layer, caplog):
+        layers = {
+            "base_env": {"RESERVED": "base"},
+            "user_env": {"RESERVED": "user"},
+            "infra_env": {"RESERVED": "infra"},
+        }
+        layers[layer]["RESERVED"] = "private-value\x00"
+        with pytest.raises(ValueError, match="values must not contain NUL") as exc:
+            merge_compose_env(**layers, logger=logging.getLogger(__name__))
+        assert "private-value" not in str(exc.value)
+        assert not caplog.records
+
+    def test_merge_preserves_multiline_values_and_infra_precedence(self):
+        result = merge_compose_env(
+            base_env={"BASE": "line 1\nline 2", "USER": "old", "INFRA": "old"},
+            user_env={"USER": "line 1\r\nline 2", "INFRA": "user"},
+            infra_env={"INFRA": "line 1\nline 2"},
+            logger=logging.getLogger(__name__),
+        )
+        assert result == {
+            "BASE": "line 1\nline 2",
+            "USER": "line 1\r\nline 2",
+            "INFRA": "line 1\nline 2",
+        }
+
+    @pytest.mark.parametrize(
+        "mount",
+        [
+            {"type": "bind", "target": "/logs/agent"},
+            {"type": "bind", "target": "/logs/agent", "source": None},
+            {"type": "bind", "target": "/logs/agent", "source": 123},
+            {"type": "bind", "target": "/logs/agent", "source": ""},
+            {"type": "bind", "target": 123, "source": "/host"},
+        ],
+    )
+    def test_legacy_mounts_ignore_invalid_path_types(self, mount):
+        assert (
+            legacy_log_mount_env_vars(
+                [cast(ServiceVolumeConfig, mount)], host_value="source"
+            )
+            == {}
+        )
+
+    def test_legacy_mounts_accept_paths_with_spaces_and_target_as_host(self):
+        target = "/log dir/agent"
+        mount: ServiceVolumeConfig = {
+            "type": "bind",
+            "target": target,
+            "source": "/host dir/agent",
+        }
+        assert legacy_log_mount_env_vars([mount], host_value="source") == {
+            "ENV_AGENT_LOGS_PATH": target,
+            "HOST_AGENT_LOGS_PATH": "/host dir/agent",
+        }
+        mount_without_source = cast(
+            ServiceVolumeConfig, {"type": "bind", "target": target}
+        )
+        assert legacy_log_mount_env_vars(
+            [mount_without_source], host_value="target"
+        ) == {
+            "ENV_AGENT_LOGS_PATH": target,
+            "HOST_AGENT_LOGS_PATH": target,
+        }
+
+    @pytest.mark.parametrize("field", ["source", "target"])
+    @pytest.mark.parametrize("control", ["\x00", "\n", "\x7f", "\x9f"])
+    def test_legacy_mounts_reject_control_characters(self, field, control):
+        mount = {
+            "type": "bind",
+            "source": "/host/agent",
+            "target": "/logs/agent",
+        }
+        mount[field] = f"/bad{control}path/agent"
+        with pytest.raises(ValueError, match="log mount paths"):
+            legacy_log_mount_env_vars(
+                [cast(ServiceVolumeConfig, mount)], host_value="source"
             )
 
     def test_compose_env_dict_includes_legacy_path_vars_from_mounts(self, temp_trial):

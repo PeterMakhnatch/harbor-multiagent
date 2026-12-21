@@ -1,15 +1,22 @@
 import logging
+import math
 import os
+import re
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from harbor.models.trial.config import ServiceVolumeConfig
 
 
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
 class ComposeInfraEnvVars(BaseModel):
     """Docker Compose template infrastructure environment variables."""
+
+    model_config = ConfigDict(validate_assignment=True)
 
     main_image_name: str
     context_dir: str
@@ -19,6 +26,40 @@ class ComposeInfraEnvVars(BaseModel):
     egress_control_initial_allowed_hosts: str | None = None
     cpus: int | float | None = None
     memory: str | None = None
+
+    @field_validator(
+        "main_image_name",
+        "context_dir",
+        "prebuilt_image_name",
+        "egress_control_sidecar_image_name",
+        "egress_control_initial_network_mode",
+        "egress_control_initial_allowed_hosts",
+    )
+    @classmethod
+    def _validate_string(cls, value: str | None) -> str | None:
+        if value is not None and _CONTROL_CHARS.search(value):
+            raise ValueError(
+                "Compose infrastructure values must not contain control characters"
+            )
+        return value
+
+    @field_validator("cpus")
+    @classmethod
+    def _validate_cpus(cls, value: int | float | None) -> int | float | None:
+        if value is not None and (
+            value <= 0 or (isinstance(value, float) and not math.isfinite(value))
+        ):
+            raise ValueError("cpus must be finite and positive")
+        return value
+
+    @field_validator("memory")
+    @classmethod
+    def _validate_memory(cls, value: str | None) -> str | None:
+        if value is not None and (
+            _CONTROL_CHARS.search(value) or any(char.isspace() for char in value)
+        ):
+            raise ValueError("memory must not contain whitespace or control characters")
+        return value
 
     def to_env_dict(self, include_os_env: bool = False) -> dict[str, str]:
         env_dict = os.environ.copy() if include_os_env else {}
@@ -36,19 +77,26 @@ def merge_compose_env(
     collision_label: str = "Task/persistent env vars",
 ) -> dict[str, str]:
     """Merge compose env vars with Harbor infra vars taking precedence."""
-    env_vars = dict(base_env or {})
-    user_vars = dict(user_env or {})
+    env_vars: dict[str, str] = {}
+    for layer in (base_env, user_env, infra_env):
+        if layer is None:
+            continue
+        for key, value in layer.items():
+            if _CONTROL_CHARS.search(key):
+                raise ValueError(
+                    "Compose environment keys must not contain control characters"
+                )
+            if "\x00" in value:
+                raise ValueError("Compose environment values must not contain NUL")
+            env_vars[key] = value
 
-    collisions = sorted(set(user_vars) & set(infra_env))
-    if collisions:
+    if user_env and (collisions := sorted(user_env.keys() & infra_env.keys())):
         logger.warning(
             "%s are reserved by Harbor compose infra and will be ignored: %s",
             collision_label,
             ", ".join(collisions),
         )
 
-    env_vars.update(user_vars)
-    env_vars.update(infra_env)
     return env_vars
 
 
@@ -68,8 +116,19 @@ def legacy_log_mount_env_vars(
     env_vars: dict[str, str] = {}
     for mount in mounts:
         target = mount.get("target")
-        if mount.get("type") != "bind" or not target:
+        host = mount.get(host_value)
+        if (
+            mount.get("type") != "bind"
+            or not isinstance(target, str)
+            or not target
+            or not isinstance(host, str)
+            or not host
+        ):
             continue
+        if _CONTROL_CHARS.search(target) or _CONTROL_CHARS.search(host):
+            raise ValueError(
+                "Compose log mount paths must not contain control characters"
+            )
 
         suffix = target.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
         legacy_name = _LEGACY_LOG_MOUNT_SUFFIXES.get(suffix)
@@ -77,5 +136,5 @@ def legacy_log_mount_env_vars(
             continue
 
         env_vars[f"ENV_{legacy_name}_PATH"] = target
-        env_vars[f"HOST_{legacy_name}_PATH"] = mount[host_value]
+        env_vars[f"HOST_{legacy_name}_PATH"] = host
     return env_vars
