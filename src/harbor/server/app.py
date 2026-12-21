@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, Query, Request, WebSocket
@@ -16,7 +17,7 @@ from pydantic import Field
 from starlette.exceptions import HTTPException
 from starlette.requests import HTTPConnection
 from starlette.routing import Route
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from harbor.agents.factory import AgentFactory
 from harbor.constants import HARBOR_API_VERSION
@@ -37,10 +38,9 @@ from harbor.server.errors import (
 )
 from harbor.server.mcp import MCPApp
 from harbor.server.models import (
+    AgentsResponse,
     APIError,
     CancelRequest,
-    AgentsResponse,
-    SandboxesResponse,
     DryRunResponse,
     FilterValuesResponse,
     IdempotencyKey,
@@ -55,6 +55,7 @@ from harbor.server.models import (
     RolloutFilterValuesRequest,
     RolloutResponse,
     RolloutsResponse,
+    SandboxesResponse,
     SchemaResponse,
     SessionId,
     SubmitRequest,
@@ -80,6 +81,9 @@ async def validate_api_version(
         )
 
 
+BODY_LIMIT_DETAIL = "Request body exceeds the configured limit."
+
+
 class BodyLimitMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -89,7 +93,35 @@ class BodyLimitMiddleware:
         if scope["type"] != "http" or scope["path"].startswith(PREFIX + "/"):
             await self.app(scope, receive, send)
             return
+        content_length = None
+        for name, raw in scope.get("headers", ()):
+            if name.lower() != b"content-length":
+                continue
+            value = raw.decode("latin-1").strip(" \t\r\n\v\f")
+            if not (value.isascii() and value.isdecimal()):
+                response = error_response("BadRequest", "Invalid Content-Length.", 400)
+                await response(scope, receive, send)
+                return
+            value = value.lstrip("0") or "0"
+            if content_length is not None and content_length != value:
+                response = error_response(
+                    "BadRequest", "Conflicting Content-Length headers.", 400
+                )
+                await response(scope, receive, send)
+                return
+            content_length = value
+        if content_length is not None:
+            limit = str(MAX_REQUEST_BYTES)
+            if len(content_length) > len(limit) or (
+                len(content_length) == len(limit) and content_length > limit
+            ):
+                response = error_response("ContentTooLarge", BODY_LIMIT_DETAIL, 413)
+                await response(scope, receive, send)
+                return
+
         size = 0
+        response_started = False
+        response_replaced = False
 
         async def limited_receive():
             nonlocal size
@@ -97,12 +129,30 @@ class BodyLimitMiddleware:
             if message["type"] == "http.request":
                 size += len(message.get("body", b""))
                 if size > MAX_REQUEST_BYTES:
-                    raise HTTPException(
-                        413, "Request body exceeds the configured limit."
-                    )
+                    raise HTTPException(413, BODY_LIMIT_DETAIL)
             return message
 
-        await self.app(scope, limited_receive, send)
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started, response_replaced
+            if response_replaced:
+                return
+            if message["type"] == "http.response.start":
+                if not response_started and size > MAX_REQUEST_BYTES:
+                    # MCP can catch the receive exception and send its own error.
+                    response_started = response_replaced = True
+                    response = error_response("ContentTooLarge", BODY_LIMIT_DETAIL, 413)
+                    await response(scope, receive, send)
+                    return
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except HTTPException as exc:
+            if response_started or size <= MAX_REQUEST_BYTES or exc.status_code != 413:
+                raise
+            response = error_response("ContentTooLarge", str(exc.detail), 413)
+            await response(scope, receive, send)
 
 
 def create_app(
@@ -117,6 +167,8 @@ def create_app(
         api_key = os.environ.get("HARBOR_API_KEY") or None
     if api_key is not None and not api_key.strip():
         raise ValueError("The server API key must not be empty.")
+    if api_key is not None and re.search(r"[\x00-\x1f\x7f]", api_key):
+        raise ValueError("The server API key must not contain control characters.")
     if service is not None and relay is not None:
         raise ValueError("Configure the relay on the supplied service.")
     if api_key is None and (
@@ -124,6 +176,12 @@ def create_app(
     ):
         raise ValueError("Set HARBOR_API_KEY when enabling the inference relay.")
     if service is None:
+        if (
+            not isinstance(max_concurrent, int)
+            or isinstance(max_concurrent, bool)
+            or max_concurrent < 1
+        ):
+            raise ValueError("max_concurrent must be a positive integer.")
         data_dir = data_dir.expanduser().resolve()
         service = Service(
             database=SQLiteDatabase(data_dir),
@@ -147,23 +205,26 @@ def create_app(
             raise APIError(
                 "Forbidden", "Keyless access is restricted to localhost.", 403
             )
-        origin = request.headers.get("origin")
-        if (
-            origin is not None
-            and origin
-            != str(request.base_url)
-            .replace("ws://", "http://", 1)
-            .replace("wss://", "https://", 1)
-            .rstrip("/")
-            and origin not in DEFAULT_CORS_ORIGINS
-            and not re.fullmatch(DEFAULT_CORS_ORIGIN_REGEX, origin)
-        ):
+        origins = request.headers.getlist("origin")
+        if len(origins) > 1:
             raise APIError("Forbidden", "Browser origin is not allowed.", 403)
-        if api_key is not None and not hmac.compare_digest(
-            request.headers.get("authorization", "").encode(),
-            f"Bearer {api_key}".encode(),
-        ):
-            raise APIError("Unauthorized", "A valid bearer token is required.", 401)
+        if origins:
+            origin = origins[0]
+            base = urlsplit(str(request.base_url))
+            scheme = base.scheme.lower()
+            scheme = {"ws": "http", "wss": "https"}.get(scheme, scheme)
+            if (
+                origin != f"{scheme}://{base.netloc}"
+                and origin not in DEFAULT_CORS_ORIGINS
+                and not re.fullmatch(DEFAULT_CORS_ORIGIN_REGEX, origin)
+            ):
+                raise APIError("Forbidden", "Browser origin is not allowed.", 403)
+        if api_key is not None:
+            tokens = request.headers.getlist("authorization")
+            if len(tokens) != 1 or not hmac.compare_digest(
+                tokens[0].encode(), f"Bearer {api_key}".encode()
+            ):
+                raise APIError("Unauthorized", "A valid bearer token is required.", 401)
 
         return "local"
 
@@ -222,7 +283,10 @@ def create_app(
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
-        code = HTTPStatus(exc.status_code).name.title().replace("_", "")
+        try:
+            code = HTTPStatus(exc.status_code).name.title().replace("_", "")
+        except ValueError:
+            code = "HttpError"
         return error_response(
             code, str(exc.detail), exc.status_code, headers=exc.headers
         )
@@ -448,6 +512,7 @@ def create_app(
         @app.api_route(
             PREFIX + "/{path:path}",
             methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+            include_in_schema=False,
         )
         async def inference(request: Request):
             return await relay.http(request)
