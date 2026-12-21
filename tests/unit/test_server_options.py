@@ -1,6 +1,7 @@
 """Serve discovery uses the same typed kwargs schemas as local providers."""
 
 import importlib
+from traceback import format_exception
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +15,8 @@ from harbor.environments.docker.docker import DockerEnvironment
 from harbor.environments.factory import EnvironmentFactory
 from harbor.environments.options import EnvironmentOptions
 from harbor.server.app import create_app
+from harbor.server.models import APIError
+from harbor.server.options import options_schema
 from tests.unit.test_server import API_HEADERS
 
 pytestmark = pytest.mark.unit
@@ -95,14 +98,39 @@ def test_unknown_names_do_not_load_classes(client, monkeypatch, path, name):
 
 
 @pytest.mark.parametrize(
-    ("path", "module"),
+    ("kind", "factory", "load_method"),
     [
-        ("agents/codex", "harbor.agents.installed.codex"),
-        ("sandboxes/docker", "harbor.environments.docker.docker"),
+        ("agent", AgentFactory, "get_agent_class"),
+        ("sandbox", EnvironmentFactory, "get_environment_class"),
+    ],
+)
+@pytest.mark.parametrize(
+    "name",
+    ["", " ", "\u2003", "name\x00", "name\r\n", "name\x7f", "name\x85"],
+)
+def test_invalid_names_are_rejected_before_lookup(
+    monkeypatch, kind, factory, load_method, name
+):
+    forbidden = Mock(side_effect=AssertionError("Invalid names must not be looked up"))
+    monkeypatch.setattr(factory, "registered_names", forbidden)
+    monkeypatch.setattr(factory, load_method, forbidden)
+    with pytest.raises(APIError) as caught:
+        options_schema(kind, name)
+    assert caught.value.status_code == 404
+    assert caught.value.code == "NotFound"
+    assert caught.value.message == "Unknown option name."
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "module"),
+    [
+        ("agent", "codex", "harbor.agents.installed.codex"),
+        ("sandbox", "docker", "harbor.environments.docker.docker"),
     ],
 )
 @pytest.mark.parametrize("error_type", [ImportError, ModuleNotFoundError, ValueError])
-def test_provider_import_failures(client, monkeypatch, path, module, error_type):
+def test_provider_import_failures(client, monkeypatch, kind, name, module, error_type):
     import_module = importlib.import_module
 
     def fail_provider_import(name, package=None):
@@ -111,14 +139,55 @@ def test_provider_import_failures(client, monkeypatch, path, module, error_type)
         return import_module(name, package)
 
     monkeypatch.setattr(importlib, "import_module", fail_provider_import)
-    response = client.get(f"/{path}/options")
     if issubclass(error_type, ImportError):
-        assert response.status_code == 503
-        assert response.json()["_tag"] == "ServiceUnavailable"
+        status, code = 503, "ServiceUnavailable"
+        message = (
+            f"The {kind} '{name}' requires dependencies unavailable on this server."
+        )
     else:
-        assert response.status_code == 500
-        assert response.json()["_tag"] == "InternalServerError"
+        status, code = 500, "InternalServerError"
+        message = "An unexpected error occurred"
+    with pytest.raises(APIError) as caught:
+        options_schema(kind, name)
+    assert caught.value.status_code == status
+    assert caught.value.code == code
+    assert caught.value.message == message
+    assert "private details" not in "".join(format_exception(caught.value))
+
+    path = "agents" if kind == "agent" else "sandboxes"
+    response = client.get(f"/{path}/{name}/options")
+    assert response.status_code == status
+    assert response.json()["_tag"] == code
+    assert response.json()["detail"] == message
     assert "private details" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("target", "method", "error"),
+    [
+        (EnvironmentFactory, "registered_names", RuntimeError("private details")),
+        (EnvironmentFactory, "get_environment_class", TypeError("private details")),
+        (DockerEnvironment, "options_schema", ImportError("private details")),
+        (
+            DockerEnvironment,
+            "options_schema",
+            APIError("BadRequest", "private details"),
+        ),
+    ],
+)
+def test_unexpected_discovery_failures_are_sanitized(
+    monkeypatch, target, method, error
+):
+    failure = Mock(side_effect=error)
+    monkeypatch.setattr(target, method, failure)
+    with pytest.raises(APIError) as caught:
+        options_schema("sandbox", "docker")
+    assert caught.value.status_code == 500
+    assert caught.value.code == "InternalServerError"
+    assert caught.value.message == "An unexpected error occurred"
+    assert caught.value.details == {}
+    assert "private details" not in "".join(format_exception(caught.value))
+    failure.assert_called_once()
 
 
 @pytest.mark.parametrize(
