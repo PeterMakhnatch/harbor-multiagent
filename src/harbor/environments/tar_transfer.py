@@ -19,15 +19,42 @@ status) instead of dropping files.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
+import os
 import shlex
+import stat
 import tarfile
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, override
 
 logger = logging.getLogger(__name__)
+_CHANGED_FILE = "file changed as we read it"
+
+
+class TarExtractionLimitError(ValueError):
+    """An archive extraction member or byte quota was exceeded."""
+
+
+def _pack_diagnostics(stdout: str | None, stderr: str | None) -> Iterator[str]:
+    for output in (stdout, stderr):
+        for line in (output or "").splitlines():
+            if diagnostic := line.strip():
+                yield diagnostic
+
+
+def tar_pack_changed_files(
+    *, stdout: str | None = None, stderr: str | None = None
+) -> list[str]:
+    """Return diagnostics reporting files that changed while tar read them."""
+    return [
+        line
+        for line in _pack_diagnostics(stdout, stderr)
+        if line.endswith(_CHANGED_FILE)
+    ]
 
 
 def tar_pack_succeeded(
@@ -36,6 +63,7 @@ def tar_pack_succeeded(
     stdout: str | None = None,
     stderr: str | None = None,
     logger: logging.Logger | None = None,
+    strict: bool = False,
 ) -> bool:
     """Accept success or exit 1 with only GNU tar's changed-file warnings.
 
@@ -43,26 +71,24 @@ def tar_pack_succeeded(
     alone is insufficient. Callers must still validate/extract the archive.
     Pass only diagnostics: when stdout carries an archive stream, omit it.
     This check applies to packing, never unpacking or subsequent commands.
+    Strict mode accepts only exit status zero.
     """
-    if return_code == 0:
-        return True
-    lines = [
-        line.strip()
-        for output in (stdout, stderr)
-        for line in (output or "").splitlines()
-        if line.strip()
-    ]
-    accepted = (
-        return_code == 1
-        and bool(lines)
-        and all(line.endswith("file changed as we read it") for line in lines)
-    )
-    if accepted and logger is not None:
+    if return_code != 1:
+        return return_code == 0
+    if strict:
+        if logger is None:
+            return False
+        lines = tar_pack_changed_files(stdout=stdout, stderr=stderr)
+    else:
+        lines = list(_pack_diagnostics(stdout, stderr))
+        if not all(line.endswith(_CHANGED_FILE) for line in lines):
+            return False
+    if lines and logger is not None:
         logger.warning(
             "tar reported files changed while packing; the archive may be "
             f"incomplete: {'; '.join(lines)}"
         )
-    return accepted
+    return bool(lines) and not strict
 
 
 def pack_dir(
@@ -117,26 +143,125 @@ def pack_dir_to_bytes(
     return buffer
 
 
-def extract_dir(fileobj: BinaryIO, target_dir: Path | str) -> list[str]:
+class _ExtractionTarFile(tarfile.TarFile):
+    members_left: int | None = None
+    bytes_left: int | None = None
+    written_paths: set[Path] | None = None
+
+    def check_size(self, member: tarfile.TarInfo) -> None:
+        if self.bytes_left is not None:
+            if member.size < 0:
+                raise tarfile.ReadError(f"Negative size for {member.name!r}")
+            if member.size > self.bytes_left:
+                raise TarExtractionLimitError(
+                    f"{member.name!r} exceeds max_total_bytes "
+                    f"({member.size} bytes requested, {self.bytes_left} remaining)"
+                )
+
+    def bounded_data_filter(
+        self, member: tarfile.TarInfo, dest: str
+    ) -> tarfile.TarInfo:
+        filtered = tarfile.data_filter(member, dest)
+        if self.members_left == 0:
+            raise TarExtractionLimitError(f"{member.name!r} exceeds max_members")
+        if filtered.isreg():
+            self.check_size(filtered)
+        return filtered
+
+    @override
+    def makefile(
+        self,
+        tarinfo: tarfile.TarInfo,
+        targetpath: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+    ) -> None:
+        # Charge the actual write, including when tarfile copies a link's target.
+        if self.bytes_left is not None:
+            self.check_size(tarinfo)
+            self.bytes_left -= tarinfo.size
+        super().makefile(tarinfo, targetpath)
+        if self.written_paths is not None:
+            self.written_paths.add(Path(os.fsdecode(targetpath)).resolve())
+
+
+def _validate_quota(name: str, value: int | None, minimum: int) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a non-bool integer")
+    if value < minimum:
+        relation = "greater than zero" if minimum else "non-negative"
+        raise ValueError(f"{name} must be {relation}")
+
+
+def _extract_dir(
+    fileobj: BinaryIO,
+    target_dir: Path | str,
+    max_members: int | None,
+    max_total_bytes: int | None,
+    written_paths: set[Path] | None,
+) -> list[str]:
+    _validate_quota("max_members", max_members, 1)
+    _validate_quota("max_total_bytes", max_total_bytes, 0)
+    target_path = Path(target_dir)
+    target_path.mkdir(parents=True, exist_ok=True)
+    refused: list[str] = []
+    with _ExtractionTarFile.open(fileobj=fileobj, mode="r:*") as tar:
+        tar.members_left = max_members
+        tar.bytes_left = max_total_bytes
+        tar.written_paths = written_paths
+        bounded = max_members is not None or max_total_bytes is not None
+        member_filter = tar.bounded_data_filter if bounded else "data"
+        for member in tar:
+            try:
+                tar.extract(member, target_path, filter=member_filter)
+            except tarfile.FilterError as e:
+                logger.debug(f"Skipping refused tar member {member.name!r}: {e}")
+                refused.append(str(e))
+                continue
+            if tar.members_left is not None:
+                tar.members_left -= 1
+    return refused
+
+
+def extract_dir(
+    fileobj: BinaryIO,
+    target_dir: Path | str,
+    *,
+    max_members: int | None = None,
+    max_total_bytes: int | None = None,
+) -> list[str]:
     """Extract a tar stream into *target_dir*, returning why members were refused.
 
     Uses the ``data`` extraction filter: absolute paths, path traversal, and
     links escaping the destination are refused, while exec bits and in-tree
     symlinks are kept. Refused members are skipped individually — one unsafe
     member (e.g. an agent-created symlink to an absolute path) must not abort
-    the rest of the archive.
+    the rest of the archive. Optional quotas bound accepted members and bytes
+    written to regular files.
     """
-    target_path = Path(target_dir)
-    target_path.mkdir(parents=True, exist_ok=True)
-    refused: list[str] = []
-    with tarfile.open(fileobj=fileobj, mode="r:*") as tar:
-        for member in tar:
-            try:
-                tar.extract(member, target_path, filter="data")
-            except tarfile.FilterError as e:
-                logger.debug(f"Skipping refused tar member {member.name!r}: {e}")
-                refused.append(str(e))
-    return refused
+    return _extract_dir(fileobj, target_dir, max_members, max_total_bytes, None)
+
+
+def extract_dir_with_digests(
+    fileobj: BinaryIO,
+    target_dir: Path | str,
+    *,
+    max_members: int | None = None,
+    max_total_bytes: int | None = None,
+) -> tuple[list[str], dict[str, tuple[str, int]]]:
+    """Return refusals and the final SHA-256 and size of each regular file written."""
+    paths: set[Path] = set()
+    refused = _extract_dir(fileobj, target_dir, max_members, max_total_bytes, paths)
+    root = Path(target_dir).resolve()
+    digests: dict[str, tuple[str, int]] = {}
+    for name in sorted(path.relative_to(root).as_posix() for path in paths):
+        path = root / name
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):  # A later link may have replaced this file.
+            with path.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            digests[name] = (f"sha256:{digest}", info.st_size)
+    return refused, digests
 
 
 def extract_dir_from_file(archive_path: Path | str, target_dir: Path | str) -> None:
