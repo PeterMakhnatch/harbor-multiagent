@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shlex
 import sys
 from collections.abc import Sequence
 
@@ -12,6 +13,8 @@ def normalize_share_values(values: Sequence[str] | None) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for value in values:
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("Share values must not contain control characters.")
         item = value.strip()
         if not item:
             continue
@@ -74,9 +77,9 @@ def retry_share_flags(
 ) -> str:
     parts: list[str] = []
     for org in normalize_share_values(share_orgs):
-        parts.extend(["--share", org])
+        parts.extend(["--share", shlex.quote(org)])
     for user in normalize_share_values(share_users):
-        parts.extend(["--share-user", user])
+        parts.extend(["--share-user", shlex.quote(user)])
     if yes:
         parts.append("--yes")
     return "".join(f" {part}" for part in parts)
