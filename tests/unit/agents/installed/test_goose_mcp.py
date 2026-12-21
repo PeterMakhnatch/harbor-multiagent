@@ -1,6 +1,7 @@
 """Unit tests for Goose MCP server integration and ATIF trajectory support."""
 
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -809,6 +810,239 @@ class TestGooseAtifStreamJson:
         assert context.n_output_tokens == 200
         assert context.n_cache_tokens == 800
         assert context.cost_usd == 0.42
+
+
+@pytest.mark.parametrize(
+    "kind", ["missing", "empty", "directory", "escape", "dangling"]
+)
+def test_unusable_log_removes_stale_trajectory(tmp_path, kind):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    log = logs / "goose.txt"
+    stale = logs / "trajectory.json"
+    stale.write_text("previous run")
+    if kind == "empty":
+        log.touch()
+    elif kind == "directory":
+        log.mkdir()
+    elif kind == "escape":
+        outside = tmp_path / "logs-other"
+        outside.write_text("not part of this run")
+        log.symlink_to(outside)
+    elif kind == "dangling":
+        log.symlink_to(logs / "absent")
+
+    Goose(logs_dir=logs).populate_context_post_run(AgentContext())
+
+    assert not stale.exists()
+
+
+def test_unreadable_log_removes_stale_trajectory(tmp_path, monkeypatch):
+    (tmp_path / "goose.txt").write_text("current run")
+    stale = tmp_path / "trajectory.json"
+    stale.write_text("previous run")
+    agent = Goose(logs_dir=tmp_path)
+
+    def deny_read(self, *args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "read_text", deny_read)
+    agent.populate_context_post_run(AgentContext())
+    assert not stale.exists()
+
+
+def test_log_symlink_inside_directory_decodes_invalid_utf8(tmp_path):
+    target = tmp_path / "session"
+    target.write_bytes(b'{"type":"error","error":"invalid \xff"}')
+    (tmp_path / "goose.txt").symlink_to(target)
+
+    Goose(logs_dir=tmp_path).populate_context_post_run(AgentContext())
+
+    data = json.loads((tmp_path / "trajectory.json").read_text())
+    assert data["steps"][0]["message"] == "[error] invalid \ufffd"
+
+
+def _message(content, **fields):
+    return {
+        "type": "message",
+        "message": {"role": "assistant", "content": content, **fields},
+    }
+
+
+def _convert_events(tmp_path, *events):
+    return Goose(logs_dir=tmp_path)._convert_goose_stream_json_to_atif(
+        "\n".join(map(json.dumps, events)), "session"
+    )
+
+
+def test_malformed_stream_records_do_not_drop_valid_chunks(tmp_path):
+    valid = _message(
+        [
+            None,
+            1,
+            {"type": "text"},
+            {"type": "text", "text": None},
+            {"type": "thinking", "thinking": []},
+            {"type": "thinking", "text": False},
+            {"type": "text", "text": "answer"},
+            {"type": "thinking", "thinking": "reason"},
+        ],
+        id="turn",
+    )
+    events = [
+        None,
+        [],
+        1,
+        "scalar",
+        False,
+        {"type": "message", "message": None},
+        _message([], role=[], id="turn"),
+        _message({}, role="user", id="turn"),
+        valid,
+    ]
+    assert (
+        Goose._parse_goose_stream_json("\n".join(map(json.dumps, events))) == events[5:]
+    )
+    (step,) = _convert_events(tmp_path, *events).steps
+    assert (step.source, step.message, step.reasoning_content) == (
+        "agent",
+        "answer",
+        "reason",
+    )
+
+
+@pytest.mark.parametrize("fields", [{}, {"id": ""}, {"id": []}])
+def test_messages_without_usable_ids_remain_distinct(tmp_path, fields):
+    events = [
+        _message([{"type": "text", "text": text}], **fields) for text in ("one", "two")
+    ]
+    assert [s.message for s in _convert_events(tmp_path, *events).steps] == [
+        "one",
+        "two",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "expected"),
+    [
+        (None, {}),
+        ({"value": []}, {}),
+        ({"value": {"arguments": None}}, {}),
+        ({"value": {"arguments": '{"n": 1}'}}, {"n": 1}),
+        ({"value": {"arguments": [1]}}, {"value": [1]}),
+        ({"value": {"arguments": "false"}}, {"value": False}),
+        ({"value": {"arguments": 0}}, {"value": 0}),
+        ({"value": {"name": 7, "arguments": "oops"}}, {"raw": "oops"}),
+    ],
+)
+def test_malformed_tool_requests_keep_dict_arguments(tmp_path, wrapper, expected):
+    request = {"type": "toolRequest", "toolCall": wrapper}
+    (step,) = _convert_events(
+        tmp_path, _message([request, {**request, "id": []}])
+    ).steps
+    first, second = step.tool_calls
+    assert (
+        first.tool_call_id
+        and second.tool_call_id
+        and first.tool_call_id != second.tool_call_id
+    )
+    for call in step.tool_calls:
+        assert call.function_name == "unknown"
+        assert call.arguments == expected
+
+
+def test_malformed_tool_responses_preserve_valid_text(tmp_path):
+    blocks = [
+        None,
+        "raw",
+        {"type": "text"},
+        {"type": "text", "text": 1},
+        {"type": "text", "text": "one"},
+        {"type": "text", "text": "two"},
+    ]
+    results = [
+        ("", None),
+        (False, {"value": []}),
+        ([], {"value": {"content": "invalid"}}),
+        ("call", {"value": {"content": blocks}}),
+    ]
+    responses = [
+        {"type": "toolResponse", "id": call_id, "toolResult": result}
+        for call_id, result in results
+    ]
+    (step,) = _convert_events(
+        tmp_path,
+        _message([{"type": "toolRequest", "id": "call"}]),
+        _message(responses, role="user"),
+    ).steps
+    assert [(r.source_call_id, r.content) for r in step.observation.results] == [
+        (None, None),
+        (None, None),
+        (None, None),
+        ("call", "one\ntwo"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "value", [True, False, -1, float("nan"), float("inf"), -float("inf"), "4"]
+)
+def test_invalid_usage_is_not_reported(value):
+    usage = Goose._extract_goose_usage(
+        dict.fromkeys(
+            (
+                "input_tokens",
+                "output_tokens",
+                "total_tokens",
+                "cache_read_input_tokens",
+                "cache_write_input_tokens",
+                "cost_usd",
+            ),
+            value,
+        )
+    )
+    assert all(field is None for field in usage)
+
+
+def test_token_counts_require_integers_but_cost_accepts_fractions():
+    usage = Goose._extract_goose_usage({"input_tokens": 1.5, "cost_usd": 0.25})
+    assert usage.input_tokens is None
+    assert usage.cost_usd == 0.25
+    assert Goose._extract_goose_usage({"cost_usd": 10**400}).cost_usd is None
+
+
+@pytest.mark.parametrize(
+    ("usage", "prior", "expected"),
+    [
+        ({}, None, (None, None, None, None)),
+        ({"output_tokens": 0}, 7, (7, 0, 7, 7)),
+        (
+            {"input_tokens": 0, "cache_read_input_tokens": 0, "cost_usd": 0},
+            7,
+            (0, 7, 0, 0),
+        ),
+    ],
+)
+def test_only_reported_usage_updates_context(tmp_path, usage, prior, expected):
+    events = [
+        _message([{"type": "text", "text": "done"}]),
+        {"type": "complete", **usage},
+    ]
+    (tmp_path / "goose.txt").write_text("\n".join(map(json.dumps, events)))
+    context = AgentContext(
+        n_input_tokens=prior,
+        n_output_tokens=prior,
+        n_cache_tokens=prior,
+        cost_usd=prior,
+    )
+
+    Goose(logs_dir=tmp_path).populate_context_post_run(context)
+
+    assert (
+        context.n_input_tokens,
+        context.n_output_tokens,
+        context.n_cache_tokens,
+        context.cost_usd,
+    ) == expected
 
 
 def test_recipe_keeps_task_text_without_generated_evaluation_disclosure(temp_dir):
