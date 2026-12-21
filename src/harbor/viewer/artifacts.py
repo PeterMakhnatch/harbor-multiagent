@@ -5,12 +5,15 @@ recorded relative paths. They never resolve task inputs or run analysis.
 """
 
 import json
-from pathlib import PurePosixPath
-from harbor.viewer.models import FileInfo
+import math
+import unicodedata
 from collections.abc import Collection, Mapping
+from pathlib import PurePosixPath
 from typing import Any, TypedDict
 
 from fastapi import HTTPException
+
+from harbor.viewer.models import FileInfo
 
 
 class InteractionSources(TypedDict):
@@ -20,12 +23,25 @@ class InteractionSources(TypedDict):
     target_runtime: str | None
 
 
+def _finite_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("Non-finite JSON number")
+    return result
+
+
+def _load_json(text: object) -> Any:
+    if not isinstance(text, str):
+        raise ValueError("Expected JSON text")
+    return json.loads(text, parse_constant=_finite_float, parse_float=_finite_float)
+
+
 def json_object(text: str | None, label: str) -> dict[str, Any] | None:
     if text is None:
         return None
     try:
-        result = json.loads(text)
-    except json.JSONDecodeError as error:
+        result = _load_json(text)
+    except (ValueError, RecursionError) as error:
         raise HTTPException(500, f"Failed to parse {label}: {error}") from error
     if not isinstance(result, dict):
         raise HTTPException(500, f"Failed to parse {label}: expected a JSON object")
@@ -34,12 +50,16 @@ def json_object(text: str | None, label: str) -> dict[str, Any] | None:
 
 def json_lines(text: str | None) -> tuple[list[Any], list[dict[str, Any]]]:
     events, errors = [], []
-    for number, line in enumerate((text or "").splitlines(), 1):
+    if text is None:
+        return events, errors
+    if not isinstance(text, str):
+        return events, [{"line_number": 1, "error": "Expected JSON text", "raw": ""}]
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         try:
-            events.append(json.loads(line))
-        except json.JSONDecodeError as error:
+            events.append(_load_json(line))
+        except (ValueError, RecursionError) as error:
             errors.append({"line_number": number, "error": str(error), "raw": line})
     return events, errors
 
@@ -51,6 +71,17 @@ def interaction_sources(
     session = (bridge or {}).get("session")
     state = session.get("state") if isinstance(session, dict) else None
     session_id = state.get("acp_session_id") if isinstance(state, dict) else None
+    target_suffix = (
+        "/" + session_id + ".jsonl"
+        if isinstance(session_id, str)
+        and session_id
+        and "/" not in session_id
+        and "\\" not in session_id
+        and ".." not in session_id
+        and all(unicodedata.category(char) != "Cc" for char in session_id)
+        and PurePosixPath(session_id).name == session_id
+        else None
+    )
     return {
         "user_trajectory": "user-agent/trajectory.json"
         if "user-agent/trajectory.json" in paths
@@ -72,13 +103,13 @@ def interaction_sources(
             (
                 path
                 for path in ordered
-                if isinstance(session_id, str)
-                and session_id
-                and path.startswith("agent/sessions/projects/")
-                and path.endswith("/" + session_id + ".jsonl")
+                if path.startswith("agent/sessions/projects/")
+                and path.endswith(target_suffix)
             ),
             None,
-        ),
+        )
+        if target_suffix is not None
+        else None,
     }
 
 
@@ -105,9 +136,12 @@ def interaction_payload(
 
 def verifier_output(contents: Mapping[str, str | None]) -> dict[str, Any]:
     def optional_object(name: str):
+        text = contents.get(name)
+        if text is None:
+            return None
         try:
-            value = json.loads(contents.get(name) or "null")
-        except json.JSONDecodeError:
+            value = _load_json(text)
+        except (ValueError, RecursionError):
             return None
         return value if isinstance(value, dict) else None
 

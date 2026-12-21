@@ -5,6 +5,7 @@ URLs. Existing /api folder routes remain available
 until the UI migrates; task browsing and viewer utilities are not source reads.
 """
 
+import re
 from typing import Annotated, Literal, Any
 from uuid import UUID
 
@@ -36,6 +37,11 @@ from harbor.server.models import (
 from harbor.viewer.sources.base import ViewerSource
 
 
+def _reject_controls(field: str, value: str | None) -> None:
+    if value is not None and re.search(r"[\x00-\x1f\x7f]", value):
+        raise APIError("invalid_input", f"{field} must not contain control characters.")
+
+
 def register_source_endpoints(app: FastAPI, source: ViewerSource) -> None:
     app.state.source = source
     router = APIRouter(prefix="/api/source")
@@ -48,7 +54,8 @@ def register_source_endpoints(app: FastAPI, source: ViewerSource) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, error: RequestValidationError):
-        if request.scope["route"].path.startswith(router.prefix + "/"):
+        path = getattr(request.scope.get("route"), "path", "")
+        if isinstance(path, str) and path.startswith(router.prefix + "/"):
             return validation_error_response(error)
         return await request_validation_exception_handler(request, error)
 
@@ -73,6 +80,7 @@ def register_source_endpoints(app: FastAPI, source: ViewerSource) -> None:
     ):
         # The target server validates its launch contract. Forward literal env
         # values without resolving templates or redacting secrets on this host.
+        _reject_controls("Idempotency-Key", idempotency_key)
         return await source.submit(body, idempotency_key=idempotency_key)
 
     @router.get("/jobs/{job_id}", response_model=JobResponse)
@@ -93,15 +101,18 @@ def register_source_endpoints(app: FastAPI, source: ViewerSource) -> None:
 
     @router.get("/query/schema", response_model=SchemaResponse)
     async def schema(view: Annotated[str | None, Query(max_length=100)] = None):
+        _reject_controls("view", view)
         return await source.read("schema", {"view": view})
 
     @router.api_route("/download", methods=["GET", "HEAD"])
     async def download(
         request: Request, uri: Annotated[str, Query(min_length=1, max_length=8192)]
     ) -> Response:
-        return await source.download(
-            uri, method=request.method, headers=dict(request.headers)
-        )
+        _reject_controls("uri", uri)
+        headers = dict(request.headers)
+        for name in ("range", "if-range", "if-none-match", "if-modified-since"):
+            _reject_controls(name, headers.get(name))
+        return await source.download(uri, method=request.method, headers=headers)
 
     @router.post("/jobs/{resource_id}/{action}")
     async def control_job(
@@ -123,6 +134,7 @@ def register_source_endpoints(app: FastAPI, source: ViewerSource) -> None:
             IdempotencyKey | None, Header(alias="Idempotency-Key")
         ] = None,
     ):
+        _reject_controls("Idempotency-Key", idempotency_key)
         return await source.control(
             "rollouts", str(resource_id), "retry", {}, idempotency_key=idempotency_key
         )
