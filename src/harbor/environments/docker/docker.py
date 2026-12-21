@@ -368,10 +368,7 @@ class DockerEnvironment(BaseEnvironment):
     def capabilities(self) -> EnvironmentCapabilities:
         return EnvironmentCapabilities(
             stream=(
-                self.type() == EnvironmentType.DOCKER
-                and not self._is_windows_container
-                and not self._uses_compose
-                and not self._enable_egress_control
+                self.type() == EnvironmentType.DOCKER and not self._is_windows_container
             ),
             disable_internet=self._enable_egress_control,
             network_allowlist=self._enable_egress_control,
@@ -1061,10 +1058,16 @@ class DockerEnvironment(BaseEnvironment):
     @override
     async def start(self, force_build: bool):
         stream_context = None
+        # Compose services and egress-controlled containers cannot rely on a
+        # published SSH port, so they stream through `docker exec` instead.
+        uses_compose_stream = self._uses_compose or self._enable_egress_control
         if self.stream_enabled:
-            from harbor.environments.docker.ssh import SSH_PORT, local_context
+            from harbor.environments.docker.ssh import local_context
 
             stream_context = await local_context()
+        if stream_context is not None and not uses_compose_stream:
+            from harbor.environments.docker.ssh import SSH_PORT
+
             self._stream_compose_temp_dir = tempfile.TemporaryDirectory(
                 prefix="harbor-docker-stream-"
             )
@@ -1145,9 +1148,13 @@ class DockerEnvironment(BaseEnvironment):
         await self._upload_environment_dir_after_start()
         await self.ensure_dirs(self._mount_targets(writable_only=True))
         if stream_context is not None:
-            from harbor.environments.docker.ssh import start_ssh
+            from harbor.environments.docker.ssh import start_compose_stream, start_ssh
 
-            self._stream_handle = await start_ssh(self, stream_context)
+            self._stream_handle = (
+                start_compose_stream(self, stream_context)
+                if uses_compose_stream
+                else await start_ssh(self, stream_context)
+            )
 
     @property
     @override
