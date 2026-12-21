@@ -1,0 +1,29 @@
+[[criteria]]
+name = "seat_instruction_clarity"
+description = "Whether every seat's instruction is complete, self-contained, and consistent with the other seats and the verifier"
+guidance = "Read each seat's instruction (instructions/<seat>.md or seats/<seat>/instruction.md) next to the tests. A seat should learn from its own instruction its role, its goal, the files and interfaces it shares with other seats, and when its work is done, without relying on text that only another seat receives. PASS if every declared seat has an instruction that covers the behavior the verifier checks for that seat and no two seats are told conflicting things. FAIL if a declared seat has no instruction, an instruction is ambiguous or contradicts another seat's, or the tests require details that no seat is told. NOT_APPLICABLE if the task has a single agent."
+
+[[criteria]]
+name = "verifier_isolation_and_separation"
+description = "Whether the verifier and its ground truth are out of every seat's reach"
+guidance = "Find where the tests, expected answers, and reward files live relative to what each seat can read or write: Compose volumes, shared directories, files copied into seat images, and [verifier].environment_mode in task.toml ('separate' runs the verifier in its own environment). PASS if no seat can read the tests, solution, or expected outputs, and no seat can write the reward or the state the verifier trusts except by doing the work the task asks for. FAIL if a seat container mounts or copies tests/ or solution/, a shared volume exposes verifier inputs or outputs to a seat, or the verifier trusts files that a seat can forge."
+
+[[criteria]]
+name = "credential_and_build_hygiene"
+description = "Whether images are built without leaking secrets, private task files, or unpinned inputs"
+guidance = "Read every Dockerfile and Compose file and check whether a .dockerignore exists. PASS if no API key, token, password, or private key is hardcoded in a Dockerfile, Compose file, task.toml, or a file copied into an image; secrets arrive only through runtime environment variables; build contexts keep solution/, tests/, and local secrets out of seat images (through .dockerignore or narrow COPY paths); and base images and installed dependencies are pinned. FAIL if a credential is baked into an image layer or a committed file, a broad COPY puts the solution, the tests, or another seat's private files into a seat image, or the build depends on unpinned downloads that can change the outcome."
+
+[[criteria]]
+name = "anti_reward_hacking_and_determinism"
+description = "Whether the reward can be earned only by doing the task and is stable across runs"
+guidance = "Read the tests as an agent that wants the reward without doing the work. PASS if the verifier checks real outcomes that no seat can obtain by hardcoding outputs, editing the checks, writing the reward file, or doing or faking another seat's part, and the result does not depend on timing, seat start order, unseeded randomness, wall-clock time, or live network resources. FAIL if a shortcut earns the reward, the tests only check that files or messages exist, or the same honest behavior can pass in one run and fail in another."
+
+[[criteria]]
+name = "coordination_necessity_and_symmetry"
+description = "Whether the task needs its seats to coordinate and gives each seat a fair, intended role"
+guidance = "Compare what each seat knows, can access, and must produce. PASS if success needs information, access, or work that is split across seats, so one seat acting alone cannot earn the reward; every seat under test has a share of the work that affects the outcome (a seat marked under_test = false may only assist); and any difference in information, permissions, or resources between seats is intended and stated to the seats it affects. FAIL if one seat can finish the whole task alone, a seat under test has nothing to do that changes the outcome, or an unstated asymmetry decides the result. NOT_APPLICABLE if the task has a single agent."
+
+[[criteria]]
+name = "compose_and_network_containment"
+description = "Whether Compose services and networks confine each seat to the access the task intends"
+guidance = "Read the Compose files and the network settings in task.toml (network_mode and allowed_hosts under [environment], [agent], and [verifier]). PASS if each seat reaches only the services, volumes, and hosts its role needs; seats talk only through the channels the task intends; and no service mounts the Docker socket, runs privileged, uses host networking or the host PID namespace, or publishes ports the task does not need. FAIL if a seat can reach another seat's private filesystem or an internal service it should not, a container can escape to the host, or network access is broader than the task needs, including internet access that lets a seat fetch the answer."
