@@ -30,6 +30,8 @@ Content block types: "text", "tool_use", "tool_result", "thinking", "image".
 from __future__ import annotations
 
 import json
+import math
+import sys
 from datetime import datetime, timezone
 from typing import Any
 
@@ -45,10 +47,25 @@ from harbor.models.trajectories import (
 )
 
 
+def _nonneg_int(v: Any) -> int | None:
+    return v if type(v) is int and v >= 0 else None
+
+
+def _nonneg_finite_float(v: Any) -> float | None:
+    if type(v) in (int, float) and 0 <= v <= sys.float_info.max:
+        return float(v)
+    return None
+
+
 def _iso_from_ms(ts: Any) -> str | None:
     if not isinstance(ts, (int, float)) or isinstance(ts, bool):
         return None
-    return datetime.fromtimestamp(ts / 1000, tz=timezone.utc).isoformat()
+    if isinstance(ts, float) and not math.isfinite(ts):
+        return None
+    try:
+        return datetime.fromtimestamp(ts / 1000, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _split_blocks(
@@ -96,6 +113,21 @@ def _normalize_tool_result_content(content: Any) -> str | None:
     return json.dumps(content, ensure_ascii=False)
 
 
+class SessionMetrics(Metrics):
+    def add(self, raw: dict[str, Any]) -> Metrics | None:
+        metrics = _build_metrics(raw)
+        if metrics is None:
+            return None
+        for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "cost_usd"):
+            if (value := getattr(metrics, key)) is not None:
+                setattr(self, key, (getattr(self, key) or 0) + value)
+        return metrics
+
+    def totals(self) -> tuple[int | None, int | None, int | None, float | None]:
+        cost = _nonneg_finite_float(self.cost_usd)
+        return self.prompt_tokens, self.completion_tokens, self.cached_tokens, cost
+
+
 def _build_metrics(raw: dict[str, Any]) -> Metrics | None:
     if not raw:
         return None
@@ -104,24 +136,18 @@ def _build_metrics(raw: dict[str, Any]) -> Metrics | None:
     cache_read = raw.get("cacheReadTokens")
     cache_write = raw.get("cacheWriteTokens")
     cost = raw.get("cost")
-    if all(
-        v is None for v in (input_tokens, output_tokens, cache_read, cache_write, cost)
-    ):
-        return None
-
     extra: dict[str, Any] = {}
-    if isinstance(cache_write, int):
+    if (cache_write := _nonneg_int(cache_write)) is not None:
         extra["cache_write_tokens"] = cache_write
 
-    return Metrics(
-        prompt_tokens=input_tokens if isinstance(input_tokens, int) else None,
-        completion_tokens=output_tokens if isinstance(output_tokens, int) else None,
-        cached_tokens=cache_read if isinstance(cache_read, int) else None,
-        cost_usd=float(cost)
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool)
-        else None,
+    metrics = Metrics(
+        prompt_tokens=_nonneg_int(input_tokens),
+        completion_tokens=_nonneg_int(output_tokens),
+        cached_tokens=_nonneg_int(cache_read),
+        cost_usd=_nonneg_finite_float(cost),
         extra=extra or None,
     )
+    return metrics if any(v is not None for _, v in metrics) else None
 
 
 def _attach_tool_results(
@@ -161,12 +187,14 @@ def _join_text(parts: list[str]) -> str:
 
 
 def convert_messages_to_trajectory(
-    messages_doc: dict[str, Any],
+    messages_doc: Any,
     *,
     agent_name: str,
     agent_version: str,
 ) -> Trajectory:
     """Convert a parsed Cline `*.messages.json` document into an ATIF Trajectory."""
+    if not isinstance(messages_doc, dict):
+        raise ValueError("messages.json must contain an object")
     session_id = str(messages_doc.get("sessionId") or "unknown")
     messages = messages_doc.get("messages") or []
     if not isinstance(messages, list) or not messages:
@@ -176,16 +204,12 @@ def convert_messages_to_trajectory(
     for msg in messages:
         if isinstance(msg, dict) and msg.get("role") == "assistant":
             mi = msg.get("modelInfo")
-            if isinstance(mi, dict) and isinstance(mi.get("id"), str):
+            if isinstance(mi, dict) and isinstance(mi.get("id"), str) and mi["id"]:
                 default_model = mi["id"]
                 break
 
     steps: list[Step] = []
-    total_prompt = 0
-    total_completion = 0
-    total_cached = 0
-    total_cost = 0.0
-    saw_any_metrics = False
+    usage = SessionMetrics()
 
     for msg in messages:
         if not isinstance(msg, dict):
@@ -229,22 +253,13 @@ def convert_messages_to_trajectory(
             metrics_raw = (
                 msg.get("metrics") if isinstance(msg.get("metrics"), dict) else {}
             )
-            metrics = _build_metrics(metrics_raw or {})
-            if metrics is not None:
-                saw_any_metrics = True
-                if isinstance(metrics_raw.get("inputTokens"), int):
-                    total_prompt += metrics_raw["inputTokens"]
-                if isinstance(metrics_raw.get("outputTokens"), int):
-                    total_completion += metrics_raw["outputTokens"]
-                if isinstance(metrics_raw.get("cacheReadTokens"), int):
-                    total_cached += metrics_raw["cacheReadTokens"]
-                c = metrics_raw.get("cost")
-                if isinstance(c, (int, float)) and not isinstance(c, bool):
-                    total_cost += float(c)
+            metrics = usage.add(metrics_raw or {})
 
             model_info = (
                 msg.get("modelInfo") if isinstance(msg.get("modelInfo"), dict) else {}
             )
+            if model_info and not isinstance(model_info.get("id"), str):
+                model_info = None
 
             tool_calls_list: list[ToolCall] | None = None
             if tool_uses:
@@ -285,11 +300,12 @@ def convert_messages_to_trajectory(
     if not steps:
         raise ValueError("No convertible messages found")
 
+    prompt, completion, cached, cost = usage.totals()
     final_metrics = FinalMetrics(
-        total_prompt_tokens=total_prompt if saw_any_metrics else None,
-        total_completion_tokens=total_completion if saw_any_metrics else None,
-        total_cached_tokens=total_cached if saw_any_metrics else None,
-        total_cost_usd=total_cost if saw_any_metrics else None,
+        total_prompt_tokens=prompt,
+        total_completion_tokens=completion,
+        total_cached_tokens=cached,
+        total_cost_usd=cost,
         total_steps=len(steps),
     )
 

@@ -1,5 +1,7 @@
 """Unit tests for the Cline CLI → ATIF trajectory converter."""
 
+import sys
+
 import pytest
 
 from harbor.agents.installed.cline.trajectory import convert_messages_to_trajectory
@@ -257,3 +259,70 @@ def test_empty_messages_raises():
             agent_name="cline-cli",
             agent_version="v",
         )
+
+
+def _convert(*messages):
+    return convert_messages_to_trajectory(
+        _doc(list(messages)), agent_name="cline-cli", agent_version="v"
+    )
+
+
+@pytest.mark.parametrize("ts", [True, 10**400, 1e300, float("nan"), float("inf")])
+def test_invalid_timestamp_omits_only_the_timestamp(ts):
+    step = _convert({"role": "assistant", "content": "answer", "ts": ts}).steps[0]
+    assert step.timestamp is None
+    assert step.message == "answer"
+
+
+@pytest.mark.parametrize("bad", [True, -1, "7", float("nan"), float("inf")])
+def test_invalid_metrics_are_absent_from_step_and_totals(bad):
+    fields = (
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "cacheWriteTokens",
+        "cost",
+    )
+    traj = _convert({"role": "assistant", "metrics": dict.fromkeys(fields, bad)})
+    assert traj.steps[0].metrics is None
+    assert traj.final_metrics.model_dump(exclude_none=True) == {"total_steps": 1}
+
+
+def test_partial_metrics_sum_only_reported_fields():
+    traj = _convert(
+        {"role": "user", "content": "q", "metrics": {"cost": 5}},
+        {"role": "assistant", "metrics": {}},
+        {"role": "assistant", "metrics": {"inputTokens": 2, "outputTokens": 1.0}},
+        {"role": "assistant", "metrics": {"inputTokens": 3, "cacheReadTokens": 0}},
+        {"role": "assistant", "metrics": {"cacheWriteTokens": 0, "cost": 10**400}},
+    )
+    assert traj.steps[1].metrics is None
+    assert traj.steps[2].metrics.model_dump(exclude_none=True) == {"prompt_tokens": 2}
+    assert traj.steps[4].metrics.model_dump(exclude_none=True) == {
+        "extra": {"cache_write_tokens": 0}
+    }
+    assert traj.final_metrics.model_dump(exclude_none=True) == {
+        "total_steps": 5,
+        "total_prompt_tokens": 5,
+        "total_cached_tokens": 0,
+    }
+
+
+def test_overflowed_cost_total_stays_absent_after_later_reports():
+    costs = (sys.float_info.max, sys.float_info.max, 1)
+    traj = _convert(*({"role": "assistant", "metrics": {"cost": c}} for c in costs))
+    assert [step.metrics.cost_usd for step in traj.steps] == list(costs)
+    assert traj.final_metrics.total_cost_usd is None
+
+
+def test_invalid_model_ids_fall_back_to_first_nonempty_string():
+    traj = _convert(
+        *({"role": "assistant", "modelInfo": {"id": i}} for i in ("", 7, "m", []))
+    )
+    assert traj.agent.model_name == "m"
+    assert [step.model_name for step in traj.steps] == ["m"] * 4
+
+
+def test_non_object_session_raises_value_error():
+    with pytest.raises(ValueError, match="object"):
+        convert_messages_to_trajectory([], agent_name="cline-cli", agent_version="v")

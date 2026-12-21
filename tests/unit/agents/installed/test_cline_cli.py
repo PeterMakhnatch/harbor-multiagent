@@ -495,3 +495,116 @@ async def test_local_tarball_uploads_match_install_and_plugin_consumers(tmp_path
     assert "npm install -g --ignore-scripts -- /tmp/runtime-cline-cli.tgz" in commands
     setup = agent.create_run_agent_commands("continue")[0].command
     assert "tar -xzf /tmp/runtime-cline-plugin.tgz" in setup
+
+
+def _write_session(logs, metrics):
+    path = logs / "sessions" / "one" / "one.messages.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps({"messages": [{"role": "assistant", "metrics": metrics}]})
+    )
+    return path
+
+
+@pytest.mark.parametrize("level", ["sessions", "session", "file", "internal_dir"])
+def test_linked_sessions_do_not_supply_usage_or_trajectory(tmp_path, level):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    outside = logs / "other" if level == "internal_dir" else tmp_path / "outside"
+    source = _write_session(outside, {"inputTokens": 123})
+    sessions = logs / "sessions"
+    if level == "sessions":
+        sessions.symlink_to(source.parent.parent, target_is_directory=True)
+    elif level in ("session", "internal_dir"):
+        sessions.mkdir()
+        (sessions / "one").symlink_to(source.parent, target_is_directory=True)
+    else:
+        (sessions / "one").mkdir(parents=True)
+        (sessions / "one" / source.name).symlink_to(source)
+    context = AgentContext()
+    ClineCli(logs_dir=logs).populate_context_post_run(context)
+    assert context.n_input_tokens is None
+    assert not (logs / "trajectory.json").exists()
+
+
+def test_discovery_ignores_non_regular_messages(tmp_path):
+    good = _write_session(tmp_path, {"outputTokens": 1})
+    (good.parent / "newer.messages.json").mkdir()
+    context = AgentContext()
+    ClineCli(logs_dir=tmp_path).populate_context_post_run(context)
+    assert context.n_output_tokens == 1
+
+
+@pytest.mark.parametrize("session", [None, b"{", b"[]"])
+def test_missing_or_invalid_session_removes_stale_trajectory(tmp_path, session):
+    trajectory = tmp_path / "trajectory.json"
+    trajectory.write_text("stale")
+    if session is not None:
+        _write_session(tmp_path, {}).write_bytes(session)
+    ClineCli(logs_dir=tmp_path).populate_context_post_run(AgentContext())
+    assert not trajectory.exists()
+
+
+@pytest.mark.parametrize(
+    "metrics,expected",
+    [
+        ({}, {}),
+        (
+            {"outputTokens": 0, "cacheReadTokens": False, "cost": -1},
+            {"n_output_tokens": 0},
+        ),
+        (
+            {"cacheReadTokens": 3, "inputTokens": float("nan"), "cost": float("inf")},
+            {"n_cache_tokens": 3},
+        ),
+    ],
+)
+def test_usage_is_independent_of_conversion(tmp_path, metrics, expected):
+    _write_session(tmp_path, metrics)
+    context = AgentContext()
+    with patch(
+        "harbor.agents.installed.cline.cline.convert_messages_to_trajectory",
+        side_effect=ValueError,
+    ):
+        ClineCli(logs_dir=tmp_path).populate_context_post_run(context)
+    assert context.model_dump(exclude_none=True) == expected
+    assert not (tmp_path / "trajectory.json").exists()
+
+
+def test_exclusive_write_does_not_replace_existing_file_or_lose_usage(tmp_path):
+    _write_session(tmp_path, {"inputTokens": 4, "cost": 0})
+    trajectory = tmp_path / "trajectory.json"
+    trajectory.write_text("keep")
+    context = AgentContext()
+    with patch.object(Path, "unlink", side_effect=PermissionError):
+        ClineCli(logs_dir=tmp_path).populate_context_post_run(context)
+    assert trajectory.read_text() == "keep"
+    assert context.model_dump(exclude_none=True) == {
+        "n_input_tokens": 4,
+        "cost_usd": 0.0,
+    }
+
+
+def test_session_is_read_once_with_replacement_decoding(tmp_path, monkeypatch):
+    session = _write_session(tmp_path, {})
+    session.write_bytes(
+        b'{"messages":[{"role":"assistant","content":"\xff","metrics":{"inputTokens":7}}]}'
+    )
+    read_text = Path.read_text
+
+    def consume(path, *args, **kwargs):
+        text = read_text(path, *args, **kwargs)
+        if path == session:
+            session.unlink()
+        return text
+
+    monkeypatch.setattr(Path, "read_text", consume)
+    context = AgentContext()
+    ClineCli(logs_dir=tmp_path).populate_context_post_run(context)
+    trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+    assert trajectory["steps"][0]["message"] == "\ufffd"
+    assert (
+        context.n_input_tokens
+        == trajectory["final_metrics"]["total_prompt_tokens"]
+        == 7
+    )
