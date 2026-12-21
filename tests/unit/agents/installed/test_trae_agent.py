@@ -3,7 +3,9 @@
 import json
 import os
 from unittest.mock import patch
+from uuid import UUID
 
+import pytest
 import yaml
 
 from harbor.agents.factory import AgentFactory
@@ -142,6 +144,107 @@ class TestTraeAgentTrajectoryConverter:
         validator = TrajectoryValidator()
         is_valid = validator.validate(trajectory.to_json_dict(), validate_images=False)
         assert is_valid, f"Validation errors: {validator.errors}"
+
+    @pytest.mark.parametrize("invalid", [None, {"unexpected": True}])
+    def test_non_list_collections_do_not_hide_valid_steps(self, temp_dir, invalid):
+        agent = TraeAgent(logs_dir=temp_dir, model_name="openai/gpt-4o")
+        raw = {"llm_interactions": invalid, "agent_steps": [None, {"error": "failed"}]}
+        assert (
+            agent._convert_trajectory_to_atif(raw).steps[0].message == "[error] failed"
+        )
+
+        raw = {
+            "llm_interactions": [_make_interaction(content="ok")],
+            "agent_steps": invalid,
+        }
+        assert agent._convert_trajectory_to_atif(raw).steps[0].message == "ok"
+
+    def test_malformed_entries_preserve_messages_and_matching_tool_results(
+        self, temp_dir
+    ):
+        agent = TraeAgent(logs_dir=temp_dir, model_name="openai/gpt-4o")
+        raw = {
+            "llm_interactions": [
+                None,
+                {"response": []},
+                {
+                    "response": {
+                        "content": 0,
+                        "usage": [],
+                        "tool_calls": {"name": "bad"},
+                    }
+                },
+                {
+                    "response": {
+                        "content": None,
+                        "tool_calls": [
+                            False,
+                            {"call_id": 2, "name": 3},
+                            {"call_id": "a", "name": ""},
+                            {"call_id": "b", "name": "bash"},
+                        ],
+                    }
+                },
+            ],
+            "agent_steps": [
+                None,
+                {"tool_results": "invalid"},
+                {
+                    "tool_results": [
+                        False,
+                        {"call_id": []},
+                        {"call_id": "", "result": "ignored"},
+                        {"call_id": "a", "result": 0},
+                        {"call_id": "b", "result": "ignored", "error": 42},
+                    ]
+                },
+            ],
+        }
+        empty, numeric, tools = agent._convert_trajectory_to_atif(raw).steps
+        assert empty.message == "[empty response]"
+        assert numeric.message == "0"
+        assert numeric.metrics is None
+        assert numeric.tool_calls is None
+        assert tools.message == "[tool call: unknown, unknown, bash]"
+        assert [tc.tool_call_id for tc in tools.tool_calls] == ["", "a", "b"]
+        assert [(r.source_call_id, r.content) for r in tools.observation.results] == [
+            ("a", "0"),
+            ("b", "42"),
+        ]
+
+    @pytest.mark.parametrize("invalid", [None, "", 123])
+    def test_model_and_session_fallback(self, temp_dir, invalid):
+        agent = TraeAgent(logs_dir=temp_dir, model_name="openai/gpt-4o")
+        raw = {"model": invalid, "session_id": invalid, "llm_interactions": [{}]}
+        trajectory = agent._convert_trajectory_to_atif(raw)
+        assert UUID(trajectory.session_id).version == 4
+        assert (
+            trajectory.agent.model_name
+            == trajectory.steps[0].model_name
+            == agent.model_name
+        )
+
+    @pytest.mark.parametrize("error_only", [False, True])
+    def test_only_valid_timestamps_are_preserved(self, temp_dir, error_only):
+        agent = TraeAgent(logs_dir=temp_dir, model_name="openai/gpt-4o")
+        valid = "2026-01-01T12:30:00Z"
+        records = [
+            {"timestamp": ts, "error": "failed"}
+            for ts in (None, 123, "", " ", "yesterday", valid)
+        ]
+        key = "agent_steps" if error_only else "llm_interactions"
+        trajectory = agent._convert_trajectory_to_atif(
+            {key: records, "session_id": "session-1"}
+        )
+        assert trajectory.session_id == "session-1"
+        assert [s.timestamp for s in trajectory.steps] == [
+            None,
+            None,
+            None,
+            None,
+            None,
+            valid,
+        ]
 
     def test_single_tool_call_step(self, temp_dir):
         agent = TraeAgent(
@@ -471,6 +574,51 @@ class TestTraeAgentMetrics:
         assert trajectory.steps[0].metrics.cached_tokens is None
         assert trajectory.final_metrics.total_cached_tokens is None
 
+    @pytest.mark.parametrize("invalid", [True, False, -1, None, 2.5, "7"])
+    @pytest.mark.parametrize("reported", ["input_tokens", "output_tokens"])
+    def test_partial_usage_preserves_zero_and_ignores_invalid_counts(
+        self, temp_dir, invalid, reported
+    ):
+        agent = TraeAgent(logs_dir=temp_dir, model_name="openai/gpt-4o")
+        usage = dict.fromkeys(
+            ("input_tokens", "output_tokens", "cache_read_input_tokens"), invalid
+        )
+        raw = {
+            "llm_interactions": [
+                {"response": {"usage": counts}}
+                for counts in (
+                    usage,
+                    {**usage, reported: 0},
+                    {"cache_read_input_tokens": 3},
+                )
+            ]
+        }
+        trajectory = agent._convert_trajectory_to_atif(raw)
+        missing, zero, cached = trajectory.steps
+        assert missing.metrics is None
+        expected = (0, None) if reported == "input_tokens" else (None, 0)
+        assert (zero.metrics.prompt_tokens, zero.metrics.completion_tokens) == expected
+        assert zero.metrics.cached_tokens is None
+        assert cached.metrics.cached_tokens == 3
+        totals = trajectory.final_metrics
+        assert (totals.total_prompt_tokens, totals.total_completion_tokens) == expected
+        assert totals.total_cached_tokens == 3
+
+    def test_error_only_context_has_unknown_usage(self, temp_dir):
+        agent = TraeAgent(logs_dir=temp_dir, model_name="openai/gpt-4o")
+        raw = {"llm_interactions": [None], "agent_steps": [{"error": "failed"}]}
+        (temp_dir / agent._TRAJECTORY_FILENAME).write_text(json.dumps(raw))
+        context = AgentContext(
+            n_input_tokens=1, n_output_tokens=2, n_cache_tokens=3, cost_usd=0.5
+        )
+        agent.populate_context_post_run(context)
+        atif = json.loads((temp_dir / "trajectory.json").read_text())
+        assert atif["steps"][0]["message"] == "[error] failed"
+        assert context.n_input_tokens is None
+        assert context.n_output_tokens is None
+        assert context.n_cache_tokens is None
+        assert context.cost_usd is None
+
     def test_populate_context_post_run(self, temp_dir):
         agent = TraeAgent(
             logs_dir=temp_dir, model_name="anthropic/claude-sonnet-4-20250514"
@@ -503,12 +651,15 @@ class TestTraeAgentMetrics:
         agent = TraeAgent(
             logs_dir=temp_dir, model_name="anthropic/claude-sonnet-4-20250514"
         )
+        atif_path = temp_dir / "trajectory.json"
+        atif_path.write_text("stale")
         context = AgentContext()
         agent.populate_context_post_run(context)
 
         # Context should be untouched when there's no trajectory
         assert context.n_input_tokens is None
         assert context.n_output_tokens is None
+        assert not atif_path.exists()
 
     def test_populate_context_malformed_trajectory(self, temp_dir):
         agent = TraeAgent(
@@ -518,11 +669,68 @@ class TestTraeAgentMetrics:
         traj_path = temp_dir / TraeAgent._TRAJECTORY_FILENAME
         traj_path.write_text("not json{{{")
 
+        atif_path = temp_dir / "trajectory.json"
+        atif_path.write_text("stale")
         context = AgentContext()
         agent.populate_context_post_run(context)
 
         # Context should be untouched when trajectory is malformed
         assert context.n_input_tokens is None
+        assert not atif_path.exists()
+
+    @pytest.mark.parametrize("payload", [None, ["not an object"], 7, "text"])
+    def test_reject_non_object_json(self, temp_dir, payload):
+        agent = TraeAgent(logs_dir=temp_dir, model_name="openai/gpt-4o")
+        (temp_dir / agent._TRAJECTORY_FILENAME).write_text(json.dumps(payload))
+        assert agent._load_trajectory() is None
+
+    def test_loads_contained_file_with_invalid_utf8(self, temp_dir):
+        agent = TraeAgent(logs_dir=temp_dir, model_name="openai/gpt-4o")
+        target = temp_dir / "raw.json"
+        target.write_bytes(b'{"task":"bad \xff"}')
+        (temp_dir / agent._TRAJECTORY_FILENAME).symlink_to(target)
+        assert agent._load_trajectory() == {"task": "bad \ufffd"}
+
+    @pytest.mark.parametrize("kind", ["outside", "directory", "loop"])
+    def test_rejected_input_clears_stale_atif(self, tmp_path, kind):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        agent = TraeAgent(logs_dir=logs, model_name="openai/gpt-4o")
+        source = logs / agent._TRAJECTORY_FILENAME
+        if kind == "outside":
+            outside = tmp_path / "other-run.json"
+            outside.write_text(json.dumps(_make_trajectory([_make_interaction()])))
+            source.symlink_to(outside)
+        elif kind == "directory":
+            source.mkdir()
+        else:
+            source.symlink_to(source)
+        output = logs / "trajectory.json"
+        output.write_text("stale")
+        context = AgentContext()
+        agent.populate_context_post_run(context)
+        assert not output.exists()
+        assert context.n_input_tokens is None
+
+    def test_output_link_cannot_be_overwritten_when_unlink_fails(self, tmp_path):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        agent = TraeAgent(logs_dir=logs, model_name="openai/gpt-4o")
+        raw = _make_trajectory([_make_interaction(cache_read_input_tokens=3)])
+        (logs / agent._TRAJECTORY_FILENAME).write_text(json.dumps(raw))
+        target = tmp_path / "other-run.json"
+        target.write_text("keep")
+        output = logs / "trajectory.json"
+        output.symlink_to(target)
+        context = AgentContext()
+        with patch.object(type(output), "unlink", side_effect=PermissionError):
+            agent.populate_context_post_run(context)
+        assert target.read_text() == "keep"
+        assert (
+            context.n_input_tokens,
+            context.n_output_tokens,
+            context.n_cache_tokens,
+        ) == (100, 50, 3)
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,10 @@
 import json
 import shlex
 import uuid
+from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import replace
+from datetime import datetime
 from typing import Annotated, Any, override
 
 import yaml
@@ -49,6 +52,29 @@ _PROVIDER_MAP: dict[str, str] = {
     "azure": "azure",
     "ollama": "ollama",
 }
+
+
+def _dict_entries(value: Any) -> Iterator[dict[str, Any]]:
+    if isinstance(value, list):
+        for entry in value:
+            if isinstance(entry, dict):
+                yield entry
+
+
+def _nonempty_str(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _timestamp(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        with suppress(ValueError):
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return value
+    return None
+
+
+def _nonneg_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
 
 
 class TraeAgentOptions(InstalledAgentOptions):
@@ -320,12 +346,14 @@ class TraeAgent(BaseInstalledAgent):
 
     def _load_trajectory(self) -> dict[str, Any] | None:
         """Load the trae-agent trajectory JSON file."""
-        trajectory_path = self.logs_dir / self._TRAJECTORY_FILENAME
-        if not trajectory_path.exists():
-            return None
         try:
-            return json.loads(trajectory_path.read_text())
-        except (json.JSONDecodeError, OSError) as e:
+            root = self.logs_dir.resolve()
+            path = (root / self._TRAJECTORY_FILENAME).resolve(strict=True)
+            if not path.is_relative_to(root) or not path.is_file():
+                return None
+            parsed = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            return parsed if isinstance(parsed, dict) else None
+        except (OSError, RuntimeError, ValueError) as e:
             self.logger.debug(f"Failed to load trae-agent trajectory: {e}")
             return None
 
@@ -354,55 +382,59 @@ class TraeAgent(BaseInstalledAgent):
           {call_id, result, success, error}
         - Top-level: start_time, end_time, model, success, execution_time
         """
-        interactions = raw.get("llm_interactions", [])
-        agent_steps = raw.get("agent_steps", [])
-        if not interactions and not agent_steps:
-            return None
+        agent_steps = raw.get("agent_steps")
 
         # Build a lookup from call_id -> tool result string using agent_steps
         tool_results_by_call_id: dict[str, str] = {}
-        for agent_step in agent_steps:
-            for tr in agent_step.get("tool_results", []) or []:
-                call_id = tr.get("call_id", "")
+        for agent_step in _dict_entries(agent_steps):
+            for tr in _dict_entries(agent_step.get("tool_results")):
+                call_id = _nonempty_str(tr.get("call_id"))
                 if call_id:
-                    result = tr.get("result", "")
-                    error = tr.get("error", "")
-                    tool_results_by_call_id[call_id] = error if error else str(result)
+                    tool_results_by_call_id[call_id] = str(
+                        tr.get("error") or tr.get("result", "")
+                    )
 
         steps: list[Step] = []
         step_id = 1
-        total_input_tokens = 0
-        total_output_tokens = 0
+        total_input_tokens: int | None = None
+        total_output_tokens: int | None = None
         total_cached_tokens = 0
-        model_name = raw.get("model") or self.model_name
+        model_name = _nonempty_str(raw.get("model")) or self.model_name
 
-        for interaction in interactions:
-            response = interaction.get("response", {})
-            usage = response.get("usage", {})
-            content = response.get("content", "") or ""
-            tool_calls_data = response.get("tool_calls") or []
-            timestamp = interaction.get("timestamp")
+        for interaction in _dict_entries(raw.get("llm_interactions")):
+            response = interaction.get("response")
+            if not isinstance(response, dict):
+                response = {}
+            usage = response.get("usage")
+            if not isinstance(usage, dict):
+                usage = {}
+            content = response.get("content")
+            content = "" if content is None else str(content)
 
-            input_tokens = usage.get("input_tokens", 0)
-            output_tokens = usage.get("output_tokens", 0)
-            cached_tokens = usage.get("cache_read_input_tokens", 0)
-            total_input_tokens += input_tokens
-            total_output_tokens += output_tokens
-            total_cached_tokens += cached_tokens
+            input_tokens = _nonneg_int(usage.get("input_tokens"))
+            output_tokens = _nonneg_int(usage.get("output_tokens"))
+            cached_tokens = _nonneg_int(usage.get("cache_read_input_tokens")) or None
+            if input_tokens is not None:
+                total_input_tokens = (total_input_tokens or 0) + input_tokens
+            if output_tokens is not None:
+                total_output_tokens = (total_output_tokens or 0) + output_tokens
+            total_cached_tokens += cached_tokens or 0
 
-            step_metrics = Metrics(
-                prompt_tokens=input_tokens,
-                completion_tokens=output_tokens,
-                cached_tokens=cached_tokens if cached_tokens else None,
-            )
+            step_metrics = None
+            if (input_tokens, output_tokens, cached_tokens) != (None, None, None):
+                step_metrics = Metrics(
+                    prompt_tokens=input_tokens,
+                    completion_tokens=output_tokens,
+                    cached_tokens=cached_tokens,
+                )
 
             # Build ATIF tool calls and observations
             atif_tool_calls: list[ToolCall] = []
             observation_results: list[ObservationResult] = []
 
-            for tc in tool_calls_data:
-                call_id = tc.get("call_id", "")
-                tool_name = tc.get("name", "unknown")
+            for tc in _dict_entries(response.get("tool_calls")):
+                call_id = _nonempty_str(tc.get("call_id")) or ""
+                tool_name = _nonempty_str(tc.get("name")) or "unknown"
                 tool_args = self._parse_tool_args(tc.get("arguments"))
 
                 atif_tool_calls.append(
@@ -440,7 +472,7 @@ class TraeAgent(BaseInstalledAgent):
             steps.append(
                 Step(
                     step_id=step_id,
-                    timestamp=timestamp,
+                    timestamp=_timestamp(interaction.get("timestamp")),
                     source="agent",
                     message=message,
                     model_name=model_name,
@@ -453,15 +485,15 @@ class TraeAgent(BaseInstalledAgent):
 
         # Capture agent_steps that errored without a corresponding llm_interaction
         # (e.g. LLM response parse failures where llm_interactions is empty).
-        if not interactions:
-            for agent_step in agent_steps:
+        if not steps:
+            for agent_step in _dict_entries(agent_steps):
                 error = agent_step.get("error")
                 if not error:
                     continue
                 steps.append(
                     Step(
                         step_id=step_id,
-                        timestamp=agent_step.get("timestamp"),
+                        timestamp=_timestamp(agent_step.get("timestamp")),
                         source="agent",
                         message=f"[error] {error}",
                         model_name=model_name,
@@ -481,7 +513,7 @@ class TraeAgent(BaseInstalledAgent):
 
         return Trajectory(
             schema_version="ATIF-v1.6",
-            session_id=raw.get("session_id", str(uuid.uuid4())),
+            session_id=_nonempty_str(raw.get("session_id")) or str(uuid.uuid4()),
             agent=Agent(
                 name="trae-agent",
                 version=self.version() or "unknown",
@@ -493,6 +525,10 @@ class TraeAgent(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        with suppress(OSError):
+            trajectory_path.unlink(missing_ok=True)
+
         raw = self._load_trajectory()
         if not raw:
             self.logger.debug("No trae-agent trajectory file found")
@@ -508,11 +544,9 @@ class TraeAgent(BaseInstalledAgent):
             self.logger.debug("Failed to convert trae-agent trajectory to ATIF")
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            with trajectory_path.open("x", encoding="utf-8") as f:
+                f.write(format_trajectory_json(trajectory.to_json_dict()))
             self.logger.debug(f"Wrote trae-agent trajectory to {trajectory_path}")
         except OSError as exc:
             self.logger.debug(
@@ -522,6 +556,6 @@ class TraeAgent(BaseInstalledAgent):
         if trajectory.final_metrics:
             m = trajectory.final_metrics
             context.cost_usd = m.total_cost_usd
-            context.n_input_tokens = m.total_prompt_tokens or 0
-            context.n_output_tokens = m.total_completion_tokens or 0
-            context.n_cache_tokens = m.total_cached_tokens or 0
+            context.n_input_tokens = m.total_prompt_tokens
+            context.n_output_tokens = m.total_completion_tokens
+            context.n_cache_tokens = m.total_cached_tokens
