@@ -90,11 +90,27 @@ class StepResult(BaseModel):
     verifier: TimingInfo | None = None
 
 
+SeatTraceStatus = Literal[
+    "written",
+    "already_present",
+    "filtered",
+    "unsupported",
+    "missing",
+    "ambiguous",
+    "adapter_missing",
+    "download_failed",
+    "conversion_failed",
+]
+
+
 class SeatResult(BaseModel):
     """One seat's agent run, recorded like a step's."""
 
     seat: str
     under_test: bool
+    native_atif_v2: SeatTraceStatus | None = Field(
+        default=None, exclude_if=lambda status: status is None
+    )
     agent_info: AgentInfo | None = None
     agent_result: AgentContext | None = None
     agent_setup: TimingInfo | None = None
