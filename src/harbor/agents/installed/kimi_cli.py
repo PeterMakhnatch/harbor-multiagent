@@ -1,7 +1,9 @@
 from dataclasses import replace
 import json
+import os
 import shlex
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, override
 
 from litellm.utils import get_model_info
@@ -94,6 +96,15 @@ _OUTPUT_FILENAME = "kimi-cli.txt"
 _STDERR_FILENAME = "kimi-cli.stderr.log"
 
 
+def _non_negative_int(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _wire_string(payload: dict[str, Any], key: str) -> str:
+    value = payload.get(key)
+    return value if isinstance(value, str) else ""
+
+
 @dataclass
 class _PendingToolCall:
     call_id: str
@@ -117,10 +128,10 @@ class _WireStep:
         buf = self.pending_tool.arguments_buffer
         try:
             arguments = json.loads(buf) if buf else {}
-        except json.JSONDecodeError:
-            arguments = {"raw": buf} if buf else {}
+        except (json.JSONDecodeError, RecursionError):
+            arguments = buf
         if not isinstance(arguments, dict):
-            arguments = {"value": arguments}
+            arguments = {"raw": arguments}
         self.tool_calls.append(
             {
                 "id": self.pending_tool.call_id,
@@ -353,6 +364,15 @@ class KimiCli(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        try:
+            if self.logs_dir.is_symlink() or not self.logs_dir.is_dir():
+                return
+            if trajectory_path.is_symlink() or trajectory_path.is_file():
+                trajectory_path.unlink()
+        except OSError as exc:
+            self.logger.debug("Failed to remove stale %s: %s", trajectory_path, exc)
+
         events = self._parse_wire_events()
         if not events:
             return
@@ -364,11 +384,11 @@ class KimiCli(BaseInstalledAgent):
         if not trajectory:
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(trajectory_path, flags, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(format_trajectory_json(trajectory.to_json_dict()))
         except OSError as exc:
             self.logger.debug(
                 f"Failed to write trajectory file {trajectory_path}: {exc}"
@@ -543,15 +563,31 @@ class KimiCli(BaseInstalledAgent):
         )
         await self.exec_as_agent(environment, command=run_command, env=env)
 
+    def _contained_file(self, path: Path) -> Path | None:
+        try:
+            if self.logs_dir.is_symlink():
+                return None
+            root = self.logs_dir.resolve(strict=False)
+            resolved = path.resolve(strict=True)
+            if resolved.is_relative_to(root) and resolved.is_file():
+                return resolved
+        except (OSError, RuntimeError):
+            pass
+        return None
+
     def _parse_wire_events(self) -> list[dict[str, Any]]:
         """Parse wire protocol JSONL, handling unescaped control characters
         in ToolResult output that may split a message across multiple lines."""
-        output_path = self.logs_dir / _OUTPUT_FILENAME
-        if not output_path.exists():
+        output_path = self._contained_file(self.logs_dir / _OUTPUT_FILENAME)
+        if output_path is None:
+            return []
+        try:
+            text = output_path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, UnicodeError):
             return []
         events: list[dict[str, Any]] = []
         buffer = ""
-        for line in output_path.read_text().splitlines():
+        for line in text.splitlines():
             if line.lstrip().startswith('{"jsonrpc"'):
                 if buffer:
                     self._try_parse_event(buffer, events)
@@ -566,10 +602,12 @@ class KimiCli(BaseInstalledAgent):
     def _try_parse_event(raw: str, out: list[dict[str, Any]]) -> None:
         try:
             msg = json.loads(raw, strict=False)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             return
-        if msg.get("method") == "event":
-            out.append(msg.get("params", {}))
+        if isinstance(msg, dict) and msg.get("method") == "event":
+            params = msg.get("params")
+            if isinstance(params, dict):
+                out.append(params)
 
     @staticmethod
     def _group_events_into_steps(
@@ -579,14 +617,21 @@ class KimiCli(BaseInstalledAgent):
         current: _WireStep | None = None
 
         for event in events:
+            if not isinstance(event, dict):
+                continue
             etype = event.get("type")
             payload = event.get("payload", {})
+            if not isinstance(payload, dict):
+                continue
 
             if etype == "StepBegin":
                 if current is not None:
                     current.finalize_pending_tool()
                     steps.append(current)
-                current = _WireStep(n=payload.get("n", len(steps) + 1))
+                n = payload.get("n")
+                current = _WireStep(
+                    n=n if type(n) is int and n >= 0 else len(steps) + 1
+                )
                 continue
 
             if current is None:
@@ -595,37 +640,45 @@ class KimiCli(BaseInstalledAgent):
             if etype == "ContentPart":
                 content_type = payload.get("type")
                 if content_type == "text":
-                    text = payload.get("text", "")
+                    text = _wire_string(payload, "text")
                     if text:
                         current.text_parts.append(text)
                 elif content_type == "think":
-                    think = payload.get("think", "")
+                    think = _wire_string(payload, "think")
                     if think:
                         current.reasoning_parts.append(think)
 
             elif etype == "ToolCall":
                 current.finalize_pending_tool()
-                func = payload.get("function", {})
+                func = payload.get("function")
+                if not isinstance(func, dict):
+                    continue
+                call_id, name = _wire_string(payload, "id"), _wire_string(func, "name")
+                if not call_id or not name:
+                    continue
                 current.pending_tool = _PendingToolCall(
-                    call_id=payload.get("id", ""),
-                    name=func.get("name", ""),
-                    arguments_buffer=func.get("arguments", "") or "",
+                    call_id=call_id,
+                    name=name,
+                    arguments_buffer=_wire_string(func, "arguments"),
                 )
 
             elif etype == "ToolCallPart":
                 if current.pending_tool is not None:
-                    current.pending_tool.arguments_buffer += (
-                        payload.get("arguments_part") or ""
+                    current.pending_tool.arguments_buffer += _wire_string(
+                        payload, "arguments_part"
                     )
 
             elif etype == "ToolResult":
                 current.finalize_pending_tool()
-                tc_id = payload.get("tool_call_id", "")
-                ret = payload.get("return_value", {})
-                current.tool_results[tc_id] = ret
+                tc_id = _wire_string(payload, "tool_call_id")
+                ret = payload.get("return_value")
+                if tc_id and isinstance(ret, dict):
+                    current.tool_results[tc_id] = ret
 
             elif etype == "StatusUpdate":
-                current.token_usage = payload.get("token_usage")
+                usage = payload.get("token_usage")
+                if isinstance(usage, dict):
+                    current.token_usage = usage
 
             elif etype == "TurnEnd":
                 current.finalize_pending_tool()
@@ -670,7 +723,7 @@ class KimiCli(BaseInstalledAgent):
                         )
                     )
                     result = ws.tool_results.get(tc_id)
-                    if result is not None:
+                    if isinstance(result, dict):
                         output = result.get("output")
                         if isinstance(output, list):
                             output = json.dumps(output, ensure_ascii=False)
@@ -684,12 +737,12 @@ class KimiCli(BaseInstalledAgent):
                     observation = Observation(results=obs_results)
 
             metrics: Metrics | None = None
-            if ws.token_usage:
+            if isinstance(ws.token_usage, dict):
                 tu = ws.token_usage
-                input_other = tu.get("input_other", 0) or 0
-                output_tok = tu.get("output", 0) or 0
-                cache_read = tu.get("input_cache_read", 0) or 0
-                cache_creation = tu.get("input_cache_creation", 0) or 0
+                input_other = _non_negative_int(tu.get("input_other"))
+                output_tok = _non_negative_int(tu.get("output"))
+                cache_read = _non_negative_int(tu.get("input_cache_read"))
+                cache_creation = _non_negative_int(tu.get("input_cache_creation"))
 
                 prompt_tokens = input_other + cache_read + cache_creation
                 total_prompt += prompt_tokens
