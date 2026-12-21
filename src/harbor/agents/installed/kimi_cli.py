@@ -94,6 +94,16 @@ _OUTPUT_FILENAME = "kimi-cli.txt"
 _STDERR_FILENAME = "kimi-cli.stderr.log"
 
 
+def _wire_str(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _nonneg_int(value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
 @dataclass
 class _PendingToolCall:
     call_id: str
@@ -107,7 +117,7 @@ class _WireStep:
     text_parts: list[str] = field(default_factory=list)
     reasoning_parts: list[str] = field(default_factory=list)
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
-    tool_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    tool_results: dict[str, Any] = field(default_factory=dict)
     token_usage: dict[str, Any] | None = None
     pending_tool: _PendingToolCall | None = None
 
@@ -353,6 +363,12 @@ class KimiCli(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        try:
+            trajectory_path.unlink(missing_ok=True)
+        except OSError as exc:
+            self.logger.debug("Could not remove %s: %s", trajectory_path, exc)
+            return
         events = self._parse_wire_events()
         if not events:
             return
@@ -364,7 +380,6 @@ class KimiCli(BaseInstalledAgent):
         if not trajectory:
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
             trajectory_path.write_text(
                 format_trajectory_json(trajectory.to_json_dict())
@@ -377,9 +392,9 @@ class KimiCli(BaseInstalledAgent):
         if trajectory.final_metrics:
             fm = trajectory.final_metrics
             context.cost_usd = fm.total_cost_usd
-            context.n_input_tokens = fm.total_prompt_tokens or 0
-            context.n_output_tokens = fm.total_completion_tokens or 0
-            context.n_cache_tokens = fm.total_cached_tokens or 0
+            context.n_input_tokens = fm.total_prompt_tokens
+            context.n_output_tokens = fm.total_completion_tokens
+            context.n_cache_tokens = fm.total_cached_tokens
 
     def _build_register_skills_command(self) -> str | None:
         if not self.skills_dir:
@@ -546,16 +561,21 @@ class KimiCli(BaseInstalledAgent):
     def _parse_wire_events(self) -> list[dict[str, Any]]:
         """Parse wire protocol JSONL, handling unescaped control characters
         in ToolResult output that may split a message across multiple lines."""
-        output_path = self.logs_dir / _OUTPUT_FILENAME
-        if not output_path.exists():
+        try:
+            root = self.logs_dir.resolve()
+            output_path = (root / _OUTPUT_FILENAME).resolve(strict=True)
+            if root not in output_path.parents or not output_path.is_file():
+                return []
+            raw = output_path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
             return []
         events: list[dict[str, Any]] = []
         buffer = ""
-        for line in output_path.read_text().splitlines():
+        for line in raw.splitlines():
             if line.lstrip().startswith('{"jsonrpc"'):
                 if buffer:
                     self._try_parse_event(buffer, events)
-                buffer = line
+                buffer = "" if self._try_parse_event(line, events) else line
             elif buffer:
                 buffer += "\n" + line
         if buffer:
@@ -563,13 +583,16 @@ class KimiCli(BaseInstalledAgent):
         return events
 
     @staticmethod
-    def _try_parse_event(raw: str, out: list[dict[str, Any]]) -> None:
+    def _try_parse_event(raw: str, out: list[dict[str, Any]]) -> bool:
         try:
             msg = json.loads(raw, strict=False)
         except json.JSONDecodeError:
-            return
-        if msg.get("method") == "event":
-            out.append(msg.get("params", {}))
+            return False
+        if isinstance(msg, dict) and msg.get("method") == "event":
+            params = msg.get("params")
+            if isinstance(params, dict):
+                out.append(params)
+        return True
 
     @staticmethod
     def _group_events_into_steps(
@@ -580,13 +603,18 @@ class KimiCli(BaseInstalledAgent):
 
         for event in events:
             etype = event.get("type")
-            payload = event.get("payload", {})
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
 
             if etype == "StepBegin":
                 if current is not None:
                     current.finalize_pending_tool()
                     steps.append(current)
-                current = _WireStep(n=payload.get("n", len(steps) + 1))
+                n = payload.get("n")
+                if not isinstance(n, int) or isinstance(n, bool):
+                    n = len(steps) + 1
+                current = _WireStep(n=n)
                 continue
 
             if current is None:
@@ -596,36 +624,40 @@ class KimiCli(BaseInstalledAgent):
                 content_type = payload.get("type")
                 if content_type == "text":
                     text = payload.get("text", "")
-                    if text:
+                    if isinstance(text, str) and text:
                         current.text_parts.append(text)
                 elif content_type == "think":
                     think = payload.get("think", "")
-                    if think:
+                    if isinstance(think, str) and think:
                         current.reasoning_parts.append(think)
 
             elif etype == "ToolCall":
                 current.finalize_pending_tool()
-                func = payload.get("function", {})
+                func = payload.get("function")
+                if not isinstance(func, dict):
+                    func = {}
                 current.pending_tool = _PendingToolCall(
-                    call_id=payload.get("id", ""),
-                    name=func.get("name", ""),
-                    arguments_buffer=func.get("arguments", "") or "",
+                    call_id=_wire_str(payload.get("id")),
+                    name=_wire_str(func.get("name")),
+                    arguments_buffer=_wire_str(func.get("arguments")),
                 )
 
             elif etype == "ToolCallPart":
                 if current.pending_tool is not None:
-                    current.pending_tool.arguments_buffer += (
-                        payload.get("arguments_part") or ""
+                    current.pending_tool.arguments_buffer += _wire_str(
+                        payload.get("arguments_part")
                     )
 
             elif etype == "ToolResult":
                 current.finalize_pending_tool()
-                tc_id = payload.get("tool_call_id", "")
-                ret = payload.get("return_value", {})
-                current.tool_results[tc_id] = ret
+                tc_id = payload.get("tool_call_id")
+                if isinstance(tc_id, str) and tc_id:
+                    current.tool_results[tc_id] = payload.get("return_value", {})
 
             elif etype == "StatusUpdate":
-                current.token_usage = payload.get("token_usage")
+                usage = payload.get("token_usage")
+                if isinstance(usage, dict):
+                    current.token_usage = usage
 
             elif etype == "TurnEnd":
                 current.finalize_pending_tool()
@@ -649,6 +681,7 @@ class KimiCli(BaseInstalledAgent):
         total_prompt = 0
         total_completion = 0
         total_cached = 0
+        usage_seen = False
 
         for idx, ws in enumerate(wire_steps, start=1):
             message = "".join(ws.text_parts) or "(tool use)"
@@ -669,11 +702,14 @@ class KimiCli(BaseInstalledAgent):
                             arguments=tc["arguments"],
                         )
                     )
-                    result = ws.tool_results.get(tc_id)
-                    if result is not None:
-                        output = result.get("output")
-                        if isinstance(output, list):
-                            output = json.dumps(output, ensure_ascii=False)
+                    if tc_id and tc_id in ws.tool_results:
+                        result = ws.tool_results[tc_id]
+                        if not isinstance(result, dict):
+                            output = json.dumps(result, ensure_ascii=False)
+                        else:
+                            output = result.get("output")
+                            if isinstance(output, (dict, list)):
+                                output = json.dumps(output, ensure_ascii=False)
                         obs_results.append(
                             ObservationResult(
                                 source_call_id=tc_id,
@@ -684,12 +720,13 @@ class KimiCli(BaseInstalledAgent):
                     observation = Observation(results=obs_results)
 
             metrics: Metrics | None = None
-            if ws.token_usage:
+            if ws.token_usage is not None:
+                usage_seen = True
                 tu = ws.token_usage
-                input_other = tu.get("input_other", 0) or 0
-                output_tok = tu.get("output", 0) or 0
-                cache_read = tu.get("input_cache_read", 0) or 0
-                cache_creation = tu.get("input_cache_creation", 0) or 0
+                input_other = _nonneg_int(tu.get("input_other"))
+                output_tok = _nonneg_int(tu.get("output"))
+                cache_read = _nonneg_int(tu.get("input_cache_read"))
+                cache_creation = _nonneg_int(tu.get("input_cache_creation"))
 
                 prompt_tokens = input_other + cache_read + cache_creation
                 total_prompt += prompt_tokens
@@ -702,7 +739,7 @@ class KimiCli(BaseInstalledAgent):
                 metrics = Metrics(
                     prompt_tokens=prompt_tokens,
                     completion_tokens=output_tok,
-                    cached_tokens=cache_read if cache_read else None,
+                    cached_tokens=cache_read,
                     extra=extra or None,
                 )
 
@@ -727,9 +764,9 @@ class KimiCli(BaseInstalledAgent):
             return None
 
         final_metrics = FinalMetrics(
-            total_prompt_tokens=total_prompt or None,
-            total_completion_tokens=total_completion or None,
-            total_cached_tokens=total_cached or None,
+            total_prompt_tokens=total_prompt if usage_seen else None,
+            total_completion_tokens=total_completion if usage_seen else None,
+            total_cached_tokens=total_cached if usage_seen else None,
             total_cost_usd=None,
             total_steps=len(steps),
         )

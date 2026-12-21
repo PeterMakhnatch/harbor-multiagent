@@ -13,6 +13,7 @@ from harbor.agents.installed.kimi_cli import (
     _PendingToolCall,
     _WireStep,
 )
+from harbor.models.agent.context import AgentContext
 
 # Captured from real kimi-cli --wire output (simple text-only response)
 WIRE_SIMPLE = [
@@ -117,6 +118,51 @@ class TestParseWireEvents:
     def test_parse_missing_file(self, kimi_agent: KimiCli):
         assert kimi_agent._parse_wire_events() == []
 
+    @pytest.mark.parametrize("target", ["outside", "missing", "directory", "inside"])
+    def test_log_must_resolve_to_a_file_inside_logs(self, tmp_path: Path, target):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        agent = KimiCli(logs_dir=logs, model_name=None)
+        destination = (tmp_path if target == "outside" else logs) / target
+        if target == "directory":
+            destination.mkdir()
+        elif target != "missing":
+            destination.write_text(WIRE_SIMPLE[0])
+        (logs / "kimi-cli.txt").symlink_to(destination)
+
+        expected = [json.loads(WIRE_SIMPLE[0])["params"]] if target == "inside" else []
+        assert agent._parse_wire_events() == expected
+
+    def test_read_error(self, kimi_agent: KimiCli, tmp_path: Path):
+        (tmp_path / "kimi-cli.txt").write_text(WIRE_SIMPLE[0])
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            assert kimi_agent._parse_wire_events() == []
+
+    def test_replaces_invalid_utf8(self, kimi_agent: KimiCli, tmp_path: Path):
+        (tmp_path / "kimi-cli.txt").write_bytes(
+            WIRE_SIMPLE[2].encode().replace(b"Hello", b"Hi\xff!")
+        )
+        (event,) = kimi_agent._parse_wire_events()
+        assert event["payload"]["text"] == "Hi\ufffd!"
+
+    @pytest.mark.parametrize("bad", [None, 17, [], "not an object"])
+    def test_ignores_non_object_roots_and_params(self, bad):
+        events = []
+        for message in (bad, {"method": "event", "params": bad}):
+            KimiCli._try_parse_event(json.dumps(message), events)
+        assert events == []
+
+    def test_malformed_lines_do_not_discard_adjacent_events(
+        self, kimi_agent: KimiCli, tmp_path: Path
+    ):
+        (tmp_path / "kimi-cli.txt").write_text(
+            "\n".join([WIRE_SIMPLE[1], "null", '{"jsonrpc":', WIRE_SIMPLE[2]])
+        )
+        assert [e["type"] for e in kimi_agent._parse_wire_events()] == [
+            "StepBegin",
+            "ContentPart",
+        ]
+
 
 class TestParseMultiLineToolResult:
     """ToolResult output may contain unescaped control characters (tabs, newlines)
@@ -195,6 +241,44 @@ class TestGroupEventsIntoSteps:
         args = steps[0].tool_calls[0]["arguments"]
         assert isinstance(args, dict)
         assert "path" in args
+
+    @pytest.mark.parametrize("bad", [None, True, 3.5, "4"])
+    def test_step_number_fallback(self, bad):
+        steps = KimiCli._group_events_into_steps(
+            [
+                {"type": "StepBegin", "payload": {"n": 17}},
+                {"type": "StepBegin", "payload": {"n": bad}},
+            ]
+        )
+        assert [step.n for step in steps] == [17, 2]
+
+    @pytest.mark.parametrize("bad", [None, 17, ["invalid"]])
+    def test_ignores_non_wire_field_types(self, bad):
+        (step,) = KimiCli._group_events_into_steps(
+            [
+                {"type": "StepBegin", "payload": bad},
+                {"type": "ContentPart", "payload": {"type": "text", "text": bad}},
+                {"type": "ContentPart", "payload": {"type": "think", "think": bad}},
+                {"type": "ToolCall", "payload": {"id": bad, "function": bad}},
+                {
+                    "type": "ToolCall",
+                    "payload": {
+                        "id": "ok",
+                        "function": {"name": bad, "arguments": bad},
+                    },
+                },
+                {"type": "ToolCallPart", "payload": {"arguments_part": bad}},
+                {"type": "ToolCallPart", "payload": {"arguments_part": '{"x":1}'}},
+                {"type": "ToolResult", "payload": {"tool_call_id": bad}},
+            ]
+        )
+        assert step.n == 1
+        assert step.text_parts == step.reasoning_parts == []
+        assert step.tool_calls == [
+            {"id": "", "name": "", "arguments": {}},
+            {"id": "ok", "name": "", "arguments": {"x": 1}},
+        ]
+        assert step.tool_results == {}
 
 
 class TestConvertToTrajectory:
@@ -279,6 +363,35 @@ class TestConvertToTrajectory:
     def test_empty_events(self, kimi_agent: KimiCli):
         assert kimi_agent._convert_events_to_trajectory([]) is None
 
+    @pytest.mark.parametrize(
+        ("result", "expected"),
+        [
+            (None, "null"),
+            (False, "false"),
+            ("café", '"café"'),
+            (["café"], '["café"]'),
+            ({"output": {"clé": 1}}, '{"clé": 1}'),
+            ({"output": ["clé"]}, '["clé"]'),
+        ],
+    )
+    def test_only_identified_calls_receive_results(self, kimi_agent, result, expected):
+        events = [{"type": "StepBegin"}]
+        for call_id in ("", "known"):
+            events.extend(
+                [
+                    {"type": "ToolCall", "payload": {"id": call_id}},
+                    {
+                        "type": "ToolResult",
+                        "payload": {"tool_call_id": call_id, "return_value": result},
+                    },
+                ]
+            )
+        (step,) = kimi_agent._group_events_into_steps(events)
+        assert set(step.tool_results) == {"known"}
+        (step,) = kimi_agent._convert_events_to_trajectory(events).steps
+        (observation,) = step.observation.results
+        assert (observation.source_call_id, observation.content) == ("known", expected)
+
 
 class TestPopulateContextPostRun:
     def test_populates_context(self, kimi_agent: KimiCli, tmp_path: Path):
@@ -305,6 +418,68 @@ class TestPopulateContextPostRun:
         context = AgentContext()
         kimi_agent.populate_context_post_run(context)
         assert context.n_input_tokens is None
+
+    @pytest.mark.parametrize("rerun", ["", WIRE_SIMPLE[0], "null"])
+    def test_rerun_removes_stale_trajectory(self, kimi_agent, tmp_path, rerun):
+        trajectory = tmp_path / "trajectory.json"
+        trajectory.write_text("previous run")
+        (tmp_path / "kimi-cli.txt").write_text(rerun)
+        kimi_agent.populate_context_post_run(AgentContext())
+        assert not trajectory.exists()
+
+    @pytest.mark.parametrize(
+        ("usage", "expected"),
+        [
+            (None, (None, None, None)),
+            ({}, (0, 0, 0)),
+            ({"input_other": 0, "output": 0, "input_cache_read": 0}, (0, 0, 0)),
+            (
+                {
+                    "input_other": True,
+                    "output": -1,
+                    "input_cache_read": "4",
+                    "input_cache_creation": 3.25,
+                },
+                (0, 0, 0),
+            ),
+            (
+                {
+                    "input_other": -2,
+                    "output": True,
+                    "input_cache_read": 2,
+                    "input_cache_creation": 4,
+                },
+                (6, 0, 2),
+            ),
+        ],
+    )
+    def test_usage_survives_invalid_updates_and_unmetered_steps(
+        self, kimi_agent, tmp_path, usage, expected
+    ):
+        lines = [WIRE_SIMPLE[1]]
+        for value in (usage, 17, None):
+            params = {"type": "StatusUpdate", "payload": {"token_usage": value}}
+            lines.append(
+                json.dumps({"jsonrpc": "2.0", "method": "event", "params": params})
+            )
+        (tmp_path / "kimi-cli.txt").write_text("\n".join([*lines, WIRE_SIMPLE[1]]))
+        context = AgentContext(n_input_tokens=1, n_output_tokens=1, n_cache_tokens=1)
+        kimi_agent.populate_context_post_run(context)
+        assert (
+            context.n_input_tokens,
+            context.n_output_tokens,
+            context.n_cache_tokens,
+        ) == expected
+        data = json.loads((tmp_path / "trajectory.json").read_text())
+        fields = ("prompt_tokens", "completion_tokens", "cached_tokens")
+        assert (
+            tuple(data["final_metrics"].get(f"total_{f}") for f in fields) == expected
+        )
+        if usage is None:
+            assert "metrics" not in data["steps"][0]
+        else:
+            assert tuple(data["steps"][0]["metrics"][f] for f in fields) == expected
+        assert "metrics" not in data["steps"][1]
 
 
 class TestMaxContextSize:
