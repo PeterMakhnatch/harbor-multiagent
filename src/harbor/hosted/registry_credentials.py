@@ -18,13 +18,45 @@ import httpx
 
 from harbor.api.client import HarborAPIError, create_client
 from harbor.api.encoding import encode_query
-from harbor.hosted.api_errors import hosted_api_failure, replacement_details
+from harbor.hosted.api_errors import (
+    has_control_characters,
+    hosted_api_failure,
+    is_service_account_email,
+    replacement_details,
+)
 
 # GAR docker hosts only (v1) — keep in sync with registryProviderForHost in
 # the registry's _shared/schemas.ts and registry_provider_for_host in SQL.
 GAR_HOST_RE = re.compile(r"^[a-z0-9-]+-docker\.pkg\.dev$")
 
 MAX_DISPLAY_NAME_LENGTH = 100
+MAX_SERVICE_ACCOUNT_JSON_BYTES = 1 << 20
+
+
+def _validate_nonblank_field(value: str, field: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError(f"{field} must be a non-blank string")
+    if has_control_characters(value):
+        raise RuntimeError(f"{field} must not contain control characters")
+
+
+def _contains_nul(value: Any) -> bool:
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, str):
+            if "\x00" in current:
+                return True
+        elif isinstance(current, dict):
+            pending.extend(current.keys())
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+    return False
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("JSON constants are not supported")
 
 
 @dataclass(frozen=True)
@@ -56,22 +88,43 @@ def parse_service_account_json(raw: str) -> tuple[str, str]:
     email (the only part safe to display). Checks the key locally so bad pastes
     fail fast and offline; the API re-validates. Raises :class:`ValueError` with a user-facing message.
     """
+    if not isinstance(raw, str):
+        raise ValueError("service account key must be JSON text")
+    byte_length = len(raw)
+    if byte_length <= MAX_SERVICE_ACCOUNT_JSON_BYTES and not raw.isascii():
+        try:
+            byte_length = len(raw.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise ValueError("service account key must be valid UTF-8") from None
+    if byte_length > MAX_SERVICE_ACCOUNT_JSON_BYTES:
+        raise ValueError("service account key must be at most 1 MiB in UTF-8")
+    if "\x00" in raw:
+        raise ValueError("service account key must not contain NUL characters")
     try:
-        parsed = json.loads(raw)
-    except ValueError:
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
         raise ValueError("service account key must be valid JSON") from None
     if not isinstance(parsed, dict):
         raise ValueError("service account key must be a JSON object")
+    if r"\u0000" in raw and _contains_nul(parsed):
+        raise ValueError("service account key must not contain NUL characters")
     if parsed.get("type") != "service_account":
         raise ValueError('service account key must have "type": "service_account"')
     client_email = parsed.get("client_email")
-    if not isinstance(client_email, str) or "@" not in client_email:
-        raise ValueError("service account key is missing a client_email")
+    if not isinstance(client_email, str) or not is_service_account_email(client_email):
+        raise ValueError("service account key has an invalid client_email")
     private_key = parsed.get("private_key")
     if not isinstance(private_key, str) or "PRIVATE KEY" not in private_key:
         raise ValueError("service account key is missing a private_key")
-    # Re-serialize so stray whitespace/BOM from a paste never reaches the API.
-    return json.dumps(parsed), client_email
+    try:
+        normalized = json.dumps(parsed, allow_nan=False)
+    except ValueError:
+        raise ValueError(
+            "service account key must contain only finite numbers"
+        ) from None
+    except RecursionError:
+        raise ValueError("service account key is too deeply nested") from None
+    return normalized, client_email
 
 
 def _credential_from_row(row: dict[str, Any]) -> RegistryCredential:
@@ -95,6 +148,8 @@ async def add_registry_credential(
     supersede_credential_id: UUID | str | None = None,
 ) -> RegistryCredential:
     """Store or rotate a registry secret; only metadata is returned."""
+    _validate_nonblank_field(registry_host, "registry_host")
+    _validate_nonblank_field(display_name, "display_name")
     body: dict[str, Any] = {
         "registry_host": registry_host,
         "display_name": display_name,
@@ -112,25 +167,27 @@ async def add_registry_credential(
         if existing is not None:
             raise RegistryCredentialReplacementRequired(
                 str(existing["id"]), existing.get("fingerprint")
-            ) from exc
-        raise hosted_api_failure("Adding registry secret", exc) from exc
+            ) from None
+        raise hosted_api_failure("Adding registry secret", exc) from None
     except httpx.RequestError as exc:
-        raise hosted_api_failure("Adding registry secret", exc) from exc
+        raise hosted_api_failure("Adding registry secret", exc) from None
     return _credential_from_row(result.model_dump(mode="json", by_alias=True))
 
 
 async def list_registry_credentials(
     *, status: str = "active"
 ) -> list[RegistryCredential]:
+    if not isinstance(status, str) or has_control_characters(status):
+        raise RuntimeError("status must not contain control characters")
     try:
         async with create_client(require_auth=True) as client:
             result = await client.secrets.list_registry_credentials(
                 **encode_query({"status": status})
             )
     except HarborAPIError as exc:
-        raise hosted_api_failure("Listing registry secrets", exc) from exc
+        raise hosted_api_failure("Listing registry secrets", exc) from None
     except httpx.RequestError as exc:
-        raise hosted_api_failure("Listing registry secrets", exc) from exc
+        raise hosted_api_failure("Listing registry secrets", exc) from None
     return [
         _credential_from_row(item.model_dump(mode="json", by_alias=True))
         for item in result.credentials
@@ -143,13 +200,23 @@ async def delete_registry_credential(
     purge: bool = False,
 ) -> int:
     """Revoke or purge by UUID, preserving display-name resolution at the CLI."""
+    if not isinstance(credential_id, (UUID, str)):
+        raise RuntimeError("credential_id must be a valid UUID")
+    if isinstance(credential_id, str):
+        try:
+            credential_id = UUID(credential_id)
+        except ValueError:
+            raise RuntimeError("credential_id must be a valid UUID") from None
     try:
         async with create_client(require_auth=True) as client:
             result = await client.secrets.revoke_registry_credential(
                 **encode_query({"credential_id": credential_id, "purge": purge})
             )
     except HarborAPIError as exc:
-        raise hosted_api_failure("Deleting registry secret", exc) from exc
+        raise hosted_api_failure("Deleting registry secret", exc) from None
     except httpx.RequestError as exc:
-        raise hosted_api_failure("Deleting registry secret", exc) from exc
-    return result.affected
+        raise hosted_api_failure("Deleting registry secret", exc) from None
+    affected = result.affected
+    if isinstance(affected, bool) or not isinstance(affected, int):
+        raise RuntimeError("Deleting registry secret failed: invalid affected count")
+    return affected

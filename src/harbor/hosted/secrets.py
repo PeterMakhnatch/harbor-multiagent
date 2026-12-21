@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -12,7 +13,20 @@ from harbor_client import AsyncHarborAPIClient
 from harbor.api.client import HarborAPIError, create_client
 from harbor.api.encoding import encode_query
 from harbor.constants import HARBOR_CLAIM_USERNAME_URL
-from harbor.hosted.api_errors import hosted_api_failure, replacement_details
+from harbor.hosted.api_errors import (
+    has_control_characters,
+    hosted_api_failure,
+    replacement_details,
+)
+
+_ENV_VAR_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]*\Z", re.ASCII)
+
+
+def validate_secret(env_var: str, value: str = "") -> None:
+    if not isinstance(env_var, str) or _ENV_VAR_PATTERN.fullmatch(env_var) is None:
+        raise RuntimeError("env_var must match ^[A-Z_][A-Z0-9_]*\\Z")
+    if not isinstance(value, str) or "\x00" in value:
+        raise RuntimeError("value must be a string without NUL characters")
 
 
 @dataclass(frozen=True)
@@ -82,6 +96,9 @@ async def set_hosted_secret(
     supersede_secret_id: UUID | str | None = None,
 ) -> HostedSecret:
     """Create a secret, or supersede the exact secret already reviewed."""
+    validate_secret(env_var, value)
+    if provider is not None and has_control_characters(provider):
+        raise RuntimeError("provider must not contain control characters")
     try:
         async with create_client(require_auth=True) as client:
             body: dict[str, Any] = {
@@ -102,10 +119,10 @@ async def set_hosted_secret(
         if existing is not None:
             raise SecretReplacementRequired(
                 str(existing["id"]), existing.get("value_last4")
-            ) from exc
-        raise hosted_api_failure("Setting hosted secret", exc) from exc
+            ) from None
+        raise hosted_api_failure("Setting hosted secret", exc) from None
     except httpx.RequestError as exc:
-        raise hosted_api_failure("Setting hosted secret", exc) from exc
+        raise hosted_api_failure("Setting hosted secret", exc) from None
     return _secret_from_row(result.model_dump(mode="json", by_alias=True))
 
 
@@ -117,6 +134,8 @@ async def list_hosted_secrets(
     status: str = "active",
 ) -> list[HostedSecret]:
     """Collect the native SDK pager, retaining the caller-visible overview."""
+    if has_control_characters(status):
+        raise RuntimeError("status must not contain control characters")
     if scope is not None and scope not in {"user", "job"}:
         raise RuntimeError("scope must be 'user' or 'job'")
     if org_id is not None and (scope == "job" or job_id is not None):
@@ -136,9 +155,9 @@ async def list_hosted_secrets(
                 if scope is None or item.scope == scope
             ]
     except HarborAPIError as exc:
-        raise hosted_api_failure("Listing hosted secrets", exc) from exc
+        raise hosted_api_failure("Listing hosted secrets", exc) from None
     except httpx.RequestError as exc:
-        raise hosted_api_failure("Listing hosted secrets", exc) from exc
+        raise hosted_api_failure("Listing hosted secrets", exc) from None
 
 
 async def delete_hosted_secret(
@@ -149,6 +168,7 @@ async def delete_hosted_secret(
     purge: bool = False,
 ) -> int:
     """Revoke (or purge) a secret; returns the number of affected rows."""
+    validate_secret(env_var)
     try:
         async with create_client(require_auth=True) as client:
             body: dict[str, Any] = {
@@ -161,7 +181,10 @@ async def delete_hosted_secret(
                 body.update(scope="job", job_id=str(job_id))
             result = await client.secrets.revoke(**body)
     except HarborAPIError as exc:
-        raise hosted_api_failure("Deleting hosted secret", exc) from exc
+        raise hosted_api_failure("Deleting hosted secret", exc) from None
     except httpx.RequestError as exc:
-        raise hosted_api_failure("Deleting hosted secret", exc) from exc
-    return result.affected
+        raise hosted_api_failure("Deleting hosted secret", exc) from None
+    affected = result.affected
+    if isinstance(affected, bool) or not isinstance(affected, int):
+        raise RuntimeError("Deleting hosted secret failed: affected must be an integer")
+    return affected
