@@ -1,4 +1,5 @@
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Annotated
@@ -47,10 +48,18 @@ def clean(
     """Clean Harbor cache: remove Docker images (alexgshaw/*, hb__*, sb__*) and ~/.cache/harbor folder."""
     cache_dir = Path("~/.cache/harbor").expanduser()
 
+    cache_is_symlink = cache_dir.is_symlink()
     cache_exists = cache_dir.exists()
     cache_size = None
-    if cache_exists and not no_cache_dir:
-        total_size = sum(f.stat().st_size for f in cache_dir.rglob("*") if f.is_file())
+    if cache_exists and not cache_is_symlink and not no_cache_dir:
+        total_size = 0
+        for entry in cache_dir.rglob("*"):
+            try:
+                entry_stat = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(entry_stat.st_mode):
+                total_size += entry_stat.st_size
         cache_size = total_size / (1024 * 1024)
 
     docker_images = []
@@ -61,15 +70,26 @@ def clean(
                 capture_output=True,
                 text=True,
                 check=True,
+                timeout=30,
             )
-            all_images = result.stdout.strip().split("\n")
+            all_images = result.stdout.splitlines()
             docker_images = [
                 img
                 for img in all_images
-                if img.startswith("alexgshaw/")
-                or img.startswith("hb__")
-                or img.startswith("sb__")
+                if img
+                and not img.startswith("-")
+                and not any(
+                    char.isspace() or ord(char) <= 0x1F or ord(char) == 0x7F
+                    for char in img
+                )
+                and (
+                    img.startswith("alexgshaw/")
+                    or img.startswith("hb__")
+                    or img.startswith("sb__")
+                )
             ]
+        except subprocess.TimeoutExpired:
+            console.print("[yellow]⚠️  Timed out listing Docker images[/yellow]")
         except subprocess.CalledProcessError:
             console.print("[yellow]⚠️  Could not list Docker images[/yellow]")
         except FileNotFoundError:
@@ -81,7 +101,11 @@ def clean(
     if dry:
         console.print("[yellow]DRY RUN - No changes will be made[/yellow]\n")
 
-    if cache_exists and not no_cache_dir:
+    if cache_is_symlink and not no_cache_dir:
+        console.print(
+            f"[yellow]⚠️  Cache directory is a symlink; skipping cleanup: {cache_dir}[/yellow]\n"
+        )
+    elif cache_exists and not no_cache_dir:
         console.print(f"[blue]Cache directory:[/blue] {cache_dir}")
         console.print(f"[blue]Cache size:[/blue] {cache_size:.2f} MB\n")
     elif not no_cache_dir:
@@ -99,7 +123,7 @@ def clean(
     elif not no_docker:
         console.print("[dim]No matching Docker images found[/dim]\n")
 
-    should_clean_cache = cache_exists and not no_cache_dir
+    should_clean_cache = cache_exists and not cache_is_symlink and not no_cache_dir
     should_clean_docker = bool(docker_images) and not no_docker
 
     if not should_clean_cache and not should_clean_docker:
@@ -133,11 +157,14 @@ def clean(
                 capture_output=True,
                 text=True,
                 check=True,
+                timeout=60,
             )
             console.print(
                 f"[green]✓ Removed {len(docker_images)} Docker image(s)[/green]"
             )
             cleaned = True
+        except subprocess.TimeoutExpired:
+            console.print("[red]❌ Timed out removing Docker images[/red]")
         except subprocess.CalledProcessError as e:
             console.print(f"[red]❌ Failed to remove Docker images: {e.stderr}[/red]")
         except FileNotFoundError:
