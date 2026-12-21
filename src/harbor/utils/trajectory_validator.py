@@ -6,12 +6,26 @@ the ATIF specification (RFC 0001).
 
 import json
 import os
-from pathlib import Path
-from typing import Any
+import re
+from collections.abc import Iterator
+from pathlib import Path, PureWindowsPath
+from typing import Any, cast
 
 from pydantic import ValidationError
 
 from harbor.models.trajectories import Trajectory
+
+
+MAX_SUBAGENT_DEPTH = 16
+_Data = dict[str, Any]
+_Edge = tuple[_Data | Path, Path | None, str]
+
+
+def _objects(value: Any) -> Iterator[tuple[int, _Data]]:
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            if isinstance(item, dict):
+                yield index, cast(_Data, item)
 
 
 class TrajectoryValidator:
@@ -48,7 +62,42 @@ class TrajectoryValidator:
         # Check for scheme:// pattern (e.g., https://, s3://, gs://)
         return "://" in path
 
-    def _validate_image_paths(self, trajectory_data: dict[str, Any]) -> None:
+    def _local_path(
+        self, path: str, base: Path | None, loc: str, strict: bool, ref: bool = False
+    ) -> Path | None:
+        try:
+            if (strict or ref) and PureWindowsPath(path).anchor:
+                raise ValueError("absolute path is not allowed")
+            if strict and ".." in Path(path).parts:
+                raise ValueError("path traversal is not allowed")
+            if strict and "\\" in path:
+                raise ValueError("backslashes are not allowed")
+            if "\0" in path:
+                raise ValueError("NUL bytes are not allowed")
+            if self._is_url(path) and (
+                not strict or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", path)
+            ):
+                if ref:
+                    raise ValueError("URL is not a local subagent path")
+                return None
+            root = self._trajectory_dir
+            if base is None or root is None:
+                if ref:
+                    raise ValueError("subagent ref requires a trajectory directory")
+                return None
+            resolved = base / path
+            if strict or ref:
+                resolved = resolved.resolve()
+                if not resolved.is_relative_to(root):
+                    raise ValueError("path escapes trajectory directory")
+            return resolved
+        except (OSError, ValueError, RuntimeError) as e:
+            self._add_error(f"{loc}: {e}: {path!r}")
+            return None
+
+    def _validate_image_paths(
+        self, trajectory_data: _Data, base: Path | None, prefix: str, strict: bool
+    ) -> None:
         """Validate that all referenced local media paths exist.
 
         Covers image and (since ATIF-v1.8) audio content parts. URLs are skipped
@@ -57,7 +106,7 @@ class TrajectoryValidator:
         Args:
             trajectory_data: The parsed trajectory dictionary.
         """
-        if self._trajectory_dir is None:
+        if base is None and not strict:
             return
 
         def check_content_for_images(content: Any, location: str) -> None:
@@ -72,17 +121,10 @@ class TrajectoryValidator:
                     source = part.get("source", {})
                     if isinstance(source, dict):
                         image_path = source.get("path")
-                        if image_path:
-                            # Skip URLs - they can't be validated locally
-                            if self._is_url(image_path):  # ty: ignore[invalid-argument-type]
-                                continue
-                            # Handle both absolute and relative paths
-                            path_obj = Path(image_path)  # ty: ignore[invalid-argument-type]
-                            if path_obj.is_absolute():
-                                full_path = path_obj
-                            else:
-                                full_path = self._trajectory_dir / image_path  # ty: ignore[unsupported-operator]
-                            if not full_path.exists():
+                        if isinstance(image_path, str) and image_path:
+                            loc = f"{location}[{idx}].source.path"
+                            full_path = self._local_path(image_path, base, loc, strict)
+                            if full_path is not None and not os.path.exists(full_path):
                                 self._add_error(
                                     f"{location}[{idx}].source.path: "
                                     f"referenced {part_type} file does not exist: "
@@ -90,8 +132,8 @@ class TrajectoryValidator:
                                 )
 
         # Check all steps for image references
-        for step_idx, step in enumerate(trajectory_data.get("steps", [])):
-            step_loc = f"trajectory.steps[{step_idx}]"
+        for step_idx, step in _objects(trajectory_data.get("steps")):
+            step_loc = f"{prefix}.steps[{step_idx}]"
 
             # Check message field
             message = step.get("message")
@@ -100,8 +142,8 @@ class TrajectoryValidator:
 
             # Check observation results
             observation = step.get("observation")
-            if observation:
-                for res_idx, result in enumerate(observation.get("results", [])):
+            if isinstance(observation, dict):
+                for res_idx, result in _objects(observation.get("results")):
                     content = result.get("content")
                     if isinstance(content, list):
                         check_content_for_images(
@@ -110,7 +152,12 @@ class TrajectoryValidator:
                         )
 
     def validate(
-        self, trajectory: dict[str, Any] | str | Path, validate_images: bool = True
+        self,
+        trajectory: dict[str, Any] | str | Path,
+        validate_images: bool = True,
+        *,
+        validate_subagent_refs: bool = False,
+        strict_paths: bool = False,
     ) -> bool:
         """Validate a complete trajectory.
 
@@ -125,13 +172,15 @@ class TrajectoryValidator:
         """
         self.errors = []
         self._trajectory_dir = None
+        root_file = None
 
         # Load trajectory if it's a string or path
         if isinstance(trajectory, (str, Path)):
             path = Path(trajectory)
             # Path.exists() can raise for oversized JSON strings on Python <3.14.
             if os.path.exists(path):
-                self._trajectory_dir = path.parent
+                self._trajectory_dir = path.parent.resolve()
+                root_file = path.resolve() if validate_subagent_refs else None
                 with open(path, "r") as f:
                     try:
                         trajectory = json.load(f)
@@ -154,13 +203,61 @@ class TrajectoryValidator:
             self._add_error("Trajectory must be a JSON object/dict")
             return False
 
-        # Use Pydantic for schema validation
+        self._validate_schema(trajectory, "trajectory")
+        refs = validate_subagent_refs
+        stack: list[tuple[Iterator[_Edge], int | Path | None]] = [
+            (iter([(trajectory, self._trajectory_dir, "trajectory")]), None)
+        ]
+        expanded: dict[int | Path, tuple[int, _Data | None]] = {}
+        while stack:
+            edge = next(stack[-1][0], None)
+            if edge is None:
+                stack.pop()
+                continue
+            node, base, prefix = edge
+            depth = len(stack) - 1
+            key = node if isinstance(node, Path) else id(node)
+            if depth == 0 and root_file is not None:
+                key = root_file
+            if any(key == parent for _, parent in stack):
+                self._add_error(f"{prefix}: subagent trajectory cycle detected")
+                continue
+            if refs and depth > MAX_SUBAGENT_DEPTH:
+                self._add_error(f"{prefix}: subagent depth over {MAX_SUBAGENT_DEPTH}")
+                continue
+            if key in expanded:
+                previous, node = expanded[key]
+                if not refs or previous >= depth:
+                    continue
+            elif isinstance(node, Path):
+                target, node = node, None
+                try:
+                    if not target.is_file():
+                        raise ValueError("file does not exist or is not regular")
+                    loaded = json.loads(target.read_text())
+                    if not isinstance(loaded, dict):
+                        raise ValueError("Trajectory must be a JSON object/dict")
+                    node = loaded
+                    self._validate_schema(node, prefix)
+                except (OSError, ValueError, RecursionError) as e:
+                    self._add_error(f"{prefix}: cannot read subagent trajectory: {e}")
+            expanded[key] = (depth, node)
+            if node is None:
+                continue
+            if validate_images:
+                self._validate_image_paths(node, base, prefix, strict_paths)
+            stack.append((self._edges(node, base, prefix, refs, strict_paths), key))
+        return len(self.errors) == 0
+
+    def _validate_schema(self, trajectory: dict[str, Any], prefix: str) -> None:
         try:
             Trajectory(**trajectory)
         except ValidationError as e:
             # Convert Pydantic errors to our error format
             for error in e.errors():
                 loc_str = ".".join(str(x) for x in error["loc"])
+                if prefix != "trajectory":
+                    loc_str = f"{prefix.removeprefix('trajectory.')}.{loc_str}"
                 msg = error["msg"]
                 error_type = error["type"]
                 error_input = error.get("input")
@@ -202,11 +299,33 @@ class TrajectoryValidator:
                     # Generic error
                     self._add_error(f"trajectory.{loc_str}: {msg}")
 
-        # Validate image paths if requested and we have a trajectory directory
-        if validate_images and self._trajectory_dir is not None:
-            self._validate_image_paths(trajectory)
-
-        return len(self.errors) == 0
+    def _edges(
+        self, data: _Data, base: Path | None, prefix: str, refs: bool, strict: bool
+    ) -> Iterator[_Edge]:
+        ids = set()
+        for index, child in _objects(data.get("subagent_trajectories")):
+            if isinstance(child.get("trajectory_id"), str):
+                ids.add(child["trajectory_id"])
+            yield child, base, f"{prefix}.subagent_trajectories[{index}]"
+        if not refs:
+            return
+        for i, step in _objects(data.get("steps")):
+            observation = step.get("observation")
+            if not isinstance(observation, dict):
+                continue
+            for j, result in _objects(observation.get("results")):
+                for k, ref in _objects(result.get("subagent_trajectory_ref")):
+                    location = f"{prefix}.steps[{i}].observation.results[{j}].subagent_trajectory_ref[{k}]"
+                    path, ref_id = ref.get("trajectory_path"), ref.get("trajectory_id")
+                    if isinstance(path, str):
+                        location += ".trajectory_path"
+                        target = self._local_path(path, base, location, strict, True)
+                        if target is not None:
+                            yield target, target.parent, f"{location} ({path})"
+                    elif isinstance(ref_id, str) and ref_id not in ids:
+                        self._add_error(
+                            f"{location}.trajectory_id: dangling embedded trajectory_id {ref_id!r}"
+                        )
 
     def get_errors(self) -> list[str]:
         """Get all validation errors.
@@ -217,7 +336,13 @@ class TrajectoryValidator:
         return self.errors
 
 
-def validate_trajectory(trajectory: dict[str, Any] | str | Path) -> bool:
+def validate_trajectory(
+    trajectory: dict[str, Any] | str | Path,
+    validate_images: bool = True,
+    *,
+    validate_subagent_refs: bool = False,
+    strict_paths: bool = False,
+) -> bool:
     """Validate a trajectory against the ATIF schema.
 
     Args:
@@ -227,7 +352,12 @@ def validate_trajectory(trajectory: dict[str, Any] | str | Path) -> bool:
         True if valid, False otherwise.
     """
     validator = TrajectoryValidator()
-    return validator.validate(trajectory)
+    return validator.validate(
+        trajectory,
+        validate_images,
+        validate_subagent_refs=validate_subagent_refs,
+        strict_paths=strict_paths,
+    )
 
 
 def main():
@@ -249,6 +379,8 @@ def main():
         help="Skip validation of referenced image file paths",
     )
 
+    parser.add_argument("--validate-subagents", action="store_true")
+    parser.add_argument("--strict-paths", action="store_true")
     args = parser.parse_args()
 
     trajectory_path = Path(args.trajectory_file)
@@ -271,7 +403,10 @@ def main():
 
     try:
         is_valid = validator.validate(
-            trajectory_path, validate_images=not args.no_validate_images
+            trajectory_path,
+            validate_images=not args.no_validate_images,
+            validate_subagent_refs=args.validate_subagents,
+            strict_paths=args.strict_paths,
         )
 
         if is_valid:

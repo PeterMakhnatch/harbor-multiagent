@@ -34,7 +34,9 @@ def compute_model_usage(trajectory: Trajectory) -> dict[str, ModelUsage]:
         total.n_output_tokens += metrics.completion_tokens or 0
         if metrics.cost_usd is not None:
             total.cost_usd = (total.cost_usd or 0.0) + metrics.cost_usd
-        elif metrics.prompt_tokens or metrics.completion_tokens:
+        elif (
+            metrics.prompt_tokens or metrics.cached_tokens or metrics.completion_tokens
+        ):
             unpriced.add(model_name)
     for model_name in unpriced:
         usage[model_name].cost_usd = None
@@ -42,10 +44,17 @@ def compute_model_usage(trajectory: Trajectory) -> dict[str, ModelUsage]:
 
 
 def _steps_with_model(trajectory: Trajectory) -> Iterator[tuple[Step, str | None]]:
-    for step in trajectory.steps:
-        yield step, step.model_name or trajectory.agent.model_name
-    for subagent in trajectory.subagent_trajectories or []:
-        yield from _steps_with_model(subagent)
+    stack = [trajectory]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        for step in current.steps:
+            yield step, step.model_name or current.agent.model_name
+        if current.subagent_trajectories:
+            stack.extend(reversed(current.subagent_trajectories))
 
 
 def load_model_usage_from_trajectory(

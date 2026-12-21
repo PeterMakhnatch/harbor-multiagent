@@ -81,6 +81,18 @@ class TestComputeModelUsage:
         assert usage["main"] == ModelUsage(n_input_tokens=200, cost_usd=None)
         assert usage["small"] == ModelUsage(n_input_tokens=10, cost_usd=0.001)
 
+    def test_unpriced_cached_only_step_makes_model_cost_unknown(self):
+        trajectory = _trajectory(
+            [
+                _step(1, "main", prompt_tokens=100, cost_usd=0.01),
+                _step(2, "main", cached_tokens=50),
+            ]
+        )
+
+        assert compute_model_usage(trajectory) == {
+            "main": ModelUsage(n_input_tokens=100, n_cache_tokens=50, cost_usd=None)
+        }
+
     def test_includes_embedded_subagents(self):
         sub = _trajectory(
             [_step(1, None, prompt_tokens=3)], root_model="small", trajectory_id="sub"
@@ -91,6 +103,56 @@ class TestComputeModelUsage:
             "main": ModelUsage(n_input_tokens=5),
             "small": ModelUsage(n_input_tokens=3),
         }
+
+    @pytest.mark.parametrize("cycle", [False, True])
+    def test_deep_embedded_subagents(self, cycle: bool):
+        trajectory = _trajectory(
+            [_step(1, None, prompt_tokens=1)],
+            trajectory_id="root",
+        )
+        current = trajectory
+        for i in range(1100):
+            child = _trajectory(
+                [_step(1, None, prompt_tokens=1)],
+                trajectory_id=str(i),
+            )
+            current.subagent_trajectories = [child]
+            current = child
+        if cycle:
+            current.subagent_trajectories = [trajectory]
+
+        assert compute_model_usage(trajectory) == {
+            "main": ModelUsage(n_input_tokens=1101),
+        }
+
+    def test_embedded_subagents_preserve_preorder_and_skip_shared_identity(self):
+        shared = _trajectory(
+            [_step(1, "shared", prompt_tokens=3)],
+            trajectory_id="shared",
+        )
+        first = _trajectory(
+            [_step(1, "first", prompt_tokens=2)],
+            subagents=[shared],
+            trajectory_id="first",
+        )
+        second = _trajectory(
+            [_step(1, "second", prompt_tokens=4)],
+            subagents=[shared],
+            trajectory_id="shared",
+        )
+        trajectory = _trajectory(
+            [_step(1, "root", prompt_tokens=1)],
+            subagents=[first, second],
+        )
+
+        usage = compute_model_usage(trajectory)
+
+        assert list(usage.items()) == [
+            ("root", ModelUsage(n_input_tokens=1)),
+            ("first", ModelUsage(n_input_tokens=2)),
+            ("shared", ModelUsage(n_input_tokens=3)),
+            ("second", ModelUsage(n_input_tokens=4)),
+        ]
 
 
 @pytest.mark.unit
