@@ -8,9 +8,13 @@ from the visible trial archives returned by the API.
 from __future__ import annotations
 
 import asyncio
+import errno
+import gzip
 import json
 import logging
+import os
 import shutil
+import stat
 import tarfile
 import tempfile
 import time
@@ -20,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, override
 from uuid import UUID
 
 from pydantic import BaseModel, ValidationError
@@ -39,6 +43,13 @@ logger = logging.getLogger(__name__)
 
 TRIAL_DOWNLOAD_CONCURRENCY = 16
 RETRY_DOWNLOAD_DIR = "_retries"
+MAX_ARCHIVE_COMPRESSED_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 50_000
+MAX_ARCHIVE_EXTRACTED_BYTES = 2 * 1024 * 1024 * 1024
+MAX_RESULT_JSON_BYTES = 16 * 1024 * 1024
+_ARCHIVE_CHUNK_BYTES = 64 * 1024
+_MAX_ARCHIVE_METADATA_BYTES = 128 * 1024 * 1024
+_MAX_ARCHIVE_METADATA_RECORD_BYTES = 4 * 1024 * 1024
 
 
 @dataclass
@@ -107,7 +118,9 @@ class Downloader:
                 role="archive",
                 destination=destination,
             )
-            return destination.read_bytes()
+            return _read_bounded_regular_bytes(
+                destination, MAX_ARCHIVE_COMPRESSED_BYTES
+            )
 
     async def download_job(
         self,
@@ -228,7 +241,7 @@ class Downloader:
             return None
 
         _extract_tarball(archive_bytes, staged_target.parent)
-        if not staged_target.exists():
+        if staged_target.is_symlink() or not staged_target.is_dir():
             raise RuntimeError(
                 f"Job archive for {job.id} did not contain expected "
                 f"directory {staged_target.name!r}."
@@ -248,7 +261,8 @@ class Downloader:
                 sort="name",
             )
         ]
-        if all(str(UUID(summary.id)) in archived for summary in summaries):
+        summary_ids = [_required_trial_id(summary.id) for summary in summaries]
+        if all(trial_id in archived for trial_id in summary_ids):
             return None
         return summaries
 
@@ -330,30 +344,47 @@ class Downloader:
                     sort="name",
                 )
             ]
+        summary_ids = [_required_trial_id(summary.id) for summary in summaries]
         trials = [
-            (await self._api.trials.get(trial_id=summary.id)).trial
-            for summary in summaries
+            (await self._api.trials.get(trial_id=trial_id)).trial
+            for trial_id in summary_ids
         ]
+        trial_ids = {trial.id: _required_trial_id(trial.id) for trial in trials}
         if not trials:
             raise RuntimeError(
                 f"Job {job_id} has no job archive and no trial rows to reconstruct."
             )
+        if target.is_symlink() or (
+            archive_dir is not None and archive_dir.is_symlink()
+        ):
+            raise RuntimeError("Reconstruction directories must not be symbolic links.")
         archived = _archived_trial_dirs(archive_dir) if archive_dir else {}
 
         target.mkdir(parents=True, exist_ok=True)
         if archive_dir is not None:
             for entry in archive_dir.iterdir():
-                if entry.is_file() and entry.name != "result.json":
-                    entry.rename(target / entry.name)
-        if not (target / "config.json").exists():
-            _write_json(target / "config.json", job.config or {})
-        if not (target / "job.log").exists():
-            _write_synthetic_job_log(target / "job.log", job_id=job_id, trials=trials)
+                if (
+                    not entry.is_symlink()
+                    and entry.is_file()
+                    and entry.name != "result.json"
+                ):
+                    destination = validated_download_path(target, entry.name)
+                    if destination.exists() or destination.is_symlink():
+                        raise RuntimeError(
+                            f"Conflicting archive destination: {destination}"
+                        )
+                    entry.rename(destination)
+        config_path = target / "config.json"
+        if not (config_path.exists() or config_path.is_symlink()):
+            _write_json(config_path, job.config or {})
+        log_path = target / "job.log"
+        if not (log_path.exists() or log_path.is_symlink()):
+            _write_synthetic_job_log(log_path, job_id=job_id, trials=trials)
 
         download_rows = [
             trial
             for trial in trials
-            if trial.artifacts.get("archive") or str(UUID(trial.id)) in archived
+            if trial.artifacts.get("archive") or trial_ids[trial.id] in archived
         ]
         destinations = [_trial_destination(target, trial) for trial in download_rows]
         if len(destinations) != len(set(destinations)):
@@ -365,7 +396,7 @@ class Downloader:
             _MissingTrial(row=trial, reason="no_archive_path")
             for trial in trials
             if not trial.artifacts.get("archive")
-            and str(UUID(trial.id)) not in archived
+            and trial_ids[trial.id] not in archived
         ]
         semaphore = asyncio.Semaphore(TRIAL_DOWNLOAD_CONCURRENCY)
         n_from_job_archive = 0
@@ -373,7 +404,8 @@ class Downloader:
         async def _download_one(trial: TrialDetail) -> None:
             nonlocal n_from_job_archive
             trial_dir = _trial_destination(target, trial)
-            reused = archived.pop(str(UUID(trial.id)), None)
+            trial_id = trial_ids[trial.id]
+            reused = archived.pop(trial_id, None)
             if reused is not None:
                 trial_dir.parent.mkdir(parents=True, exist_ok=True)
                 reused.rename(trial_dir)
@@ -391,7 +423,7 @@ class Downloader:
                 return
             async with semaphore:
                 try:
-                    archive_bytes = await self._download_archive("trial", str(trial.id))
+                    archive_bytes = await self._download_archive("trial", trial_id)
                 except Exception as exc:
                     if _is_storage_not_found(exc):
                         missing_artifacts.append(
@@ -482,35 +514,178 @@ def _staging_dir(output_dir: Path) -> Iterator[Path]:
 
 def _check_target_dir(target: Path, *, overwrite: bool) -> None:
     """Raise if ``target`` already exists and ``overwrite`` is not set."""
-    validated_download_path(target.parent, target.name)
-    if target.exists() and not overwrite:
+    if (target.exists() or target.is_symlink()) and not overwrite:
         raise RuntimeError(f"{target} already exists. Pass --overwrite to replace it.")
+    validated_download_path(target.parent, target.name)
     target.parent.mkdir(parents=True, exist_ok=True)
 
 
 def _replace_target_dir(staged_target: Path, target: Path, *, overwrite: bool) -> None:
-    """Atomically move a freshly staged dir into its final location."""
+    """Publish the staged directory, restoring the old one if the rename fails."""
     validated_download_path(staged_target.parent, staged_target.name)
-    if not staged_target.exists():
+    if not staged_target.is_dir():
         raise RuntimeError(f"Downloaded directory {staged_target} was not created.")
     # Re-assert the precondition: cheap, and guards against a racing writer that
     # created the target after the initial check but before this swap.
     _check_target_dir(target, overwrite=overwrite)
-    if target.exists():
-        if target.is_dir():
-            shutil.rmtree(target)
-        else:
-            target.unlink()
-    shutil.move(str(staged_target), target)
+    if target.is_symlink():
+        if not overwrite:
+            raise RuntimeError(
+                f"{target} already exists. Pass --overwrite to replace it."
+            )
+        target.unlink()
+    if not target.exists():
+        staged_target.rename(target)
+        return
+    if not overwrite:
+        raise RuntimeError(f"{target} already exists. Pass --overwrite to replace it.")
+
+    backup_dir = Path(
+        tempfile.mkdtemp(prefix=".harbor-backup-", dir=staged_target.parent)
+    )
+    backup = backup_dir / "previous"
+    try:
+        target.rename(backup)
+    except BaseException:
+        backup_dir.rmdir()
+        raise
+    try:
+        staged_target.rename(target)
+    except BaseException:
+        backup.rename(target)
+        backup_dir.rmdir()
+        raise
+    shutil.rmtree(backup_dir)
+
+
+class _ArchiveStream(gzip.GzipFile):
+    """Read tar data sequentially, bounding metadata parsed before members yield."""
+
+    def __init__(self, archive_bytes: bytes):
+        super().__init__(fileobj=BytesIO(archive_bytes), mode="rb")
+        self.metadata_bytes = 0
+        self.member_metadata_bytes = 0
+        self.reading_file = False
+
+    def _charge_metadata(self, size: int) -> None:
+        if size < 0:
+            raise ValueError("Archive stream cannot seek backwards")
+        self.metadata_bytes += size
+        self.member_metadata_bytes += size
+        if (
+            self.metadata_bytes > _MAX_ARCHIVE_METADATA_BYTES
+            or self.member_metadata_bytes > _MAX_ARCHIVE_METADATA_RECORD_BYTES
+        ):
+            raise ValueError("Archive metadata byte limit exceeded")
+
+    @override
+    def read(self, size: int | None = -1) -> bytes:
+        if size is None or size < 0:
+            raise ValueError("Archive stream requires bounded reads")
+        if not self.reading_file:
+            self._charge_metadata(size)
+        return super().read(size)
+
+    @override
+    def tell(self) -> int:
+        return super().seek(0, os.SEEK_CUR)
+
+    @override
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence != os.SEEK_SET:
+            raise ValueError("Archive stream requires absolute seeks")
+        self._charge_metadata(offset - self.tell())
+        return super().seek(offset, whence)
+
+
+def _archive_member_path(output_dir: Path, name: str) -> Path:
+    destination = output_dir
+    relative = Path(name)
+    if relative.anchor or ".." in relative.parts:
+        raise ValueError(f"Unsafe archive member path: {name!r}")
+    for part in relative.parts:
+        destination /= part
+        if destination.is_symlink():
+            raise ValueError(f"Archive member path contains a symbolic link: {name!r}")
+    return destination
 
 
 def _extract_tarball(archive_bytes: bytes, output_dir: Path) -> None:
-    with tarfile.open(fileobj=BytesIO(archive_bytes), mode="r:gz") as tar:
-        # `filter="data"` is the Python 3.12+ "safe" extraction mode: blocks
-        # absolute paths, .. traversals, and special file types. Archives
-        # produced by `harbor upload` are trusted, but defense-in-depth is
-        # cheap here.
-        tar.extractall(output_dir, filter="data")
+    if len(archive_bytes) > MAX_ARCHIVE_COMPRESSED_BYTES:
+        raise ValueError("Archive compressed byte limit exceeded")
+    if output_dir.is_symlink():
+        raise ValueError("Archive output directory must not be a symbolic link")
+    extracted_bytes = 0
+    with (
+        _ArchiveStream(archive_bytes) as stream,
+        tarfile.open(fileobj=stream, mode="r:") as tar,
+    ):
+        # Python 3.12 lacks stream=True. Discard the cache as we read forward.
+        cached_members: list[tarfile.TarInfo] = getattr(tar, "members")
+        for count, member in enumerate(iter(tar.next, None), start=1):
+            cached_members.clear()
+            stream.member_metadata_bytes = 0
+            if count > MAX_ARCHIVE_MEMBERS:
+                raise ValueError("Archive member limit exceeded")
+            filtered = tarfile.data_filter(member, str(output_dir))
+            if filtered is None:
+                continue
+            destination = _archive_member_path(output_dir, filtered.name)
+            if filtered.isdir():
+                destination.mkdir(parents=True, exist_ok=True)
+                continue
+            if not filtered.isreg() or filtered.size < 0:
+                raise ValueError(f"Unsupported archive member: {filtered.name!r}")
+            if filtered.size > MAX_ARCHIVE_EXTRACTED_BYTES - extracted_bytes:
+                raise ValueError("Archive extracted byte limit exceeded")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            source = tar.extractfile(filtered)
+            if source is None:
+                raise ValueError(f"Missing file data for {filtered.name!r}")
+            stream.reading_file = True
+            with source, destination.open("xb") as target_file:
+                while chunk := source.read(_ARCHIVE_CHUNK_BYTES):
+                    extracted_bytes += len(chunk)
+                    if extracted_bytes > MAX_ARCHIVE_EXTRACTED_BYTES:
+                        raise ValueError("Archive extracted byte limit exceeded")
+                    target_file.write(chunk)
+                if filtered.mode is not None:
+                    if os.chmod in os.supports_fd:
+                        os.chmod(target_file.fileno(), filtered.mode)
+                    else:
+                        destination.chmod(filtered.mode)
+            stream.reading_file = False
+
+
+def _read_bounded_regular_bytes(path: Path, max_bytes: int) -> bytes:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"Expected a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(
+                f"Expected a regular file, not a symbolic link: {path}"
+            ) from exc
+        raise
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError(f"Expected a regular file: {path}")
+        if metadata.st_size > max_bytes:
+            raise ValueError(f"File byte limit exceeded: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            data = source.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"File byte limit exceeded: {path}")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _read_bounded_regular_text(path: Path, max_bytes: int) -> str:
+    return _read_bounded_regular_bytes(path, max_bytes).decode("utf-8")
 
 
 def _is_storage_not_found(exc: BaseException) -> bool:
@@ -526,11 +701,14 @@ def _write_json(path: Path, payload: Any) -> None:
 
 def _load_trial_result(result_path: Path) -> tuple[TrialResult | None, str]:
     """Parse a trial's ``result.json``, classifying why it's unusable if so."""
-    if not result_path.exists():
-        return None, "archive_missing_result_json"
     try:
-        return TrialResult.model_validate_json(result_path.read_text()), ""
-    except ValidationError:
+        result = TrialResult.model_validate_json(
+            _read_bounded_regular_text(result_path, MAX_RESULT_JSON_BYTES)
+        )
+        return result, ""
+    except FileNotFoundError:
+        return None, "archive_missing_result_json"
+    except (ValidationError, OSError, ValueError, RecursionError):
         return None, "archive_invalid_result_json"
 
 
@@ -577,18 +755,36 @@ def _normalized_id(value: Any) -> str | None:
         return None
 
 
+def _required_trial_id(value: Any) -> str:
+    normalized = _normalized_id(value)
+    if normalized is None:
+        raise ValueError(f"Invalid trial ID: {value!r}")
+    return normalized
+
+
 def _archived_trial_id(trial_dir: Path) -> str | None:
+    if trial_dir.is_symlink():
+        return None
     try:
-        return _normalized_id(json.loads((trial_dir / "result.json").read_text())["id"])
-    except (OSError, ValueError, KeyError, TypeError):
+        payload = json.loads(
+            _read_bounded_regular_text(trial_dir / "result.json", MAX_RESULT_JSON_BYTES)
+        )
+        return _normalized_id(payload.get("id")) if isinstance(payload, dict) else None
+    except (OSError, ValueError, RecursionError):
         return None
 
 
 def _archived_trial_dirs(job_dir: Path) -> dict[str, Path]:
     """Map trial IDs to the trial directories extracted from a job archive."""
     archived = {}
+    if job_dir.is_symlink():
+        return archived
     for child in job_dir.iterdir():
-        if child.is_dir() and (trial_id := _archived_trial_id(child)) is not None:
+        if (
+            not child.is_symlink()
+            and child.is_dir()
+            and (trial_id := _archived_trial_id(child)) is not None
+        ):
             archived[trial_id] = child
     return archived
 
@@ -597,15 +793,21 @@ def _keep_unlisted_archived_trials(
     archive_dir: Path, target: Path, trials: list[TrialDetail]
 ) -> None:
     """Keep archived trials Hub does not list, dropping superseded attempts."""
+    if archive_dir.is_symlink():
+        return
     attempts = {
         _normalized_id(retry_id) for trial in trials for retry_id in trial.retry_ids
     }
     for child in archive_dir.iterdir():
-        if not child.is_dir() or _archived_trial_id(child) in attempts:
+        if (
+            child.is_symlink()
+            or not child.is_dir()
+            or _archived_trial_id(child) in attempts
+        ):
             continue
-        destination = validated_download_path(target, child.name)
-        if not destination.exists():
-            child.rename(destination)
+        destination = target / child.name
+        if not (destination.exists() or destination.is_symlink()):
+            child.rename(validated_download_path(target, child.name))
 
 
 def _retry_position(trial: TrialDetail) -> tuple[int, int]:
@@ -717,9 +919,11 @@ def _count_status(rows: list[TrialDetail], status: str) -> int:
 
 
 def _count_trial_dirs(job_dir: Path) -> int:
-    if not job_dir.exists():
+    if job_dir.is_symlink() or not job_dir.exists():
         return 0
-    return sum(1 for child in job_dir.iterdir() if child.is_dir())
+    return sum(
+        1 for child in job_dir.iterdir() if not child.is_symlink() and child.is_dir()
+    )
 
 
 def _trial_manifest_entry(
