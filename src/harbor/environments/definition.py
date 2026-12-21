@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
@@ -65,12 +66,61 @@ def require_agent_environment_definition(
         extra_docker_compose_paths=extra_docker_compose_paths,
     ):
         return
+    directory = environment_dir.name
+    prefix = f"{directory}/" if directory in ("environment", "tests") else ""
     raise FileNotFoundError(
-        f"Task environment directory {environment_dir} has no environment definition. "
+        "Task environment directory has no environment definition. "
         "Set docker_image in the corresponding [environment] (or [verifier.environment]) "
-        f"section, or add {environment_dir.name}/{DOCKERFILE_NAME} or "
-        f"{environment_dir.name}/{COMPOSE_FILE_NAME}."
+        f"section, or add {prefix}{DOCKERFILE_NAME} or {prefix}{COMPOSE_FILE_NAME}."
     )
+
+
+def validate_environment_name(environment_name: object) -> None:
+    if not isinstance(environment_name, str) or not environment_name.strip():
+        raise ValueError("environment_name must be a nonblank string")
+
+
+def validate_environment_import_path(import_path: object) -> None:
+    if isinstance(import_path, str):
+        module_path, _, class_name = import_path.partition(":")
+        if class_name.isidentifier() and all(
+            part.isidentifier() for part in module_path.split(".")
+        ):
+            return
+    raise ValueError("import_path must be in format 'module.path:ClassName'")
+
+
+def validate_environment_resources(
+    *,
+    cpus: object = None,
+    memory_mb: object = None,
+    storage_mb: object = None,
+    gpus: object = None,
+) -> None:
+    if cpus is not None:
+        try:
+            valid_cpu = (
+                isinstance(cpus, (int, float))
+                and not isinstance(cpus, bool)
+                and cpus > 0
+                and math.isfinite(cpus)
+            )
+        except OverflowError:
+            valid_cpu = False
+        if not valid_cpu:
+            raise ValueError("cpus must be a positive finite number")
+
+    for field, value in (("memory_mb", memory_mb), ("storage_mb", storage_mb)):
+        if value is not None and (
+            not isinstance(value, int) or isinstance(value, bool) or value <= 0
+        ):
+            raise ValueError(f"{field} must be a positive integer")
+
+    # Preserve the legacy -1 count (no GPU reservation).
+    if gpus is not None and (
+        not isinstance(gpus, int) or isinstance(gpus, bool) or gpus < -1
+    ):
+        raise ValueError("gpus must be an integer greater than or equal to -1")
 
 
 _CONTENT_HASH_IGNORE_NAMES = frozenset({".DS_Store", ".git", "__pycache__"})

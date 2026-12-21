@@ -4,10 +4,15 @@ import importlib
 import logging
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 from harbor.environments.base import BaseEnvironment
 from harbor.environments.capabilities import EnvironmentResourceCapabilities
+from harbor.environments.definition import (
+    validate_environment_import_path,
+    validate_environment_name,
+    validate_environment_resources,
+)
 from harbor.environments.resource_policies import (
     validate_cpu_granularity,
     validate_resource_capabilities,
@@ -18,7 +23,7 @@ from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.config import EnvironmentConfig as TrialEnvironmentConfig
 from harbor.models.trial.config import ResourceMode
 from harbor.models.trial.paths import TrialPaths
-from harbor.utils.import_path import import_class
+from harbor.utils import import_path as import_path_utils
 
 
 class _EnvEntry(NamedTuple):
@@ -222,19 +227,30 @@ _ENVIRONMENT_REGISTRY: dict[EnvironmentType, _EnvEntry] = {
 }
 
 
-def _load_environment_class(env_type: EnvironmentType) -> type[BaseEnvironment]:
+def _require_environment_class(symbol: Any, label: str) -> type[BaseEnvironment]:
+    if not isinstance(symbol, type):
+        raise TypeError(f"{label} must be a class")
+    if not issubclass(symbol, BaseEnvironment):
+        raise TypeError(f"{label} must subclass BaseEnvironment")
+    return symbol
+
+
+def _load_environment_class(env_type: EnvironmentType | str) -> type[BaseEnvironment]:
     """Lazily import and return the environment class for *env_type*."""
+    error = "Unsupported environment type; use a registered environment name."
+    if not isinstance(env_type, str):
+        raise ValueError(error)
+    try:
+        env_type = EnvironmentType(env_type)
+    except ValueError:
+        raise ValueError(error) from None
     entry = _ENVIRONMENT_REGISTRY.get(env_type)
     if entry is None:
-        raise ValueError(
-            f"Unsupported environment type: {env_type}. This could be because the "
-            "environment is not registered in the EnvironmentFactory or because "
-            "the environment type is invalid."
-        )
+        raise ValueError(error)
 
     try:
         module = importlib.import_module(entry.module)
-    except ImportError as exc:
+    except ImportError:
         if entry.pip_extra is not None:
             raise ImportError(
                 f"The '{env_type.value}' environment requires extra dependencies. "
@@ -242,13 +258,70 @@ def _load_environment_class(env_type: EnvironmentType) -> type[BaseEnvironment]:
                 f"  pip install 'harbor[{entry.pip_extra}]'\n"
                 f"  uv tool install 'harbor[{entry.pip_extra}]'\n"
                 f"Or install all cloud environments with 'harbor[cloud]'."
-            ) from exc
-        raise
+            ) from None
+        raise ImportError(
+            f"Failed to import module for the '{env_type.value}' environment"
+        ) from None
+    except Exception:
+        raise ValueError(
+            f"Failed to initialize the '{env_type.value}' environment module"
+        ) from None
 
-    cls: type[BaseEnvironment] = getattr(module, entry.class_name)
-    if not isinstance(cls, type) or not issubclass(cls, BaseEnvironment):
-        raise TypeError(f"Environment '{env_type.value}' must subclass BaseEnvironment")
-    return cls
+    try:
+        symbol = getattr(module, entry.class_name)
+    except Exception:
+        raise ImportError(
+            f"Failed to resolve class for the '{env_type.value}' environment"
+        ) from None
+    return _require_environment_class(symbol, f"Environment '{env_type.value}'")
+
+
+def _validate_options_mapping(kwargs: Any) -> None:
+    if not isinstance(kwargs, dict) or any(not isinstance(key, str) for key in kwargs):
+        raise ValueError("Environment kwargs must be a dictionary with string keys")
+
+
+def _validate_common_options(kwargs: dict[str, Any]) -> None:
+    for option in ("auto_mounting", "suppress_override_warnings"):
+        if option in kwargs and not isinstance(kwargs[option], bool):
+            raise ValueError(f"Invalid kwargs: {option} must be a boolean")
+
+
+def _validate_resource_policy(value: Any, field: str) -> ResourceMode:
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {field}; use a supported resource mode")
+    try:
+        return ResourceMode(value)
+    except ValueError:
+        raise ValueError(f"Invalid {field}; use a supported resource mode") from None
+
+
+def _validate_resource_overrides(kwargs: dict[str, Any]) -> None:
+    validate_environment_resources(
+        cpus=kwargs.get("override_cpus"),
+        memory_mb=kwargs.get("override_memory_mb"),
+        storage_mb=kwargs.get("override_storage_mb"),
+        gpus=kwargs.get("override_gpus"),
+    )
+
+
+def _validate_constructor_inputs(
+    environment_name: str,
+    task_env_config: EnvironmentConfig,
+    kwargs: dict[str, Any],
+) -> None:
+    validate_environment_name(environment_name)
+    validate_environment_resources(
+        cpus=task_env_config.cpus,
+        memory_mb=task_env_config.memory_mb,
+        storage_mb=task_env_config.storage_mb,
+        gpus=task_env_config.gpus,
+    )
+    _validate_resource_overrides(kwargs)
+    for field in ("cpu_enforcement_policy", "memory_enforcement_policy"):
+        if field in kwargs:
+            _validate_resource_policy(kwargs[field], field)
+    _validate_common_options(kwargs)
 
 
 class EnvironmentFactory:
@@ -261,6 +334,8 @@ class EnvironmentFactory:
 
     @classmethod
     def validate_options(cls, config: TrialEnvironmentConfig) -> None:
+        _validate_options_mapping(config.kwargs)
+        _validate_common_options(config.kwargs)
         environment_class = cls.get_environment_class(config.type, config.import_path)
         environment_class.parse_options(config.kwargs)
 
@@ -271,10 +346,20 @@ class EnvironmentFactory:
         import_path: str | None = None,
     ) -> type[BaseEnvironment]:
         if import_path is not None:
-            return cast(
-                type[BaseEnvironment],
-                import_class(import_path, base=BaseEnvironment, label="environment"),
-            )
+            validate_environment_import_path(import_path)
+            try:
+                symbol = import_path_utils.import_symbol(import_path)
+            except Exception as exc:
+                if isinstance(exc, ValueError) and isinstance(
+                    exc.__cause__, AttributeError
+                ):
+                    raise ValueError(
+                        "Imported module has no class for the environment"
+                    ) from None
+                raise ValueError(
+                    "Failed to import module for the environment import_path"
+                ) from None
+            return _require_environment_class(symbol, "Imported environment")
         if environment_type is None:
             raise ValueError("An environment type or import_path is required")
         return _load_environment_class(environment_type)
@@ -283,7 +368,7 @@ class EnvironmentFactory:
     def connect_ssh(
         cls, handle: StreamHandle
     ) -> AbstractAsyncContextManager[SSHAccess]:
-        environment_class = _load_environment_class(EnvironmentType(handle.provider))
+        environment_class = _load_environment_class(handle.provider)
         return environment_class.connect_ssh(handle)
 
     @classmethod
@@ -298,7 +383,8 @@ class EnvironmentFactory:
         logger: logging.Logger | None = None,
         **kwargs,
     ) -> BaseEnvironment:
-        environment_class = _load_environment_class(type)
+        _validate_constructor_inputs(environment_name, task_env_config, kwargs)
+        environment_class = cls.get_environment_class(type)
 
         return environment_class(
             environment_dir=environment_dir,
@@ -318,15 +404,13 @@ class EnvironmentFactory:
         kwargs: dict[str, Any] | None = None,
     ) -> None:
         """Run the environment's options and credential preflight hook."""
-        if import_path is not None:
-            env_class = cls.get_environment_class(import_path=import_path)
-            env_class.preflight(kwargs=kwargs)
+        if kwargs is not None:
+            _validate_options_mapping(kwargs)
+            _validate_common_options(kwargs)
+        if type is None and import_path is None:
             return
 
-        if type is None or type not in _ENVIRONMENT_REGISTRY:
-            return
-
-        env_class = _load_environment_class(type)
+        env_class = cls.get_environment_class(type, import_path)
         env_class.preflight(kwargs=kwargs)
 
     @classmethod
@@ -335,43 +419,64 @@ class EnvironmentFactory:
         type: EnvironmentType | None,
         import_path: str | None = None,
     ) -> EnvironmentResourceCapabilities | None:
-        if import_path is not None:
-            env_class = cls.get_environment_class(import_path=import_path)
-            return env_class.resource_capabilities()
-
-        if type is None or type not in _ENVIRONMENT_REGISTRY:
+        if type is None and import_path is None:
             return None
 
-        env_class = _load_environment_class(type)
-        return env_class.resource_capabilities()
+        env_class = cls.get_environment_class(type, import_path)
+        capabilities = env_class.resource_capabilities()
+        if capabilities is not None and not isinstance(
+            capabilities, EnvironmentResourceCapabilities
+        ):
+            raise TypeError(
+                "Environment resource_capabilities must return "
+                "EnvironmentResourceCapabilities or None"
+            )
+        return capabilities
 
     @classmethod
     def validate_resource_policies(cls, config: TrialEnvironmentConfig) -> None:
+        validate_environment_resources(
+            cpus=config.override_cpus,
+            memory_mb=config.override_memory_mb,
+            storage_mb=config.override_storage_mb,
+            gpus=config.override_gpus,
+        )
+        cpu_policy = _validate_resource_policy(
+            config.cpu_enforcement_policy, "cpu_enforcement_policy"
+        )
+        memory_policy = _validate_resource_policy(
+            config.memory_enforcement_policy, "memory_enforcement_policy"
+        )
         resource_capabilities = cls.resource_capabilities(
             config.type, config.import_path
         )
-        if resource_capabilities is None:
+        if config.type is None and config.import_path is None:
             return
 
         environment_label = (
-            config.import_path
-            if config.import_path is not None
-            else config.type.value
-            if config.type is not None
-            else "environment"
+            EnvironmentType(config.type).value
+            if config.import_path is None and config.type is not None
+            else "Custom"
         )
-        validate_resource_capabilities(
-            environment_label=environment_label,
-            resource_capabilities=resource_capabilities,
-            cpu_enforcement_policy=config.cpu_enforcement_policy,
-            memory_enforcement_policy=config.memory_enforcement_policy,
-        )
-        if config.cpu_enforcement_policy != ResourceMode.IGNORE:
-            validate_cpu_granularity(
+        if resource_capabilities is not None:
+            validate_resource_capabilities(
                 environment_label=environment_label,
-                cpus=config.override_cpus,
-                fractional_cpus=resource_capabilities.fractional_cpus,
+                resource_capabilities=resource_capabilities,
+                cpu_enforcement_policy=cpu_policy,
+                memory_enforcement_policy=memory_policy,
             )
+        if cpu_policy != ResourceMode.IGNORE:
+            try:
+                validate_cpu_granularity(
+                    environment_label=environment_label,
+                    cpus=config.override_cpus,
+                    fractional_cpus=(
+                        resource_capabilities is not None
+                        and resource_capabilities.fractional_cpus
+                    ),
+                )
+            except ValueError as exc:
+                raise ValueError(f"Invalid override_cpus: {exc}") from None
 
     @classmethod
     def create_environment_from_import_path(
@@ -398,6 +503,7 @@ class EnvironmentFactory:
         Raises:
             ValueError: If the import path is invalid.
         """
+        _validate_constructor_inputs(environment_name, task_env_config, kwargs)
         environment_class = cls.get_environment_class(import_path=import_path)
         return environment_class(
             environment_dir=environment_dir,
@@ -433,6 +539,7 @@ class EnvironmentFactory:
         Raises:
             ValueError: If the configuration is invalid.
         """
+        _validate_options_mapping(config.kwargs)
         env_constructor_kwargs = {
             "stream": config.stream,
             "override_cpus": config.override_cpus,

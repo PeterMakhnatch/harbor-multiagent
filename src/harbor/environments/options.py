@@ -17,6 +17,7 @@ class EnvironmentOptions(BaseModel):
 
     suppress_override_warnings: bool = Field(
         default=False,
+        strict=True,
         exclude=True,
         description="Deprecated; resource override warnings are no longer emitted.",
         json_schema_extra={"deprecated": True},
