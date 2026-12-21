@@ -779,6 +779,97 @@ class TestEdgeCases:
         # multi-tool fixture has 0 reasoning tokens
         assert fm.extra is None
 
+    @pytest.mark.parametrize(
+        "info",
+        [
+            ["not metadata"],
+            {"config": 1, "model_stats": [1]},
+            {"config": {"model": ["m"], "agent": True}},
+            {"config": {"model": {"model_name": 12}}, "mini_version": [2]},
+        ],
+    )
+    def test_malformed_metadata_keeps_valid_steps(self, info):
+        data = {
+            "info": info,
+            "trajectory_format": 42,
+            "messages": [None, {"role": "system"}, [], {"role": "user"}],
+        }
+        traj = convert_mini_swe_agent_to_atif(data, "metadata")
+        assert [step.source for step in traj.steps] == ["system", "user"]
+        assert traj.agent.version == traj.agent.model_name == "unknown"
+        assert traj.agent.extra == {"original_format": "unknown", "agent_config": {}}
+        assert traj.final_metrics.total_cost_usd is None
+
+    @pytest.mark.parametrize(
+        ("args", "expected"),
+        [
+            ("[1]", {"value": [1]}),
+            ("7", {"value": 7}),
+            ('"word"', {"value": "word"}),
+            ("null", {}),
+            (None, {}),
+            ("not JSON", {"command": "not JSON"}),
+        ],
+    )
+    def test_tool_call_arguments_and_identifiers(self, args, expected):
+        chat = {
+            "role": "assistant",
+            "tool_calls": [None, {"id": 7, "function": {"name": 8, "arguments": args}}],
+        }
+        response = {
+            "object": "response",
+            "output": [
+                {"type": "function_call", "call_id": 7, "name": 8, "arguments": args}
+            ],
+        }
+        results = [
+            {"type": "function_call_output", "call_id": 7, "output": "first"},
+            {"type": "function_call_output", "call_id": "", "extra": [1]},
+        ]
+        traj = convert_mini_swe_agent_to_atif(
+            {"messages": [chat, response, *results]}, "tools"
+        )
+        for step in traj.steps:
+            (call,) = step.tool_calls
+            assert (call.tool_call_id, call.function_name, call.arguments) == (
+                "7",
+                "8",
+                expected,
+            )
+        first, second = traj.steps[1].observation.results
+        assert first.source_call_id is second.source_call_id is None
+        assert [first.content, second.content] == ["first", ""]
+
+    def test_bad_usage_and_tool_containers_do_not_drop_other_turns(self):
+        messages = [
+            {"role": "assistant", "tool_calls": {"id": "not a list"}, "extra": 1},
+            {
+                "role": "assistant",
+                "tool_calls": [{"function": [1]}],
+                "extra": {"response": "bad"},
+            },
+            {"object": "response", "output": 123, "usage": [1]},
+            {
+                "object": "response",
+                "extra": {"response": {"usage": [1]}},
+                "usage": {
+                    "input_tokens": 5,
+                    "output_tokens": 3,
+                    "input_tokens_details": "bad",
+                    "output_tokens_details": [1],
+                },
+            },
+        ]
+        traj = convert_mini_swe_agent_to_atif({"messages": messages}, "usage")
+        first, second, third, fourth = traj.steps
+        assert first.tool_calls is third.tool_calls is None
+        (call,) = second.tool_calls
+        assert (call.function_name, call.arguments) == ("bash", {})
+        assert first.metrics is second.metrics is third.metrics is None
+        assert fourth.metrics.extra is None
+        assert traj.final_metrics.total_prompt_tokens == 5
+        assert traj.final_metrics.total_completion_tokens == 3
+
 
 # ---------------------------------------------------------------------------
 # convert_and_save_trajectory (file I/O)
@@ -886,6 +977,134 @@ class TestPopulateContextPostRun:
         ctx = AgentContext()
         agent.populate_context_post_run(ctx)
         assert ctx.n_input_tokens is None
+
+    @pytest.mark.parametrize("source", ["escape", "dangling", "directory"])
+    def test_rejects_unusable_input_and_removes_stale_output(self, tmp_path, source):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        path = logs / "mini-swe-agent.trajectory.json"
+        if source == "directory":
+            path.mkdir()
+        else:
+            target = tmp_path / "logs-other.json"
+            if source == "escape":
+                target.write_text(json.dumps(V2_TOOL_CALLING_TRAJECTORY))
+            path.symlink_to(target)
+        output = logs / "trajectory.json"
+        output.write_text("stale")
+        ctx = AgentContext()
+        MiniSweAgent(logs_dir=logs).populate_context_post_run(ctx)
+        assert ctx.is_empty()
+        assert not output.exists()
+
+    @pytest.mark.parametrize("root", [None, [], "text", 1])
+    def test_non_object_root_removes_stale_output(self, tmp_path, root):
+        (tmp_path / "mini-swe-agent.trajectory.json").write_text(json.dumps(root))
+        output = tmp_path / "trajectory.json"
+        output.write_text("stale")
+        ctx = AgentContext()
+        MiniSweAgent(logs_dir=tmp_path).populate_context_post_run(ctx)
+        assert ctx.is_empty()
+        assert not output.exists()
+
+    def test_input_read_error_removes_stale_output(self, tmp_path):
+        self._write_trajectory(tmp_path, V2_TOOL_CALLING_TRAJECTORY)
+        output = tmp_path / "trajectory.json"
+        output.write_text("stale")
+        ctx = AgentContext()
+        agent = MiniSweAgent(logs_dir=tmp_path)
+        with patch.object(Path, "read_text", side_effect=OSError("read failed")):
+            agent.populate_context_post_run(ctx)
+        assert ctx.is_empty()
+        assert not output.exists()
+
+    def test_reads_internal_symlink_and_replaces_invalid_utf8(self, tmp_path):
+        target = tmp_path / "native.json"
+        target.write_bytes(b'{"messages":[{"role":"assistant","content":"a\xffb"}]}')
+        (tmp_path / "mini-swe-agent.trajectory.json").symlink_to(target)
+        MiniSweAgent(logs_dir=tmp_path).populate_context_post_run(AgentContext())
+        output = json.loads((tmp_path / "trajectory.json").read_text())
+        assert output["steps"][0]["message"] == "a\ufffdb"
+
+    @pytest.mark.parametrize("unlink_fails", [False, True])
+    def test_output_link_never_overwrites_target(self, tmp_path, unlink_fails):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        self._write_trajectory(logs, V2_TOOL_CALLING_TRAJECTORY)
+        target = tmp_path / "other.json"
+        target.write_text("untouched")
+        output = logs / "trajectory.json"
+        output.symlink_to(target)
+        ctx = AgentContext()
+        agent = MiniSweAgent(logs_dir=logs)
+        if unlink_fails:
+            with patch.object(Path, "unlink", side_effect=PermissionError):
+                agent.populate_context_post_run(ctx)
+            assert output.is_symlink()
+        else:
+            agent.populate_context_post_run(ctx)
+            assert not output.is_symlink()
+            assert json.loads(output.read_text())["schema_version"] == "ATIF-v1.7"
+        assert target.read_text() == "untouched"
+        assert (ctx.n_input_tokens, ctx.n_output_tokens, ctx.n_cache_tokens) == (
+            2600,
+            250,
+            900,
+        )
+        assert ctx.cost_usd == 0.25
+
+    @pytest.mark.parametrize("messages", [None, 12, {"role": "assistant"}])
+    def test_non_list_messages_do_not_produce_an_atif(self, tmp_path, messages):
+        self._write_trajectory(tmp_path, {"messages": messages})
+        ctx = AgentContext()
+        MiniSweAgent(logs_dir=tmp_path).populate_context_post_run(ctx)
+        assert ctx.n_input_tokens == ctx.n_output_tokens == ctx.n_cache_tokens == 0
+        assert not (tmp_path / "trajectory.json").exists()
+
+    @pytest.mark.parametrize(
+        "invalid", [True, False, float("nan"), float("inf"), float("-inf"), -1, "x"]
+    )
+    def test_rejects_invalid_numeric_fields(self, tmp_path, invalid):
+        data = {
+            "info": {"model_stats": {"instance_cost": invalid}},
+            "messages": [
+                {
+                    "object": "response",
+                    "timestamp": invalid,
+                    "usage": {
+                        "input_tokens": invalid,
+                        "output_tokens": invalid,
+                        "input_tokens_details": {"cached_tokens": invalid},
+                        "output_tokens_details": {"reasoning_tokens": invalid},
+                    },
+                },
+                {"object": "response", "usage": {"output_tokens": 3}},
+            ],
+        }
+        self._write_trajectory(tmp_path, data)
+        ctx = AgentContext()
+        MiniSweAgent(logs_dir=tmp_path).populate_context_post_run(ctx)
+        assert (ctx.n_input_tokens, ctx.n_output_tokens, ctx.n_cache_tokens) == (
+            0,
+            3,
+            0,
+        )
+        assert ctx.cost_usd is None
+        output = json.loads((tmp_path / "trajectory.json").read_text())
+        first, second = output["steps"]
+        assert "timestamp" not in first and "metrics" not in first
+        assert "cost_usd" not in second["metrics"]
+        assert output["final_metrics"] == {
+            "total_prompt_tokens": 0,
+            "total_completion_tokens": 3,
+            "total_steps": 2,
+        }
+
+    def test_fractional_tokens_are_not_counts(self):
+        message = {"object": "response", "usage": {"input_tokens": 1.5}}
+        traj = convert_mini_swe_agent_to_atif({"messages": [message]}, "fractional")
+        assert traj.steps[0].metrics is None
+        assert traj.final_metrics.total_prompt_tokens == 0
 
 
 # ---------------------------------------------------------------------------

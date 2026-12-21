@@ -1,5 +1,6 @@
 import json
 import shlex
+import sys
 import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -60,18 +61,33 @@ def _normalize_content(raw_content: Any) -> str:
         parts = []
         for part in raw_content:
             if isinstance(part, dict):
-                parts.append(part.get("text", str(part)) or "")
+                parts.append(str(part.get("text", part) or ""))
             else:
                 parts.append(str(part))
         return "\n".join(parts)
     return str(raw_content)
 
 
+def _field[T](data: Any, key: str, kind: type[T]) -> T:
+    value = data.get(key) if isinstance(data, dict) else None
+    return value if isinstance(value, kind) else kind()
+
+
+def _nonneg_int(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _nonneg_finite_float(value: Any) -> float | None:
+    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
+        return float(value)
+    return None
+
+
 def _iso_timestamp(value: Any) -> str | None:
     """Normalize upstream timestamps to ISO 8601, when available."""
     if value is None:
         return None
-    if isinstance(value, (int, float)):
+    if _nonneg_finite_float(value) is not None:
         try:
             return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
         except (OSError, OverflowError, ValueError):
@@ -97,7 +113,7 @@ def _message_timestamp(message: dict[str, Any]) -> str | None:
     return None
 
 
-def _message_usage(message: dict[str, Any]) -> dict[str, Any]:
+def _message_usage(message: Any) -> dict[str, Any]:
     """Return a normalized usage dict for a mini-swe-agent message.
 
     Handles both shapes mini-swe-agent emits depending on model class:
@@ -108,10 +124,11 @@ def _message_usage(message: dict[str, Any]) -> dict[str, Any]:
 
     Always returns chat-completions field names so callers stay simple.
     """
-    usage = ((message.get("extra") or {}).get("response") or {}).get("usage") or {}
-    if not usage and message.get("object") == "response":
-        usage = message.get("usage") or {}
-    return {
+    extra = _field(message, "extra", dict)
+    usage = _field(_field(extra, "response", dict), "usage", dict)
+    if not usage and _field(message, "object", str) == "response":
+        usage = _field(message, "usage", dict)
+    fields = {
         "prompt_tokens": usage.get("prompt_tokens") or usage.get("input_tokens") or 0,
         "completion_tokens": usage.get("completion_tokens")
         or usage.get("output_tokens")
@@ -123,6 +140,11 @@ def _message_usage(message: dict[str, Any]) -> dict[str, Any]:
         or usage.get("output_tokens_details")
         or {},
     }
+    for key in ("prompt_tokens", "completion_tokens"):
+        fields[key] = _nonneg_int(fields[key])
+    for key in ("prompt_tokens_details", "completion_tokens_details"):
+        fields[key] = _field(fields, key, dict)
+    return fields
 
 
 def _add_observation_to_last_agent_step(
@@ -181,17 +203,17 @@ def _build_step_metrics(
     )
 
 
-def _normalize_tool_args(raw_args: Any) -> Any:
+def _normalize_tool_args(raw_args: Any) -> dict[str, Any]:
     """Parse a tool call's ``arguments`` (JSON string or dict), wrapping any
     unparseable value under ``command``. Shared by both wire-format parsers."""
     if isinstance(raw_args, str):
         try:
-            return json.loads(raw_args)
+            raw_args = json.loads(raw_args)
         except (json.JSONDecodeError, TypeError):
             return {"command": raw_args}
     if isinstance(raw_args, dict):
         return raw_args
-    return {"command": str(raw_args)}
+    return {} if raw_args is None else {"value": raw_args}
 
 
 def _parse_tool_calls(
@@ -199,14 +221,16 @@ def _parse_tool_calls(
 ) -> tuple[list[ToolCall] | None, str | None]:
     """Parse tool calls from an assistant message into ATIF ToolCall objects."""
     message_tool_calls = message.get("tool_calls")
-    if not message_tool_calls:
+    if not isinstance(message_tool_calls, list):
         return None, content if content else None
 
     tool_calls: list[ToolCall] = []
     for tc in message_tool_calls:
-        tc_id = tc.get("id", f"call_{step_id}_{len(tool_calls) + 1}")
-        func = tc.get("function") or {}
-        func_name = func.get("name", "bash")
+        if not isinstance(tc, dict):
+            continue
+        tc_id = str(tc.get("id") or f"call_{step_id}_{len(tool_calls) + 1}")
+        func = _field(tc, "function", dict)
+        func_name = str(func.get("name") or "bash")
         tool_calls.append(
             ToolCall(
                 tool_call_id=tc_id,
@@ -230,7 +254,7 @@ def _parse_response_output(
     message_parts: list[str] = []
     reasoning_parts: list[str] = []
     tool_calls: list[ToolCall] = []
-    for item in message.get("output") or []:
+    for item in _field(message, "output", list):
         if not isinstance(item, dict):
             continue  # tolerate a malformed item rather than drop the trajectory
         item_type = item.get("type")
@@ -246,15 +270,14 @@ def _parse_response_output(
                     continue
                 for part in value:
                     text = part.get("text") if isinstance(part, dict) else None
-                    if text:
+                    if isinstance(text, str) and text:
                         reasoning_parts.append(text)
         elif item_type == "function_call":
             tool_calls.append(
                 ToolCall(
-                    tool_call_id=item.get("call_id")
-                    or item.get("id")
+                    tool_call_id=str(item.get("call_id") or item.get("id") or "")
                     or f"call_{step_id}_{len(tool_calls) + 1}",
-                    function_name=item.get("name", "bash"),
+                    function_name=str(item.get("name") or "bash"),
                     arguments=_normalize_tool_args(item.get("arguments", "{}")),
                 )
             )
@@ -289,16 +312,18 @@ def convert_mini_swe_agent_to_atif(
     _logger = logger.getChild(__name__)
 
     # Extract metadata
-    info = mini_swe_agent_trajectory.get("info") or {}
-    config = info.get("config") or {}
-    model_config = config.get("model") or {}
-    agent_config = config.get("agent") or {}
+    info = _field(mini_swe_agent_trajectory, "info", dict)
+    config = _field(info, "config", dict)
+    model_config = _field(config, "model", dict)
+    agent_config = _field(config, "agent", dict)
 
-    model_name = model_config.get("model_name") or "unknown"
-    mini_version = info.get("mini_version") or "unknown"
-    trajectory_format = mini_swe_agent_trajectory.get("trajectory_format", "unknown")
+    model_name = _field(model_config, "model_name", str) or "unknown"
+    mini_version = _field(info, "mini_version", str) or "unknown"
+    trajectory_format = (
+        _field(mini_swe_agent_trajectory, "trajectory_format", str) or "unknown"
+    )
 
-    messages = mini_swe_agent_trajectory.get("messages") or []
+    messages = _field(mini_swe_agent_trajectory, "messages", list)
 
     steps: list[Step] = []
     step_id = 1
@@ -308,14 +333,15 @@ def convert_mini_swe_agent_to_atif(
     total_completion_tokens = 0
     total_cached_tokens = 0
     total_reasoning_tokens = 0
-    total_cost_usd = (info.get("model_stats") or {}).get("instance_cost") or 0.0
+    stats = _field(info, "model_stats", dict)
+    total_cost_usd = _nonneg_finite_float(stats.get("instance_cost")) or 0.0
 
     # First pass: count total completion tokens for cost apportioning
     for message in messages:
         total_completion_tokens += _message_usage(message)["completion_tokens"]
 
     # Process messages
-    for i, message in enumerate(messages):
+    for i, message in enumerate(m for m in messages if isinstance(m, dict)):
         role = message.get("role")
         content = _normalize_content(message.get("content"))
         timestamp = _message_timestamp(message)
@@ -328,8 +354,10 @@ def convert_mini_swe_agent_to_atif(
         completion_tokens = usage["completion_tokens"]
         prompt_tokens_details = usage["prompt_tokens_details"]
         completion_tokens_details = usage["completion_tokens_details"]
-        cached_tokens = prompt_tokens_details.get("cached_tokens") or 0
-        reasoning_tokens = completion_tokens_details.get("reasoning_tokens") or 0
+        cached_tokens = _nonneg_int(prompt_tokens_details.get("cached_tokens"))
+        reasoning_tokens = _nonneg_int(
+            completion_tokens_details.get("reasoning_tokens")
+        )
 
         total_prompt_tokens += prompt_tokens
         total_cached_tokens += cached_tokens
@@ -373,10 +401,11 @@ def convert_mini_swe_agent_to_atif(
                 obs = (
                     _normalize_content(obs)
                     if obs is not None
-                    else ((message.get("extra") or {}).get("raw_output") or "")
+                    else _field(_field(message, "extra", dict), "raw_output", str)
                 )
+            call_id = _field(message, "call_id", str) or None
             _add_observation_to_last_agent_step(
-                steps, obs, _logger, i, timestamp, source_call_id=message.get("call_id")
+                steps, obs, _logger, i, timestamp, source_call_id=call_id
             )
 
         elif role == "assistant" or is_response:
@@ -800,18 +829,22 @@ class MiniSweAgent(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        atif_trajectory_path = self.logs_dir / "trajectory.json"
+        try:
+            atif_trajectory_path.unlink(missing_ok=True)
+        except OSError as e:
+            self.logger.debug(f"Failed to remove stale trajectory: {e}")
+
         # Read the mini-swe-agent trajectory
         mini_trajectory_path = self.logs_dir / "mini-swe-agent.trajectory.json"
-
-        if not mini_trajectory_path.exists():
-            self.logger.debug(
-                f"Mini-swe-agent trajectory file {mini_trajectory_path} does not exist"
-            )
-            return
-
         try:
-            mini_trajectory = json.loads(mini_trajectory_path.read_text())
-        except Exception as e:
+            path = mini_trajectory_path.resolve(strict=True)
+            if self.logs_dir.resolve() not in path.parents or not path.is_file():
+                return
+            mini_trajectory = json.loads(path.read_text("utf-8", errors="replace"))
+            if not isinstance(mini_trajectory, dict):
+                return
+        except (OSError, ValueError, RuntimeError) as e:
             self.logger.debug(f"Failed to load mini-swe-agent trajectory: {e}")
             return
 
@@ -819,12 +852,12 @@ class MiniSweAgent(BaseInstalledAgent):
         n_input_tokens = 0
         n_output_tokens = 0
         n_cache_tokens = 0
-        total_cost = ((mini_trajectory.get("info") or {}).get("model_stats") or {}).get(
-            "instance_cost"
-        ) or 0
-        for message in mini_trajectory.get("messages") or []:
+        stats = _field(_field(mini_trajectory, "info", dict), "model_stats", dict)
+        total_cost = _nonneg_finite_float(stats.get("instance_cost"))
+        for message in _field(mini_trajectory, "messages", list):
             usage = _message_usage(message)
-            n_cache_tokens += usage["prompt_tokens_details"].get("cached_tokens") or 0
+            details = usage["prompt_tokens_details"]
+            n_cache_tokens += _nonneg_int(details.get("cached_tokens"))
             n_input_tokens += usage["prompt_tokens"]
             n_output_tokens += usage["completion_tokens"]
 
@@ -834,14 +867,11 @@ class MiniSweAgent(BaseInstalledAgent):
         context.cost_usd = total_cost
 
         # Convert mini-swe-agent trajectory to ATIF format
-        atif_trajectory_path = self.logs_dir / "trajectory.json"
         session_id = self.session_id or str(uuid.uuid4())
         try:
-            convert_and_save_trajectory(
-                mini_swe_agent_trajectory_path=mini_trajectory_path,
-                atif_trajectory_path=atif_trajectory_path,
-                session_id=session_id,
-            )
+            trajectory = convert_mini_swe_agent_to_atif(mini_trajectory, session_id)
+            with atif_trajectory_path.open("x", encoding="utf-8") as f:
+                json.dump(trajectory.to_json_dict(), f, indent=2)
         except Exception as e:
             self.logger.debug(f"Failed to convert trajectory to ATIF format: {e}")
 
