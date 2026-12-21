@@ -1,14 +1,18 @@
 from harbor.api.packages import task_version
 import asyncio
+import errno
+import os
+import stat
 import hashlib
 import gzip
 import ssl
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from uuid import UUID, uuid4
 
 import httpx
@@ -30,6 +34,7 @@ from harbor.models.task.config import (
     StepConfig,
     TaskConfig,
 )
+from harbor.models.task.file_filter import TaskFileFilter
 from harbor.models.task.paths import TaskPaths
 from harbor.models.task.task import Task
 from harbor.publisher.packager import Packager
@@ -45,6 +50,7 @@ from harbor_client.types.storage_task_upload_result import StorageTaskUploadResu
 from harbor_client.types.storage_dataset_upload_result import StorageDatasetUploadResult
 
 PACKAGE_DIR = "packages"
+MAX_METADATA_TEXT_BYTES = 16 * 1024 * 1024
 _NON_RETRYABLE_LOCAL_OS_ERRORS = (
     FileNotFoundError,
     IsADirectoryError,
@@ -68,6 +74,101 @@ def _is_retryable_publish_error(exc: BaseException) -> bool:
     )
 
 
+@contextmanager
+def _resolve_contained_regular_file(
+    root: Path, relative: str | Path, *, allow_contained_symlinks: bool = False
+) -> Iterator[BinaryIO]:
+    relative = Path(relative)
+    if relative.anchor or not relative.parts or ".." in relative.parts:
+        raise ValueError(f"File must stay within {root}: {relative}")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with ExitStack() as stack:
+        dir_fd = None
+        before: os.stat_result | None = None
+        try:
+            if os.open in os.supports_dir_fd:
+                dir_fd = os.open(root, flags | os.O_DIRECTORY)
+                stack.callback(os.close, dir_fd)
+                for part in relative.parts[:-1]:
+                    dir_fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=dir_fd)
+                    stack.callback(os.close, dir_fd)
+                source = relative.name
+            else:
+                source = (root / relative).absolute()
+                if source.parent.resolve() != source.parent:
+                    raise ValueError(f"File must stay within {root}: {relative}")
+            before = os.stat(source, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(before.st_mode) and allow_contained_symlinks:
+                resolved_root = root.resolve(strict=True)
+                resolved = (root / relative).resolve(strict=True)
+                if not resolved.is_relative_to(resolved_root):
+                    raise ValueError(f"File must stay within {root}: {relative}")
+                before = os.stat(resolved, follow_symlinks=False)
+                if not stat.S_ISREG(before.st_mode):
+                    raise ValueError(f"Expected a regular file: {root / relative}")
+                fd = os.open(resolved, flags | getattr(os, "O_BINARY", 0))
+            else:
+                if not stat.S_ISREG(before.st_mode):
+                    raise ValueError(f"Expected a regular file: {root / relative}")
+                fd = os.open(source, flags | getattr(os, "O_BINARY", 0), dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR) or (
+                exc.errno == errno.ENOENT
+                and before is not None
+                and stat.S_ISLNK(before.st_mode)
+            ):
+                raise ValueError(f"Unsafe file path: {root / relative}") from exc
+            raise
+        stack.callback(os.close, fd)
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            raise ValueError(f"Expected a regular file: {root / relative}")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            yield handle
+
+
+def _hash_regular_file(
+    path: Path,
+    *,
+    root: Path | None = None,
+    copy_to: Path | None = None,
+    allow_contained_symlinks: bool = False,
+) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    relative = path.name if root is None else path
+    with (
+        _resolve_contained_regular_file(
+            root or path.parent,
+            relative,
+            allow_contained_symlinks=allow_contained_symlinks,
+        ) as handle,
+        copy_to.open("xb") if copy_to is not None else nullcontext() as output,
+    ):
+        while chunk := handle.read(64 * 1024):
+            digest.update(chunk)
+            size += len(chunk)
+            if output is not None:
+                output.write(chunk)
+    return digest.hexdigest(), size
+
+
+def _read_bounded_regular_text(path: Path, *, root: Path | None = None) -> str:
+    root = path.parent if root is None else root
+    with _resolve_contained_regular_file(root, path.relative_to(root)) as handle:
+        data = handle.read(MAX_METADATA_TEXT_BYTES + 1)
+    if len(data) > MAX_METADATA_TEXT_BYTES:
+        raise ValueError(f"Metadata exceeds {MAX_METADATA_TEXT_BYTES} bytes: {path}")
+    return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _read_optional_text(path: Path) -> str | None:
+    try:
+        return _read_bounded_regular_text(path)
+    except FileNotFoundError:
+        return None
+
+
 def _clean_text(value: str) -> str:
     """Remove NUL characters from text fields before publishing them."""
     return value.replace("\x00", "")
@@ -83,7 +184,9 @@ def _build_step_payload(
             TaskPublishStep(
                 step_index=i,
                 name=step.name,
-                instruction=_clean_text(instruction_path.read_text()),
+                instruction=_clean_text(
+                    _read_bounded_regular_text(instruction_path, root=paths.task_dir)
+                ),
                 agent_config=step.agent.model_dump(mode="json"),
                 verifier_config=step.verifier.model_dump(mode="json"),
                 healthcheck_config=(
@@ -149,14 +252,12 @@ class Publisher:
             for f in files:
                 rel = f.relative_to(task_dir).as_posix()
                 info = tarfile.TarInfo(name=rel)
-                info.size = f.stat().st_size
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                info.mtime = 0
-                info.mode = 0o755 if f.stat().st_mode & 0o111 else 0o644
-                with f.open("rb") as handle:
+                with _resolve_contained_regular_file(
+                    task_dir, rel, allow_contained_symlinks=True
+                ) as handle:
+                    source_stat = os.fstat(handle.fileno())
+                    info.size = source_stat.st_size
+                    info.mode = 0o755 if source_stat.st_mode & 0o111 else 0o644
                     tar.addfile(info, handle)
 
     @retry(
@@ -177,10 +278,9 @@ class Publisher:
         """Publish normally, or reserve a private destination with a stable key."""
         task_dir = task_dir.resolve()
         paths = TaskPaths(task_dir)
-        if not paths.config_path.exists():
-            raise FileNotFoundError(f"task.toml not found in {task_dir}")
-
-        config = TaskConfig.model_validate_toml(paths.config_path.read_text())
+        config = TaskConfig.model_validate_toml(
+            _read_bounded_regular_text(paths.config_path)
+        )
         if config.task is None and temporary_key is None:
             raise ValueError("task.toml must contain a [task] section with a name")
 
@@ -188,13 +288,32 @@ class Publisher:
             raise ValueError(f"Task directory {task_dir} is missing environment/.")
 
         try:
-            Task(task_dir)
+            instruction = _read_optional_text(paths.instruction_path)
+            if instruction is None and not config.steps:
+                instruction = ""
+            readme = _read_optional_text(paths.readme_path) or ""
+            file_filter = TaskFileFilter(task_dir)
+            Task._validate_input_paths(config, paths, file_filter=file_filter)
+            Task._validate_tests(config, paths, file_filter=file_filter)
+            steps = _build_step_payload(paths, config.steps or [])
+            _read_optional_text(paths.gitignore_path)
         except FileNotFoundError as e:
             raise ValueError(str(e)) from e
 
         build_start = time.monotonic()
-        content_hash, files = Packager.compute_content_hash(task_dir)
-
+        files = Packager.collect_files(task_dir)
+        outer = hashlib.sha256()
+        file_rows: list[StoragePublicationFile] = []
+        for f in files:
+            rel = f.relative_to(task_dir).as_posix()
+            fhash, size = _hash_regular_file(
+                Path(rel), root=task_dir, allow_contained_symlinks=True
+            )
+            outer.update(f"{rel}\0{fhash}\n".encode())
+            file_rows.append(
+                StoragePublicationFile(path=rel, content_hash=fhash, size_bytes=size)
+            )
+        content_hash = outer.hexdigest()
         temporary_package_id: str | None = None
         if temporary_key is not None:
             organization_id = (
@@ -254,29 +373,6 @@ class Publisher:
 
         # Register the uploaded task version through the API.
 
-        instruction: str | None
-        if paths.instruction_path.exists():
-            instruction = paths.instruction_path.read_text()
-        elif config.steps:
-            instruction = None
-        else:
-            instruction = ""
-
-        readme = ""
-        if paths.readme_path.exists():
-            readme = paths.readme_path.read_text()
-
-        file_rows: list[StoragePublicationFile] = []
-        for f in files:
-            rel = f.relative_to(task_dir).as_posix()
-            file_data = f.read_bytes()
-            fhash = f"{hashlib.sha256(file_data).hexdigest()}"
-            file_rows.append(
-                StoragePublicationFile(
-                    path=rel, content_hash=fhash, size_bytes=len(file_data)
-                )
-            )
-
         registration_start = time.monotonic()
         try:
             metadata = dict(
@@ -311,14 +407,7 @@ class Publisher:
                     if config.environment.healthcheck
                     else None
                 ),
-                steps=(
-                    [
-                        row.model_dump(mode="json")
-                        for row in _build_step_payload(paths, config.steps)
-                    ]
-                    if config.steps
-                    else None
-                ),
+                steps=[row.model_dump(mode="json") for row in steps] if steps else None,
                 config=config.model_dump(mode="json"),
             )
             owner_organization = await self._api.organizations.ensure(
@@ -407,6 +496,12 @@ class Publisher:
         handling as ordinary publishing. Release visibility and tags apply only
         to ordinary publishing.
         """
+        if (
+            isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or max_concurrency < 1
+        ):
+            raise ValueError("max_concurrency must be an integer >= 1")
         if not task_dirs:
             return BatchPublishResult(results=[], total_time_sec=0.0)
 
@@ -449,33 +544,40 @@ class Publisher:
         visibility: str = "public",
         promote_tasks: bool = False,
     ) -> DatasetPublishResult:
+        with tempfile.TemporaryDirectory() as tmp:
+            return await self._publish_dataset(
+                dataset_dir, tags, visibility, promote_tasks, Path(tmp)
+            )
+
+    async def _publish_dataset(
+        self,
+        dataset_dir: Path,
+        tags: set[str] | None,
+        visibility: str,
+        promote_tasks: bool,
+        staging_dir: Path,
+    ) -> DatasetPublishResult:
         paths = DatasetPaths(dataset_dir)
-        if not paths.manifest_path.exists():
-            raise FileNotFoundError(f"dataset.toml not found in {dataset_dir}")
-
-        manifest = DatasetManifest.from_toml_file(paths.manifest_path)
-        # Ensure organization membership before uploading its files.
-        await self._api.organizations.ensure(organization_name=manifest.dataset.org)
-
+        manifest = DatasetManifest.from_toml(
+            _read_bounded_regular_text(paths.manifest_path)
+        )
         file_infos: list[StoragePublicationFile] = []
         upload_files: list[UploadFile] = []
         for file_ref in manifest.files:
-            file_path = dataset_dir / file_ref.path
-            if not file_path.is_file():
-                raise FileNotFoundError(
-                    f"Dataset file '{file_ref.path}' not found in {dataset_dir}"
-                )
-            data = file_path.read_bytes()
+            staged = staging_dir / str(len(upload_files))
+            fhash, size = _hash_regular_file(
+                Path(file_ref.path), root=paths.dataset_dir, copy_to=staged
+            )
             file_infos.append(
                 StoragePublicationFile(
                     path=file_ref.path,
-                    content_hash=hashlib.sha256(data).hexdigest(),
-                    size_bytes=len(data),
+                    content_hash=fhash,
+                    size_bytes=size,
                 )
             )
-            upload_files.append(UploadFile(file_ref.path, file_path, "file"))
+            upload_files.append(UploadFile(file_ref.path, staged, "file"))
 
-        readme = paths.readme_path.read_text() if paths.readme_path.exists() else None
+        readme = _read_optional_text(paths.readme_path)
 
         applied_tags = {"latest"} | (tags or set())
 
@@ -502,7 +604,7 @@ class Publisher:
         organization = await self._api.organizations.ensure(
             organization_name=manifest.dataset.org
         )
-        receipt = await self._api.transfers.upload(
+        upload = self._api.transfers.upload(
             kind="dataset",
             request_id=upload_request_id(
                 "dataset",
@@ -515,6 +617,13 @@ class Publisher:
             metadata=metadata,
             files=upload_files,
         )
+        try:
+            receipt = await upload
+        except (httpx.RequestError, ApiConnectionError, ApiTimeoutError) as exc:
+            raise PublicationOutcomeUnknownError(
+                f"Publication outcome is unknown for {manifest.dataset.name}. "
+                "The API response was lost. Inspect this dataset before publishing again."
+            ) from exc
         if not isinstance(receipt.result, StorageDatasetUploadResult):
             raise RuntimeError("The API did not confirm dataset publication")
         registration = receipt.result

@@ -1,11 +1,15 @@
 import asyncio
+import hashlib
 import os
+import signal
 import tarfile
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 
 from harbor.models.task.config import TaskConfig
@@ -22,7 +26,7 @@ from harbor_client.types.storage_task_upload_result import (
 )
 from harbor_client.types.storage_dataset_upload_result import StorageDatasetUploadResult
 from harbor_client.types.storage_upload_receipt import StorageUploadReceipt
-from harbor_client.errors import ApiError
+from harbor_client.errors import ApiConnectionError, ApiError, ApiTimeoutError
 from harbor_client.types.task_version_detail import TaskVersionDetail
 from harbor_client.transfers import StorageTransferError
 from harbor_client import AsyncHarborAPIClient
@@ -102,6 +106,60 @@ def publisher() -> Publisher:
         api_factory.return_value = api
         pub = Publisher()
     return pub
+
+
+@contextmanager
+def _fifo_timeout(kind: str):
+    if kind != "fifo":
+        yield
+        return
+
+    def fail(*_):
+        pytest.fail("Blocking FIFO access")
+
+    previous = signal.signal(signal.SIGALRM, fail)
+    timer = signal.setitimer(signal.ITIMER_REAL, 3)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, *timer)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _invalid_file(path: Path, kind: str, target: Path) -> None:
+    if kind == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("POSIX FIFOs required")
+        os.mkfifo(path)
+    elif kind == "directory":
+        path.mkdir()
+    elif kind in {"symlink", "dangling_symlink"}:
+        if kind == "symlink":
+            target.write_text("target")
+        path.symlink_to(target)
+    else:
+        assert kind == "missing"
+
+
+def _dataset_receipt(digest: str, *, created: bool = True) -> StorageUploadReceipt:
+    return StorageUploadReceipt(
+        id=str(uuid4()),
+        kind="dataset",
+        resource_id=str(uuid4()),
+        state="completed",
+        result=StorageDatasetUploadResult(
+            package_id=str(uuid4()),
+            dataset_version_id=str(uuid4()),
+            revision=2,
+            version="1.0.0",
+            content_hash=digest,
+            visibility="public",
+            created=created,
+            task_count=0,
+            cascaded_packages=[],
+            third_party_task_count=0,
+        ),
+    )
 
 
 class TestCollectFiles:
@@ -290,6 +348,26 @@ class TestPublishTask:
         assert kwargs["config"]["verifier"]["timeout_sec"] == 600.0
         assert kwargs["environment_config"]["os"] == "linux"
         publisher._api.transfers.upload.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_streams_file_rows_without_changing_content_hash(
+        self, task_dir: Path, publisher: Publisher
+    ) -> None:
+        payload = bytes(range(256)) * 600 + b"\x00tail"
+        (task_dir / "environment" / "binary.dat").write_bytes(payload)
+        expected_hash, files = Packager.compute_content_hash(task_dir)
+        with patch.object(
+            Path, "read_bytes", side_effect=AssertionError("Whole-file read")
+        ):
+            result = await publisher.publish_task(task_dir)
+        request = publisher._api.transfers.upload.call_args.kwargs
+        assert {
+            "path": "environment/binary.dat",
+            "content_hash": hashlib.sha256(payload).hexdigest(),
+            "size_bytes": len(payload),
+        } in request["metadata"]["files"]
+        assert result.content_hash == request["content_hash"] == expected_hash
+        assert result.file_count == len(files)
 
     @pytest.mark.asyncio
     async def test_publish_windows_task_with_bat_test(
@@ -493,48 +571,127 @@ class TestPublishDatasetFiles:
     async def test_file_content_and_publication_result(
         self, tmp_path: Path, publisher: Publisher, created: bool
     ) -> None:
-        import hashlib
-
+        content = bytes(range(256)) * 600 + b"\x00tail"
         (tmp_path / "dataset.toml").write_text(
             '[dataset]\nname = "org/dataset"\n[[files]]\npath = "metric.py"\n'
         )
         file_path = tmp_path / "metric.py"
-        file_path.write_text("print('hello')")
-        digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
-        publisher._api.transfers.upload.return_value = StorageUploadReceipt(
-            id=str(uuid4()),
-            kind="dataset",
-            resource_id=str(uuid4()),
-            state="completed",
-            result=StorageDatasetUploadResult(
-                package_id=str(uuid4()),
-                dataset_version_id=str(uuid4()),
-                revision=2,
-                version="1.0.0",
-                content_hash=digest,
-                visibility="public",
-                created=created,
-                task_count=0,
-                cascaded_packages=[],
-                third_party_task_count=0,
-            ),
-        )
-        result = await publisher.publish_dataset(tmp_path)
+        file_path.write_bytes(content)
+        digest = hashlib.sha256(content).hexdigest()
+        receipt = _dataset_receipt(digest, created=created)
+
+        async def upload(**request):
+            file_path.rename(tmp_path / "original.py")
+            file_path.write_bytes(b"replacement content")
+            (file,) = request["files"]
+            assert file.path == "metric.py"
+            with file.source.open("rb") as stream:
+                assert stream.read() == content
+            assert file.descriptor() == {
+                "path": "metric.py",
+                "role": "file",
+                "sha256": digest,
+                "size_bytes": len(content),
+            }
+            return receipt
+
+        publisher._api.transfers.upload.side_effect = upload
+        with patch.object(
+            Path, "read_bytes", side_effect=AssertionError("Whole-file read")
+        ):
+            result = await publisher.publish_dataset(tmp_path)
         request = publisher._api.transfers.upload.call_args.kwargs
         assert request["kind"] == "dataset"
         assert request["metadata"]["files"] == [
             {
                 "path": "metric.py",
                 "content_hash": digest,
-                "size_bytes": file_path.stat().st_size,
+                "size_bytes": len(content),
             }
         ]
-        assert request["files"][0].source == file_path
-        assert request["files"][0].path == "metric.py"
-        assert request["files"][0].descriptor()["sha256"] == digest
+        publisher._api.transfers.upload.assert_awaited_once()
         assert result.content_hash == digest
         assert result.file_count == 1
         assert result.skipped is (not created)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("archive", [False, True])
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            "missing",
+            "directory",
+            "fifo",
+            "symlink",
+            "dangling_symlink",
+            "absolute",
+            "traversal",
+            "contained_traversal",
+            "parent_symlink",
+            "symlink_reentry",
+        ],
+    )
+    async def test_rejects_invalid_publication_files(
+        self,
+        task_dir: Path,
+        tmp_path: Path,
+        publisher: Publisher,
+        archive: bool,
+        kind: str,
+    ) -> None:
+        outside = tmp_path / "outside.txt"
+        outside.write_text("outside")
+        path = task_dir / "metric.py"
+        reference = path.name
+        if kind == "absolute":
+            reference = outside.as_posix()
+        elif kind == "traversal":
+            reference = "../outside.txt"
+        elif kind == "contained_traversal":
+            reference = "environment/../instruction.md"
+        elif kind in {"parent_symlink", "symlink_reentry"}:
+            path.symlink_to(tmp_path, target_is_directory=True)
+            target = (
+                "outside.txt"
+                if kind == "parent_symlink"
+                else f"{task_dir.name}/instruction.md"
+            )
+            reference = f"{path.name}/{target}"
+        else:
+            _invalid_file(path, kind, tmp_path / "target.txt")
+        expected_error = FileNotFoundError if kind == "missing" else ValueError
+        (task_dir / "dataset.toml").write_text(
+            f'[dataset]\nname = "org/dataset"\n[[files]]\npath = "{reference}"\n'
+        )
+        with _fifo_timeout(kind), pytest.raises(expected_error):
+            if archive:
+                Publisher._create_archive(
+                    task_dir, [task_dir / reference], tmp_path / "out.harbor"
+                )
+            else:
+                await publisher.publish_dataset(task_dir)
+        publisher._api.transfers.upload.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error_type", [httpx.RequestError, ApiConnectionError, ApiTimeoutError]
+    )
+    async def test_lost_upload_response_preserves_exact_cause(
+        self, tmp_path: Path, publisher: Publisher, error_type: type[Exception]
+    ) -> None:
+        (tmp_path / "dataset.toml").write_text(
+            '[dataset]\nname = "org/dataset"\n[[files]]\npath = "metric.py"\n'
+        )
+        (tmp_path / "metric.py").write_text("content")
+        lost_response = error_type("publication response lost")
+        publisher._api.transfers.upload.side_effect = lost_response
+
+        with pytest.raises(
+            PublicationOutcomeUnknownError, match="outcome is unknown"
+        ) as error:
+            await publisher.publish_dataset(tmp_path)
+        assert error.value.__cause__ is lost_response
+        publisher._api.transfers.upload.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_file_transfer_error_is_preserved(
@@ -551,6 +708,86 @@ class TestPublishDatasetFiles:
             await publisher.publish_dataset(tmp_path)
         assert error.value.upload_id == "pending-id"
         publisher._api.transfers.upload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "site", ["instruction", "task_readme", "dataset_readme", "step"]
+)
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "oversized",
+        "fifo",
+        "directory",
+        "symlink",
+        "dangling_symlink",
+        "invalid_utf8",
+        "at_limit",
+    ],
+)
+async def test_publication_metadata_text_is_bounded(
+    task_dir: Path,
+    tmp_path: Path,
+    publisher: Publisher,
+    monkeypatch: pytest.MonkeyPatch,
+    site: str,
+    kind: str,
+) -> None:
+    limit = 1024
+    monkeypatch.setattr("harbor.publisher.publisher.MAX_METADATA_TEXT_BYTES", limit)
+    if site == "dataset_readme":
+        root = tmp_path / "dataset"
+        root.mkdir()
+        (root / "dataset.toml").write_text('[dataset]\nname = "org/dataset"\n')
+        publisher._api.transfers.upload.return_value = _dataset_receipt("a" * 64)
+        publish = publisher.publish_dataset
+        path = root / "README.md"
+    else:
+        root = task_dir
+        publish = publisher.publish_task
+        if site == "step":
+            (root / "instruction.md").unlink()
+            (root / "task.toml").write_text(TASK_TOML + '\n[[steps]]\nname = "grade"\n')
+            path = root / "steps" / "grade" / "instruction.md"
+            path.parent.mkdir(parents=True)
+        elif site == "instruction":
+            path = root / "instruction.md"
+            path.unlink()
+        else:
+            path = root / "README.md"
+
+    content = "é" * (limit // 2)
+    if kind == "invalid_utf8":
+        path.write_bytes(b"\xff")
+    elif kind in {"oversized", "at_limit"}:
+        path.write_bytes((content + ("é" if kind == "oversized" else "")).encode())
+    else:
+        _invalid_file(path, kind, root / "target.txt")
+
+    read_text = Path.read_text
+
+    def guarded_read_text(self, *args, **kwargs):
+        assert self.resolve() != path.resolve(), (
+            "Unbounded metadata text read attempted"
+        )
+        return read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guarded_read_text)
+    if kind != "at_limit":
+        with _fifo_timeout(kind), pytest.raises(ValueError):
+            await publish(root)
+        publisher._api.transfers.upload.assert_not_awaited()
+        return
+
+    await publish(root)
+    payload = publisher._api.transfers.upload.call_args.kwargs["metadata"]
+    if site == "step":
+        assert payload["steps"][0]["instruction"] == content
+    elif site == "instruction":
+        assert payload["instruction"] == content
+    else:
+        assert payload["readme"] == content
 
 
 TASK_TOML_TEMPLATE = """\
@@ -611,6 +848,25 @@ class TestPublishTasks:
 
         assert batch.results == []
         assert batch.total_time_sec == 0.0
+        publisher._api.transfers.upload.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_concurrency", [0, -1, True, False, 1.5, "2", None])
+    @pytest.mark.parametrize("empty", [False, True])
+    async def test_publish_tasks_rejects_invalid_concurrency(
+        self,
+        task_dir: Path,
+        publisher: Publisher,
+        max_concurrency,
+        empty: bool,
+    ) -> None:
+        with pytest.raises(ValueError):
+            await asyncio.wait_for(
+                publisher.publish_tasks(
+                    [] if empty else [task_dir], max_concurrency=max_concurrency
+                ),
+                timeout=1,
+            )
         publisher._api.transfers.upload.assert_not_awaited()
 
     @pytest.mark.asyncio
