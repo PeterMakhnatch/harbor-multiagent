@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-from harbor.auth.client import require_user_id
+from harbor.auth.client import require_auth_text, require_user_id, safe_auth_detail
 from harbor.auth.constants import HOSTED_CALLBACK_URL, LOCAL_CALLBACK_URL
 from harbor.auth.credentials import (
     StoredCredentials,
@@ -31,6 +31,7 @@ from harbor.auth.errors import (
 )
 from harbor.auth.keys import mint_api_key, revoke_api_key_with_token
 from harbor.auth.oauth import (
+    OAuthFlow,
     build_authorize_url,
     exchange_code,
     extract_auth_code,
@@ -62,15 +63,29 @@ class AuthStatus:
         return self.user_name or self.email
 
 
+def _validated_authorize_flow(redirect_to: str) -> OAuthFlow:
+    require_auth_text(redirect_to, "OAuth redirect URL")
+    flow = build_authorize_url(redirect_to)
+    require_auth_text(flow.url, "OAuth authorize URL")
+    require_auth_text(flow.code_verifier, "PKCE verifier")
+    return flow
+
+
+def _validated_callback_code(callback_input: str) -> str:
+    require_auth_text(callback_input, "OAuth callback input")
+    return extract_auth_code(callback_input)
+
+
 def begin_login(redirect_to: str) -> str:
     """Build an authorize URL, parking its PKCE verifier for the callback."""
-    flow = build_authorize_url(redirect_to)
+    flow = _validated_authorize_flow(redirect_to)
     save_pending_verifier(flow.code_verifier)
     return flow.url
 
 
 async def finish_login(code: str) -> str:
     """Complete a login started by :func:`begin_login`. Returns the username."""
+    require_auth_text(code, "OAuth authorization code")
     code_verifier = load_pending_verifier()
     if code_verifier is None:
         raise AuthenticationError(
@@ -88,13 +103,22 @@ async def complete_login(code: str, code_verifier: str) -> str:
     accumulate live credentials server-side — only after the new key is
     safely stored, and never at the cost of failing the login.
     """
-    user = await exchange_code(code, code_verifier)
-    api_key = await mint_api_key(user.access_token, name=_default_key_name())
+    require_auth_text(code, "OAuth authorization code")
+    require_auth_text(code_verifier, "PKCE verifier")
+    try:
+        user = await exchange_code(code, code_verifier)
+    except AuthenticationError as exc:
+        detail = safe_auth_detail(str(exc), code)
+        raise AuthenticationError(safe_auth_detail(detail, code_verifier)) from None
+    access_token = require_auth_text(user.access_token, "OAuth access token")
+    api_key = require_auth_text(
+        await mint_api_key(access_token, name=_default_key_name()), "API key"
+    )
     previous = read_stored_credentials()
     write_stored_credentials(
         StoredCredentials(api_key=api_key, user_name=user.user_name, email=user.email)
     )
-    await sign_out(user.access_token)
+    await sign_out(access_token)
     if previous is not None and previous.key_id is not None:
         try:
             await revoke_api_key_with_token(previous.api_key, previous.key_id)
@@ -119,7 +143,7 @@ def _open_in_browser(url: str) -> bool:
 def _prompt_for_callback(auth_url: str) -> str:
     print("Open this URL in a browser to sign in:")
     print(f"  {auth_url}")
-    return input("Then paste the authorization code here: ").strip()
+    return input("Then paste the authorization code here: ")
 
 
 async def login(
@@ -135,10 +159,10 @@ async def login(
     if callback_url is not None:
         # Second invocation of the two-step flow: the PKCE verifier was
         # persisted when the hosted authorize URL was issued.
-        return await finish_login(extract_auth_code(callback_url))
+        return await finish_login(_validated_callback_code(callback_url))
 
     if open_browser:
-        flow = build_authorize_url(LOCAL_CALLBACK_URL)
+        flow = _validated_authorize_flow(LOCAL_CALLBACK_URL)
         if _open_in_browser(flow.url):
             code = await wait_for_callback()
             return await complete_login(code, flow.code_verifier)
@@ -154,9 +178,11 @@ async def login(
             "Then rerun with --callback-url and paste the authorization code."
         )
 
-    flow = build_authorize_url(HOSTED_CALLBACK_URL)
+    flow = _validated_authorize_flow(HOSTED_CALLBACK_URL)
     callback_input = _prompt_for_callback(flow.url)
-    return await complete_login(extract_auth_code(callback_input), flow.code_verifier)
+    return await complete_login(
+        _validated_callback_code(callback_input), flow.code_verifier
+    )
 
 
 async def logout() -> None:

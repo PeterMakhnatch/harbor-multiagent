@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -24,7 +25,7 @@ from harbor.auth.flows import (
     login,
     logout,
 )
-from harbor.auth.oauth import OAuthUser
+from harbor.auth.oauth import OAuthFlow, OAuthUser
 
 STORED_KEY = "sk-harbor-storedKEY0001_secretsecretsecret"
 
@@ -119,6 +120,57 @@ class TestCompleteLogin:
         stored = read_stored_credentials(creds_path)
         assert stored is not None and stored.api_key == STORED_KEY
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [123, "", " ", "secret\n", "secret\x7f"])
+    @pytest.mark.parametrize("field", ["code", "verifier", "token", "key"])
+    async def test_invalid_login_text_keeps_existing_key(
+        self, creds_path, oauth_user, monkeypatch, value, field
+    ) -> None:
+        write_stored_credentials(StoredCredentials(api_key=STORED_KEY), creds_path)
+        original = creds_path.read_bytes()
+        user = (
+            replace(oauth_user, access_token=value) if field == "token" else oauth_user
+        )
+        exchange = AsyncMock(return_value=user)
+        mint = AsyncMock(return_value=value if field == "key" else "replacement")
+        sign_out = AsyncMock()
+        revoke = AsyncMock()
+        monkeypatch.setattr(flows_mod, "exchange_code", exchange)
+        monkeypatch.setattr(flows_mod, "mint_api_key", mint)
+        monkeypatch.setattr(flows_mod, "sign_out", sign_out)
+        monkeypatch.setattr(flows_mod, "revoke_api_key_with_token", revoke)
+
+        with pytest.raises(AuthenticationError):
+            await complete_login(
+                value if field == "code" else "code",
+                value if field == "verifier" else "verifier",
+            )
+
+        if field in ("code", "verifier"):
+            exchange.assert_not_awaited()
+        if field != "key":
+            mint.assert_not_awaited()
+        sign_out.assert_not_awaited()
+        revoke.assert_not_awaited()
+        assert creds_path.read_bytes() == original
+
+    @pytest.mark.asyncio
+    async def test_exchange_failure_does_not_echo_code_or_verifier(self, monkeypatch):
+        monkeypatch.setattr(
+            flows_mod,
+            "exchange_code",
+            AsyncMock(
+                side_effect=AuthenticationError(
+                    "HTTP 400: private-code private-verifier"
+                )
+            ),
+        )
+        with pytest.raises(AuthenticationError, match="HTTP 400") as error:
+            await complete_login("private-code", "private-verifier")
+        assert "private-code" not in str(error.value)
+        assert "private-verifier" not in str(error.value)
+        assert error.value.__cause__ is None
+
 
 class TestBeginFinishLogin:
     def test_begin_login_parks_verifier(self, monkeypatch) -> None:
@@ -131,6 +183,14 @@ class TestBeginFinishLogin:
 
         assert url.startswith("http")
         assert saved["v"]
+
+    @pytest.mark.parametrize("redirect", [" ", "http://localhost/\ncb", "bad\x7f"])
+    def test_invalid_redirect_does_not_park_verifier(self, monkeypatch, redirect):
+        save = Mock()
+        monkeypatch.setattr(flows_mod, "save_pending_verifier", save)
+        with pytest.raises(AuthenticationError):
+            begin_login(redirect)
+        save.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_finish_login_consumes_verifier(self, monkeypatch) -> None:
@@ -150,6 +210,24 @@ class TestBeginFinishLogin:
         with pytest.raises(AuthenticationError, match="No pending login"):
             await finish_login("code-abc")
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", [42, " ", "code\r", "code\x7f"])
+    async def test_invalid_code_does_not_consume_verifier(self, monkeypatch, code):
+        load = Mock(return_value="pending-ver")
+        monkeypatch.setattr(flows_mod, "load_pending_verifier", load)
+        with pytest.raises(AuthenticationError):
+            await finish_login(code)
+        load.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_invalid_pending_verifier_does_not_exchange(self, monkeypatch):
+        monkeypatch.setattr(flows_mod, "load_pending_verifier", lambda: "pending\t")
+        exchange = AsyncMock()
+        monkeypatch.setattr(flows_mod, "exchange_code", exchange)
+        with pytest.raises(AuthenticationError):
+            await finish_login("code")
+        exchange.assert_not_awaited()
+
 
 class TestLogin:
     @pytest.mark.asyncio
@@ -164,6 +242,53 @@ class TestLogin:
 
         assert result == "alice"
         complete.assert_awaited_once_with("abc", "pending-ver")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "callback",
+        ["\ncode", "https://cb.example/?co\tde=abc", "https://cb/?code=a%00"],
+    )
+    async def test_invalid_callback_leaves_pending_login(self, monkeypatch, callback):
+        load = Mock(return_value="pending-ver")
+        monkeypatch.setattr(flows_mod, "load_pending_verifier", load)
+        with pytest.raises(AuthenticationError):
+            await login(callback_url=callback)
+        load.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "flow", [OAuthFlow("https://example/\n", "verifier"), OAuthFlow("url", " ")]
+    )
+    @pytest.mark.parametrize("mode", ["browser", "manual", "pending"])
+    async def test_invalid_authorize_flow_has_no_side_effects(
+        self, monkeypatch, flow, mode
+    ):
+        monkeypatch.setattr(flows_mod, "build_authorize_url", lambda url: flow)
+        browser, prompt, save = Mock(), Mock(), Mock()
+        monkeypatch.setattr(flows_mod, "_open_in_browser", browser)
+        monkeypatch.setattr(flows_mod, "_prompt_for_callback", prompt)
+        monkeypatch.setattr(flows_mod, "save_pending_verifier", save)
+        with pytest.raises(AuthenticationError):
+            await login(open_browser=mode == "browser", allow_manual=mode == "manual")
+        browser.assert_not_called()
+        prompt.assert_not_called()
+        save.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("open_browser", [True, False])
+    async def test_invalid_interactive_code_does_not_exchange(
+        self, monkeypatch, open_browser
+    ):
+        monkeypatch.setattr(flows_mod, "_open_in_browser", lambda url: True)
+        monkeypatch.setattr(
+            flows_mod, "wait_for_callback", AsyncMock(return_value="code\r")
+        )
+        monkeypatch.setattr("builtins.input", lambda prompt: "pasted-code\r")
+        exchange = AsyncMock()
+        monkeypatch.setattr(flows_mod, "exchange_code", exchange)
+        with pytest.raises(AuthenticationError):
+            await login(open_browser=open_browser, allow_manual=True)
+        exchange.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_browser_flow(self, creds_path: Path, monkeypatch) -> None:
