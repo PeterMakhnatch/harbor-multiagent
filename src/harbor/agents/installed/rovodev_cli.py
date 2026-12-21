@@ -1,13 +1,14 @@
 import json
+import os
 import re
 import shlex
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, override
 
 from harbor.agents.agent_auth_resolution import require_credential_env
 from harbor.agents.capabilities import AgentCapabilities
 from pydantic import Field
-
 
 from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_template
 from harbor.agents.options import InstalledAgentOptions
@@ -25,6 +26,17 @@ from harbor.models.trajectories import (
     Trajectory,
 )
 from harbor.models.trial.paths import EnvironmentPaths
+
+
+def _non_negative_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _dict_items(value: Any) -> Iterator[dict[str, Any]]:
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict):
+                yield item
 
 
 class RovodevCliOptions(InstalledAgentOptions):
@@ -100,18 +112,24 @@ class RovodevCli(BaseInstalledAgent):
             env={"DEBIAN_FRONTEND": "noninteractive"},
         )
 
+    def _logs_root(self) -> Path:
+        root = self.logs_dir.resolve(strict=False)
+        if not root.is_relative_to(self.logs_dir.parent.resolve(strict=False)):
+            raise OSError(f"Logs directory escapes its parent: {self.logs_dir}")
+        return root
+
+    def _contained_file(self, path: Path) -> Path | None:
+        try:
+            resolved = path.resolve(strict=True)
+            if resolved.is_relative_to(self._logs_root()) and resolved.is_file():
+                return resolved
+        except (OSError, RuntimeError):
+            pass
+        return None
+
     def _get_session_file(self) -> Path | None:
         """Get the RovoDev CLI session file that was copied to the logs directory"""
-        session_file = self.logs_dir / "rovodev_session_context.json"
-
-        self.logger.debug(f"Looking for RovoDev CLI session file at: {session_file}")
-
-        if session_file.exists():
-            self.logger.debug(f"Found RovoDev CLI session file: {session_file}")
-            return session_file
-        else:
-            self.logger.debug(f"RovoDev CLI session file not found at: {session_file}")
-            return None
+        return self._contained_file(self.logs_dir / "rovodev_session_context.json")
 
     @staticmethod
     def _build_rovodev_metrics(usage: dict[str, Any]) -> Metrics | None:
@@ -119,10 +137,10 @@ class RovodevCli(BaseInstalledAgent):
         if not isinstance(usage, dict):
             return None
 
-        input_tokens = usage.get("input_tokens", 0)
-        output_tokens = usage.get("output_tokens", 0)
-        cache_read_tokens = usage.get("cache_read_tokens", 0)
-        cache_write_tokens = usage.get("cache_write_tokens", 0)
+        input_tokens = _non_negative_int(usage.get("input_tokens")) or 0
+        output_tokens = _non_negative_int(usage.get("output_tokens")) or 0
+        cache_read_tokens = _non_negative_int(usage.get("cache_read_tokens")) or 0
+        cache_write_tokens = _non_negative_int(usage.get("cache_write_tokens")) or 0
 
         # Total prompt tokens includes both fresh input and cache read
         prompt_tokens = input_tokens + cache_read_tokens
@@ -137,7 +155,7 @@ class RovodevCli(BaseInstalledAgent):
             extra["cache_write_tokens"] = cache_write_tokens
 
         details = usage.get("details", {})
-        if details:
+        if isinstance(details, dict):
             extra.update(details)
 
         # Add other usage fields to extra
@@ -197,12 +215,16 @@ class RovodevCli(BaseInstalledAgent):
 
     def _load_session_context(self, session_file: Path) -> dict[str, Any] | None:
         """Load and validate RovoDev session context file."""
-        if not session_file.exists():
-            self.logger.debug(f"No session file found at {session_file}")
+        path = self._contained_file(session_file)
+        if path is None:
             return None
 
         try:
-            session_data = json.loads(session_file.read_text())
+            session_data = json.loads(
+                path.read_text(encoding="utf-8", errors="replace")
+            )
+            if not isinstance(session_data, dict):
+                return None
 
             # Validate required fields according to documentation
             required_fields = ["id", "message_history", "usage"]
@@ -213,9 +235,11 @@ class RovodevCli(BaseInstalledAgent):
                     )
                     return None
 
+            if not isinstance(session_data.get("message_history"), list):
+                return None
             return session_data
 
-        except (json.JSONDecodeError, OSError) as exc:
+        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
             self.logger.debug(f"Failed to load session file {session_file}: {exc}")
             return None
 
@@ -230,7 +254,9 @@ class RovodevCli(BaseInstalledAgent):
         tool_returns_map = self._collect_tool_returns(message_history)
 
         # Process each message in history
-        for msg_entry in message_history:
+        for msg_entry in _dict_items(message_history):
+            if not isinstance(msg_entry.get("parts", []), list):
+                continue
             kind = msg_entry.get("kind")
 
             if kind == "request":
@@ -253,9 +279,9 @@ class RovodevCli(BaseInstalledAgent):
         """Collect all tool returns indexed by tool_call_id for matching."""
         tool_returns_map = {}
 
-        for msg_entry in message_history:
+        for msg_entry in _dict_items(message_history):
             if msg_entry.get("kind") == "request":
-                for part in msg_entry.get("parts", []):
+                for part in _dict_items(msg_entry.get("parts")):
                     if part.get("part_kind") == "tool-return":
                         tool_call_id = part.get("tool_call_id")
                         if tool_call_id:
@@ -293,7 +319,9 @@ class RovodevCli(BaseInstalledAgent):
     ) -> Step | None:
         """Create a system step from system-prompt parts."""
         system_parts = [
-            part for part in parts if part.get("part_kind") == "system-prompt"
+            part
+            for part in _dict_items(parts)
+            if part.get("part_kind") == "system-prompt"
         ]
 
         if not system_parts:
@@ -325,7 +353,11 @@ class RovodevCli(BaseInstalledAgent):
     ) -> list[Step]:
         """Create user steps from user-prompt parts, filtering out system/internal messages."""
         steps = []
-        user_parts = [part for part in parts if part.get("part_kind") == "user-prompt"]
+        user_parts = [
+            part
+            for part in _dict_items(parts)
+            if part.get("part_kind") == "user-prompt"
+        ]
 
         for part in user_parts:
             content = part.get("content", "")
@@ -392,7 +424,7 @@ class RovodevCli(BaseInstalledAgent):
         text_content = ""
         thinking_content = ""
 
-        for part in parts:
+        for part in _dict_items(parts):
             part_kind = part.get("part_kind")
             content = part.get("content", "")
 
@@ -412,7 +444,7 @@ class RovodevCli(BaseInstalledAgent):
         tool_calls = []
         observation_results = []
 
-        for part in parts:
+        for part in _dict_items(parts):
             if part.get("part_kind") == "tool-call":
                 tool_call = self._create_tool_call(part)
                 if tool_call:
@@ -507,28 +539,27 @@ class RovodevCli(BaseInstalledAgent):
     def _build_final_metrics(self, session_context: dict[str, Any]) -> FinalMetrics:
         """Build final metrics from session usage data."""
         session_usage = session_context.get("usage", {})
+        if not isinstance(session_usage, dict):
+            return FinalMetrics()
 
         # Map RovoDev usage fields to ATIF metrics
-        total_input_tokens = session_usage.get("input_tokens")
-        total_output_tokens = session_usage.get("output_tokens")
-        total_cache_read_tokens = session_usage.get("cache_read_tokens")
+        total_input_tokens = _non_negative_int(session_usage.get("input_tokens"))
+        total_output_tokens = _non_negative_int(session_usage.get("output_tokens"))
+        total_cache_read_tokens = _non_negative_int(
+            session_usage.get("cache_read_tokens")
+        )
 
         # Build extra fields for additional metrics
-        extra = {}
+        extra: dict[str, Any] = {}
         if session_usage:
-            extra.update(
-                {
-                    "cache_write_tokens": session_usage.get("cache_write_tokens"),
-                    "input_audio_tokens": session_usage.get("input_audio_tokens", 0),
-                    "output_audio_tokens": session_usage.get("output_audio_tokens", 0),
-                    "requests": session_usage.get("requests"),
-                    "tool_calls": session_usage.get("tool_calls"),
-                }
-            )
+            for key in ("cache_write_tokens", "requests", "tool_calls"):
+                extra[key] = _non_negative_int(session_usage.get(key))
+            for key in ("input_audio_tokens", "output_audio_tokens"):
+                extra[key] = _non_negative_int(session_usage.get(key, 0))
 
             # Include details if present
             details = session_usage.get("details", {})
-            if details:
+            if isinstance(details, dict) and details:
                 extra["usage_details"] = details
         # Calculate total prompt tokens (input + cache read)
         total_prompt_tokens = (
@@ -600,6 +631,19 @@ class RovodevCli(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        try:
+            trajectory_path = self._logs_root() / "trajectory.json"
+        except (OSError, RuntimeError) as exc:
+            self.logger.debug(f"Invalid RovoDev CLI logs directory: {exc}")
+            return
+        try:
+            if trajectory_path.is_symlink() or trajectory_path.is_file():
+                trajectory_path.unlink()
+        except OSError as exc:
+            self.logger.debug(
+                f"Failed to remove stale trajectory {trajectory_path}: {exc}"
+            )
+
         session_file = self._get_session_file()
         if not session_file:
             self.logger.debug("No RovoDev CLI session file found")
@@ -616,11 +660,12 @@ class RovodevCli(BaseInstalledAgent):
             self.logger.debug("Failed to convert RovoDev CLI session to trajectory")
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                json.dumps(trajectory.to_json_dict(), indent=2, ensure_ascii=False)
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(
+                os.open(trajectory_path, flags, 0o644), "w", encoding="utf-8"
+            ) as f:
+                json.dump(trajectory.to_json_dict(), f, indent=2, ensure_ascii=False)
             self.logger.debug(f"Wrote RovoDev CLI trajectory to {trajectory_path}")
         except OSError as exc:
             self.logger.debug(
