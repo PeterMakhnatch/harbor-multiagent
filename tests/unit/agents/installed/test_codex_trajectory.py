@@ -901,6 +901,113 @@ class TestCodexApiCallGrouping:
         assert trajectory.final_metrics.total_cost_usd == pytest.approx(0.29576)
 
 
+class TestCodexLosslessReasoningAndDanglingCalls:
+    @staticmethod
+    def _reasoning(*texts):
+        return _rollout_event(
+            "response_item",
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": text} for text in texts],
+            },
+        )
+
+    @staticmethod
+    def _tool_call(kind, call_id, name, arguments):
+        argument_key = "arguments" if kind == "function_call" else "input"
+        return _rollout_event(
+            "response_item",
+            {
+                "type": kind,
+                "call_id": call_id,
+                "name": name,
+                argument_key: arguments,
+            },
+        )
+
+    @staticmethod
+    def _convert_step(temp_dir, events):
+        agent = Codex(logs_dir=temp_dir, model_name="openai/o3")
+        trajectory = agent._convert_session_events(events, "session")
+        assert trajectory is not None
+        (step,) = trajectory.steps
+        return step
+
+    def test_consecutive_reasoning_survives_empty_and_missing_summaries(self, temp_dir):
+        step = self._convert_step(
+            temp_dir,
+            [
+                self._reasoning("First", "", "Second"),
+                _rollout_event(
+                    "response_item", {"type": "reasoning", "summary": ["Third"]}
+                ),
+                self._reasoning(),
+                _rollout_event("response_item", {"type": "reasoning"}),
+                _rollout_message("Done."),
+            ],
+        )
+
+        assert step.message == "Done."
+        assert step.reasoning_content == "First\nSecond\nThird"
+
+    def test_group_preserves_distinct_reasoning_blocks_once(self, temp_dir):
+        step = self._convert_step(
+            temp_dir,
+            [
+                self._reasoning("First", "Second"),
+                _rollout_message("Inspecting."),
+                self._reasoning("Second"),
+                _rollout_message("Testing."),
+                self._reasoning("First", "Second"),
+                _rollout_message("Done."),
+            ],
+        )
+
+        assert step.reasoning_content == "First\nSecond\nSecond"
+
+    @pytest.mark.parametrize("patch_replied", [False, True], ids=["abort", "partial"])
+    def test_interrupted_parallel_tool_calls(self, temp_dir, patch_replied):
+        events = [
+            self._reasoning("Shell plan"),
+            self._tool_call("function_call", "call_shell", "shell", '{"cmd": "pwd"}'),
+            self._reasoning("Patch plan"),
+            self._tool_call("custom_tool_call", "call_patch", "apply_patch", "patch"),
+        ]
+        if patch_replied:
+            events.append(
+                _rollout_event(
+                    "response_item",
+                    {
+                        "type": "custom_tool_call_output",
+                        "call_id": "call_patch",
+                        "output": "",
+                    },
+                )
+            )
+        else:
+            events.append(_rollout_event("event_msg", {"type": "turn_aborted"}))
+
+        step = self._convert_step(temp_dir, events)
+
+        assert step.tool_calls is not None
+        assert [
+            (call.tool_call_id, call.function_name, call.arguments)
+            for call in step.tool_calls
+        ] == [
+            ("call_shell", "shell", {"cmd": "pwd"}),
+            ("call_patch", "apply_patch", {"input": "patch"}),
+        ]
+        assert step.reasoning_content == "Shell plan\nPatch plan"
+        if not patch_replied:
+            assert step.observation is None
+            return
+        assert step.observation is not None
+        assert [
+            (result.source_call_id, result.content)
+            for result in step.observation.results
+        ] == [("call_patch", "")]
+
+
 class TestCodexToolOutputContent:
     """Structured tool outputs (e.g. MCP results) become clean ATIF content."""
 
