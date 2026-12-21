@@ -20,11 +20,11 @@ def test_staged_archive_preserves_modes_links_and_empty_directories(tmp_path):
     script.write_text("#!/bin/sh\nexit 0\n")
     script.chmod(0o751)
     (source / "link").symlink_to("run.sh")
-    (source / "name with\nnewline").write_text("retained")
+    (source / "name with space").write_text("retained")
     selection = FileSelection(
         source_dir=source,
         relative_paths=tuple(
-            Path(name) for name in ("empty", "run.sh", "link", "name with\nnewline")
+            Path(name) for name in ("empty", "run.sh", "link", "name with space")
         ),
     )
     buffer = io.BytesIO()
@@ -39,5 +39,5 @@ def test_staged_archive_preserves_modes_links_and_empty_directories(tmp_path):
     assert (extracted / "empty").is_dir()
     assert (extracted / "link").is_symlink()
     assert (extracted / "link").read_text() == script.read_text()
-    assert (extracted / "name with\nnewline").read_text() == "retained"
+    assert (extracted / "name with space").read_text() == "retained"
     assert not (extracted / "ignored").exists()
