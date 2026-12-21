@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import copy
 import hashlib
 import importlib
 import inspect
 import json
+import math
 import os
 import signal
+import stat
 import sys
+import tempfile
 import traceback
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
@@ -33,6 +37,97 @@ from strands.vended_tools.file_editor.file_editor import (
     DEFAULT_FILE_EDITOR_DESCRIPTION,
 )
 from strands.vended_tools.shell.types import SANDBOX_SHELL_DESCRIPTION
+
+
+MAX_STREAM_CAPTURE_BYTES = 16 * 1024 * 1024
+MAX_CONFIG_BYTES = 16 * 1024 * 1024
+MAX_INSTRUCTION_BYTES = 16 * 1024 * 1024
+MAX_NESTING_DEPTH = 64
+
+
+def _read_bounded_regular_text(path: Path, max_bytes: int) -> str:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path} must be a regular file")
+        data = bytearray()
+        while len(data) <= max_bytes:
+            chunk = os.read(fd, min(64 * 1024, max_bytes + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise ValueError(f"{path} exceeds {max_bytes} bytes")
+    try:
+        return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path} must contain valid UTF-8") from error
+
+
+def _sensitive_key(key: str) -> bool:
+    normalized = key.lower().replace("-", "_")
+    if {"credential", "password", "secret", "token"}.intersection(
+        normalized.split("_")
+    ):
+        return True
+    return any(
+        marker in normalized
+        for marker in (
+            "access_key",
+            "api_key",
+            "apikey",
+            "authorization",
+            "auth",
+            "cookie",
+            "bearer",
+            "private",
+        )
+    )
+
+
+def _bounded_copy(
+    value: Any,
+    *,
+    redact: bool = False,
+    depth: int = 0,
+    active: set[int] | None = None,
+) -> Any:
+    if depth > MAX_NESTING_DEPTH:
+        return "<max nesting depth>"
+    if not isinstance(value, Mapping | list | tuple):
+        if value is None or isinstance(value, str | int | float | bool):
+            return value
+        if redact:
+            return str(value)
+        try:
+            return copy.deepcopy(value)
+        except RecursionError:
+            return "<max nesting depth>"
+    if active is None:
+        active = set()
+    identity = id(value)
+    if identity in active:
+        return "<cycle>"
+    active.add(identity)
+    try:
+        if isinstance(value, Mapping):
+            result = {}
+            for raw_key, child in value.items():
+                key = str(raw_key) if redact else raw_key
+                if not redact or not _sensitive_key(key):
+                    result[key] = _bounded_copy(
+                        child, redact=redact, depth=depth + 1, active=active
+                    )
+            return result
+        items = [
+            _bounded_copy(item, redact=redact, depth=depth + 1, active=active)
+            for item in value
+        ]
+        return tuple(items) if isinstance(value, tuple) and not redact else items
+    finally:
+        active.remove(identity)
 
 
 @dataclass(frozen=True)
@@ -82,6 +177,13 @@ class TaskLocalSandbox(PosixShellSandbox):
         **kwargs: Any,
     ) -> AsyncGenerator[StreamChunk | ExecutionResult, None]:
         del kwargs
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
+            raise ValueError("timeout must be a finite non-negative number")
         process_env = os.environ.copy()
         if env is not None:
             process_env.update(env)
@@ -99,40 +201,52 @@ class TaskLocalSandbox(PosixShellSandbox):
         assert process.stdout is not None
         assert process.stderr is not None
 
-        queue: asyncio.Queue[StreamChunk | None] = asyncio.Queue()
-        stdout: list[str] = []
-        stderr: list[str] = []
+        queue: asyncio.Queue[StreamChunk | None] = asyncio.Queue(maxsize=256)
+        stdout = bytearray()
+        stderr = bytearray()
         timed_out = False
 
         async def pump(
             stream: asyncio.StreamReader,
             stream_type: StreamType,
-            buffer: list[str],
+            buffer: bytearray,
         ) -> None:
-            while data := await stream.read(64 * 1024):
-                text = data.decode(errors="replace")
-                buffer.append(text)
-                await queue.put(StreamChunk(data=text, stream_type=stream_type))
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            while True:
+                data = await stream.read(64 * 1024)
+                text = decoder.decode(data, final=not data)
+                if text:
+                    remaining = MAX_STREAM_CAPTURE_BYTES - len(buffer)
+                    if remaining > 0:
+                        buffer.extend(text.encode("utf-8")[:remaining])
+                    await queue.put(StreamChunk(data=text, stream_type=stream_type))
+                if not data:
+                    return
 
         pumps = [
             asyncio.create_task(pump(process.stdout, "stdout", stdout)),
             asyncio.create_task(pump(process.stderr, "stderr", stderr)),
         ]
 
+        def stop() -> None:
+            self._kill_process_group(process)
+            for task in pumps:
+                task.cancel()
+            # A paused pipe transport can keep Process.wait() blocked after exit.
+            process._transport.close()
+
         async def supervise() -> None:
             nonlocal timed_out
             try:
-                if timeout is None:
+                async with asyncio.timeout(timeout):
                     await process.wait()
-                else:
-                    await asyncio.wait_for(process.wait(), timeout)
+                    await asyncio.gather(*pumps, return_exceptions=True)
             except TimeoutError:
                 timed_out = True
-                self._kill_process_group(process)
-                await process.wait()
-            finally:
+                stop()
                 await asyncio.gather(*pumps, return_exceptions=True)
-                await queue.put(None)
+                await process.wait()
+            await queue.put(None)
 
         supervisor = asyncio.create_task(supervise())
         try:
@@ -145,16 +259,14 @@ class TaskLocalSandbox(PosixShellSandbox):
             exit_code = 128 - return_code if return_code < 0 else return_code
             yield ExecutionResult(
                 exit_code=exit_code,
-                stdout="".join(stdout),
-                stderr="".join(stderr),
+                stdout=stdout.decode("utf-8", errors="ignore"),
+                stderr=stderr.decode("utf-8", errors="ignore"),
             )
         finally:
-            self._kill_process_group(process)
-            if process.returncode is None:
-                await asyncio.shield(process.wait())
-            for task in [*pumps, supervisor]:
-                task.cancel()
+            supervisor.cancel()
+            stop()
             await asyncio.gather(*pumps, supervisor, return_exceptions=True)
+            await process.wait()
 
     @override
     def get_tools(self) -> list[Any]:
@@ -281,12 +393,15 @@ class _ModelBuilder:
         defaults: Mapping[str, Any],
         overrides: Mapping[str, Any],
     ) -> dict[str, Any]:
-        result = copy.deepcopy(dict(defaults))
-        for key, value in overrides.items():
-            if isinstance(result.get(key), dict) and isinstance(value, Mapping):
-                result[key] = cls._merge_mappings(result[key], value)
-            else:
-                result[key] = copy.deepcopy(value)
+        def merge(target: dict[str, Any], source: dict[str, Any]) -> None:
+            for key, value in source.items():
+                if isinstance(target.get(key), dict) and isinstance(value, dict):
+                    merge(target[key], value)
+                else:
+                    target[key] = value
+
+        result = _bounded_copy(defaults)
+        merge(result, _bounded_copy(overrides))
         return result
 
     @staticmethod
@@ -409,8 +524,9 @@ class _ModelBuilder:
                         ("client_args", "api_key"),
                         os.environ[key_env],
                     )
-                    params = constructor_kwargs.get("params") or {}
-                    params.pop("api_key", None)
+                    params = constructor_kwargs.get("params")
+                    if isinstance(params, dict):
+                        params.pop("api_key", None)
         if (
             overrides.get("base_url")
             and base_url is not None
@@ -419,8 +535,9 @@ class _ModelBuilder:
             self._set_path(constructor_kwargs, spec.base_url_path, base_url)
         if (use_full_model_name or provider == "litellm") and base_url is not None:
             self._set_path(constructor_kwargs, ("client_args", "api_base"), base_url)
-            params = constructor_kwargs.get("params") or {}
-            params.pop("api_base", None)
+            params = constructor_kwargs.get("params")
+            if isinstance(params, dict):
+                params.pop("api_base", None)
         selected_model_id = model_name if use_full_model_name else model_id
         self._set_path(constructor_kwargs, spec.model_id_path, selected_model_id)
 
@@ -474,15 +591,21 @@ class _InvocationArtifacts:
     @classmethod
     def _write_json(cls, path: Path, value: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(
-                value,
-                default=cls._json_default,
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n"
-        )
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=path.parent, delete=False, mode="w", encoding="utf-8"
+            ) as stream:
+                temporary_path = Path(stream.name)
+                json.dump(
+                    value, stream, default=cls._json_default, indent=2, sort_keys=True
+                )
+                stream.write("\n")
+            os.replace(temporary_path, path)
+        except BaseException:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def _exception_payload(error: BaseException) -> dict[str, Any]:
@@ -496,26 +619,7 @@ class _InvocationArtifacts:
 
     @classmethod
     def redact(cls, value: Any) -> Any:
-        if isinstance(value, Mapping):
-            result: dict[str, Any] = {}
-            for raw_key, child in value.items():
-                key = str(raw_key)
-                normalized = key.lower()
-                key_parts = set(normalized.replace("-", "_").split("_"))
-                if key_parts.intersection(
-                    {"credential", "password", "secret", "token"}
-                ) or any(
-                    marker in normalized
-                    for marker in ("access_key", "api_key", "private_key")
-                ):
-                    continue
-                result[key] = cls.redact(child)
-            return result
-        if isinstance(value, list | tuple):
-            return [cls.redact(item) for item in value]
-        if value is None or isinstance(value, str | int | float | bool):
-            return value
-        return str(value)
+        return _bounded_copy(value, redact=True)
 
     @classmethod
     def observe_model(cls, agent: Agent) -> dict[str, Any]:
@@ -671,6 +775,10 @@ class _InvocationArtifacts:
                     "message": "Strands result contained non-JSON values",
                     "traceback": serialization_error["traceback"],
                 }
+            try:
+                observed_model = self.redact(self.observed_model)
+            except Exception:
+                observed_model = None
 
             self._write_json(
                 self.result_path,
@@ -679,7 +787,7 @@ class _InvocationArtifacts:
                     "usage": {},
                     "checkpoint": None,
                     "stop_reason": self.stop_reason,
-                    "observed_model": self.observed_model,
+                    "observed_model": observed_model,
                     "tools": [],
                     "error": final_error,
                 },
@@ -699,7 +807,7 @@ class _RunnerConfig:
 
     @classmethod
     def load(cls, path: Path) -> _RunnerConfig:
-        raw = json.loads(path.read_text())
+        raw = json.loads(_read_bounded_regular_text(path, MAX_CONFIG_BYTES))
         if not isinstance(raw, dict):
             raise ValueError("Strands runner config must be a JSON object")
 
@@ -786,7 +894,11 @@ class _StrandsRunner:
             agent = self._create_agent(config)
             self.artifacts.observe(agent)
             self.artifacts.attach(agent)
-            result = await agent.invoke_async(Path(self.args.instruction).read_text())
+            result = await agent.invoke_async(
+                _read_bounded_regular_text(
+                    Path(self.args.instruction), MAX_INSTRUCTION_BYTES
+                )
+            )
             self.artifacts.complete(result)
         except Exception as error:
             self.artifacts.fail(error)
