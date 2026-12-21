@@ -1,7 +1,10 @@
 import json
+import math
 import shlex
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
+from sys import float_info
 from typing import Annotated, Any, override
 
 from pydantic import Field
@@ -39,6 +42,25 @@ from harbor.models.trajectories import (
     Trajectory,
 )
 from harbor.models.trial.paths import EnvironmentPaths
+
+
+def _as[T](value: object, kind: type[T]) -> T:
+    return value if isinstance(value, kind) else kind()
+
+
+def _content(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    parts = (_as(part, dict).get("text") for part in _as(value, list))
+    return "".join(p for p in parts if isinstance(p, str))
+
+
+def _token_usage(value: Any) -> dict[str, int]:
+    return {k: v for k, v in _as(value, dict).items() if type(v) is int and v >= 0}
+
+
+def _cost(n: Any) -> float:
+    return float(n) if type(n) in (int, float) and 0 <= n <= float_info.max else 0.0
 
 
 class OpenHandsOptions(InstalledAgentOptions):
@@ -254,20 +276,35 @@ class OpenHands(BaseInstalledAgent):
     def _trajectory_path(self) -> PurePosixPath:
         return PurePosixPath(EnvironmentPaths.agent_dir / "trajectory.json")
 
+    def _contained(self, path: Path) -> bool:
+        try:
+            return path.resolve().is_relative_to(self.logs_dir.resolve())
+        except (OSError, RuntimeError):
+            return False
+
+    def _json_files(self, directory: Path, *, numeric: bool = True) -> Iterator[Path]:
+        if not self._contained(directory) or not directory.is_dir():
+            return
+        for path in directory.glob("*.json"):
+            numeric_name = not numeric or path.stem.isdecimal()
+            if numeric_name and self._contained(path) and path.is_file():
+                yield path
+            else:
+                self.logger.debug("Skipping invalid trajectory file %s", path)
+
     def _get_session_dir(self) -> Path | None:
         """Get the single session directory."""
         sessions_dir = self.logs_dir / "sessions"
-        if not sessions_dir.exists():
+        if not self._contained(sessions_dir) or not sessions_dir.is_dir():
             return None
 
-        session_dirs = [d for d in sessions_dir.iterdir() if d.is_dir()]
-        if not session_dirs:
-            return None
+        entries = sessions_dir.iterdir()
+        session_dirs = [d for d in entries if self._contained(d) and d.is_dir()]
 
         # Sanity check: there should be exactly one session
-        assert len(session_dirs) == 1, (
-            f"Expected exactly 1 session, found {len(session_dirs)}"
-        )
+        if len(session_dirs) != 1:
+            self.logger.debug("Expected one session, found %d", len(session_dirs))
+            return None
         return session_dirs[0]
 
     def _extract_version_and_metadata(
@@ -286,27 +323,30 @@ class OpenHands(BaseInstalledAgent):
         extra: dict[str, Any] | None = None
         tool_definitions: list[dict[str, Any]] | None = None
 
-        event_files = sorted(events_dir.glob("*.json"), key=lambda p: int(p.stem))
+        event_files = sorted(self._json_files(events_dir), key=lambda p: int(p.stem))
         for event_file in event_files:
             try:
                 with open(event_file, "r") as f:
                     event = json.load(f)
-                    if "args" in event:
-                        if "openhands_version" in event["args"]:
+                    if isinstance(args := _as(event, dict).get("args"), dict):
+                        v = args.get("openhands_version")
+                        if isinstance(v, str) and v.strip():
                             version = event["args"]["openhands_version"]
 
                         # Extract extra info
                         extra_data = {
                             key: event["args"][key]
                             for key in ["agent_class"]
-                            if key in event["args"]
+                            if isinstance(args.get(key), str)
                         }
                         if extra_data:
                             extra = extra_data
 
                         # Extract tool definitions if requested and available
-                        if include_tool_definitions and "tools" in event["args"]:
-                            tool_definitions = event["args"]["tools"]
+                        tools = args.get("tools")
+                        if include_tool_definitions and isinstance(tools, list):
+                            if all(isinstance(t, dict) for t in tools):
+                                tool_definitions = event["args"]["tools"]
 
                         if version != "unknown":
                             break
@@ -319,13 +359,13 @@ class OpenHands(BaseInstalledAgent):
         """Convert an OpenHands event to ATIF trajectory step format using Pydantic models."""
         # Map OpenHands source to ATIF-compliant source
         source = event.get("source", "")
-        message = event.get("message", "")
+        message = "" if (msg := event.get("message")) is None else str(msg)
 
         # Determine if this is a system message based on various heuristics
         # Check if this is a system prompt (action="system" regardless of source)
         if event.get("action") == "system":
             source = "system"
-        elif source == "environment":
+        elif source not in ("system", "user", "agent"):
             # Map environment to system as per ATIF spec
             source = "system"
         elif source == "user" and message:
@@ -342,40 +382,43 @@ class OpenHands(BaseInstalledAgent):
 
         # Extract timestamp
         timestamp = event.get("timestamp", "")
+        try:
+            Step.validate_timestamp(timestamp if isinstance(timestamp, str) else "")
+        except ValueError:
+            timestamp = None
 
         # Handle tool calls for agent actions (only for agent source)
         tool_calls: list[ToolCall] | None = None
-        if event.get("source") == "agent" and "tool_call_metadata" in event:
-            metadata = event["tool_call_metadata"]
+        metadata = _as(event.get("tool_call_metadata"), dict)
+        call_id = metadata.get("tool_call_id")
+        if source == "agent" and metadata:
             arguments: dict[str, Any] = {}
 
             # Extract arguments if available from model_response
             if "model_response" in metadata:
-                model_resp = metadata["model_response"]
-                if "choices" in model_resp and len(model_resp["choices"]) > 0:
-                    choice = model_resp["choices"][0]
-                    if "message" in choice and "tool_calls" in choice["message"]:
-                        tc_list = choice["message"]["tool_calls"]
+                model_resp = _as(metadata["model_response"], dict)
+                if choices := _as(model_resp.get("choices"), list):
+                    choice = _as(choices[0], dict)
+                    if "tool_calls" in _as(choice.get("message"), dict):
+                        tc_list = _as(choice["message"]["tool_calls"], list)
                         if tc_list and len(tc_list) > 0:
-                            if (
-                                "function" in tc_list[0]
-                                and "arguments" in tc_list[0]["function"]
-                            ):
+                            fn = _as(tc_list[0], dict).get("function")
+                            if isinstance(fn, dict) and "arguments" in fn:
                                 try:
                                     # Parse arguments if they're a JSON string
-                                    args = tc_list[0]["function"]["arguments"]
+                                    args = fn["arguments"]
                                     if isinstance(args, str):
                                         arguments = json.loads(args)
                                     else:
                                         arguments = args
-                                except (json.JSONDecodeError, KeyError):
+                                except (ValueError, RecursionError):
                                     arguments = {}
 
             tool_calls = [
                 ToolCall(
-                    tool_call_id=metadata.get("tool_call_id", ""),
-                    function_name=metadata.get("function_name", ""),
-                    arguments=arguments,
+                    tool_call_id=call_id if isinstance(call_id, str) else "",
+                    function_name=str(metadata.get("function_name") or ""),
+                    arguments=_as(arguments, dict),
                 )
             ]
 
@@ -384,12 +427,13 @@ class OpenHands(BaseInstalledAgent):
         if (
             "observation" in event
             and event.get("cause") is not None
-            and event.get("source") == "agent"
+            and source == "agent"
         ):
             # Link observation to tool call if available
             source_call_id = None
-            if "tool_call_metadata" in event:
-                source_call_id = event["tool_call_metadata"].get("tool_call_id")
+            if isinstance(call_id, str):
+                source_call_id = call_id
+            content = event.get("content")
 
             # Note: We're not storing OpenHands-specific metadata (type, extras, success)
             # in the observation since the current Pydantic model doesn't have an extra field.
@@ -398,20 +442,20 @@ class OpenHands(BaseInstalledAgent):
                 results=[
                     ObservationResult(
                         source_call_id=source_call_id,
-                        content=event.get("content", ""),
+                        content=str(content) if content is not None else "",
                     )
                 ]
             )
 
         # Add metrics if available (only for agent source)
         metrics: Metrics | None = None
-        if "llm_metrics" in event and event.get("source") == "agent":
+        if source == "agent" and isinstance(event.get("llm_metrics"), dict):
             llm_metrics = event["llm_metrics"]
-            accumulated_usage = llm_metrics.get("accumulated_token_usage", {})
+            accumulated_usage = _token_usage(llm_metrics.get("accumulated_token_usage"))
             prompt_tokens = accumulated_usage.get("prompt_tokens", 0)
             completion_tokens = accumulated_usage.get("completion_tokens", 0)
             cached_tokens = accumulated_usage.get("cache_read_tokens", 0)
-            cost_usd = llm_metrics.get("accumulated_cost", 0)
+            cost_usd = _cost(llm_metrics.get("accumulated_cost"))
 
             metrics = Metrics(
                 prompt_tokens=prompt_tokens if prompt_tokens > 0 else None,
@@ -447,12 +491,13 @@ class OpenHands(BaseInstalledAgent):
             ValueError: If events directory doesn't exist or contains no event files
         """
         # Read all event files
-        event_files = sorted(events_dir.glob("*.json"), key=lambda p: int(p.stem))
+        event_files = sorted(self._json_files(events_dir), key=lambda p: int(p.stem))
         events = []
         for event_file in event_files:
             try:
                 with open(event_file, "r") as f:
-                    events.append(json.load(f))
+                    if isinstance(event := json.load(f), dict):
+                        events.append(event)
             except Exception as e:
                 self.logger.debug(f"Could not read event file {event_file}: {e}")
 
@@ -497,7 +542,7 @@ class OpenHands(BaseInstalledAgent):
                     # Check if the tool_call_ids match
                     prev_call_id = steps[-1].tool_calls[0].tool_call_id
                     curr_call_id = step.tool_calls[0].tool_call_id
-                    if prev_call_id == curr_call_id:
+                    if prev_call_id and prev_call_id == curr_call_id:
                         should_merge = True
 
                 if should_merge:
@@ -542,22 +587,23 @@ class OpenHands(BaseInstalledAgent):
                 step.metrics.cost_usd = delta_cost if delta_cost > 0 else None
 
                 # Update previous values for next iteration
-                prev_prompt = curr_prompt
-                prev_completion = curr_completion
-                prev_cached = curr_cached
-                prev_cost = curr_cost
+                prev_prompt = max(prev_prompt, curr_prompt)
+                prev_completion = max(prev_completion, curr_completion)
+                prev_cached = max(prev_cached, curr_cached)
+                prev_cost = max(prev_cost, curr_cost)
 
         # Extract final metrics from last step with metrics
         final_metrics: FinalMetrics | None = None
         for event in reversed(events):
-            if "llm_metrics" in event:
+            if isinstance(event.get("llm_metrics"), dict):
                 accumulated_usage = event["llm_metrics"].get(
                     "accumulated_token_usage", {}
                 )
+                accumulated_usage = _token_usage(accumulated_usage)
                 total_prompt_tokens = accumulated_usage.get("prompt_tokens", 0)
                 total_completion_tokens = accumulated_usage.get("completion_tokens", 0)
                 total_cached_tokens = accumulated_usage.get("cache_read_tokens", 0)
-                total_cost_usd = event["llm_metrics"].get("accumulated_cost", 0)
+                total_cost_usd = _cost(event["llm_metrics"].get("accumulated_cost"))
 
                 final_metrics = FinalMetrics(
                     total_prompt_tokens=total_prompt_tokens
@@ -571,7 +617,12 @@ class OpenHands(BaseInstalledAgent):
                     else None,
                     total_cost_usd=total_cost_usd if total_cost_usd > 0 else None,
                 )
-                break
+                if final_metrics.model_dump(exclude_none=True):
+                    break
+                final_metrics = None
+
+        if not steps:
+            return None
 
         # Build trajectory using Pydantic models
         trajectory = Trajectory(
@@ -604,7 +655,7 @@ class OpenHands(BaseInstalledAgent):
         Returns:
             Trajectory object, or None if completions are not available
         """
-        if not completions_dir.exists():
+        if not self._contained(completions_dir) or not completions_dir.is_dir():
             self.logger.debug(
                 f"Completions directory does not exist: {completions_dir}. "
                 "Cannot generate trajectory when raw_content=True."
@@ -621,13 +672,14 @@ class OpenHands(BaseInstalledAgent):
                 parts = path.stem.split("-")
                 # The timestamp is typically at the end: timestamp1.timestamp2
                 timestamp_str = parts[-1]
-                return float(timestamp_str)
+                ts = float(timestamp_str)
+                return ts if math.isfinite(ts) else 0.0
             except (ValueError, IndexError):
                 return 0.0
 
         completion_files = sorted(
-            completions_dir.glob("*.json"),
-            key=get_timestamp,
+            self._json_files(completions_dir, numeric=False),
+            key=lambda p: (get_timestamp(p), p.name),
         )
 
         if not completion_files:
@@ -638,15 +690,7 @@ class OpenHands(BaseInstalledAgent):
             return None
 
         # Extract session info from first completion
-        try:
-            with open(completion_files[0], "r") as f:
-                first_completion = json.load(f)
-        except Exception as e:
-            self.logger.debug(f"Could not read first completion file: {e}")
-            return None
-
-        # Determine if using native function calling by checking if tools are in kwargs
-        using_native_function_calling = "tools" in first_completion.get("kwargs", {})
+        first_completion = True
 
         # Extract version and metadata from events
         # Only include tool_definitions when using native function calling
@@ -655,7 +699,7 @@ class OpenHands(BaseInstalledAgent):
         # it does not support function calling), the tools are already defined inline
         # in the system prompt
         version, extra, tool_definitions = self._extract_version_and_metadata(
-            events_dir, include_tool_definitions=using_native_function_calling
+            events_dir
         )
 
         # Generate session_id from completions directory path
@@ -669,7 +713,7 @@ class OpenHands(BaseInstalledAgent):
         total_cached_tokens = 0
         total_cost_usd = 0.0
 
-        for completion_idx, completion_file in enumerate(completion_files):
+        for completion_file in completion_files:
             try:
                 with open(completion_file, "r") as f:
                     completion = json.load(f)
@@ -679,29 +723,36 @@ class OpenHands(BaseInstalledAgent):
                 )
                 continue
 
-            messages = completion.get("messages", [])
-            fncall_messages = completion.get("fncall_messages", [])
-            response = completion.get("response", {})
-            timestamp_float = completion.get("timestamp", 0)
+            if not isinstance(completion, dict):
+                continue
+            messages = _as(completion.get("messages"), list)
+            fncall_messages = _as(completion.get("fncall_messages"), list)
+            response = _as(completion.get("response"), dict)
+            ts = completion.get("timestamp")
 
             # Convert timestamp to ISO format
             from datetime import datetime, timezone
 
-            timestamp = datetime.fromtimestamp(
-                timestamp_float, tz=timezone.utc
-            ).isoformat()
+            try:
+                timestamp = None
+                if type(ts) in (int, float):
+                    timestamp = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                timestamp = None
 
             # For the FIRST completion: extract system and user messages from messages array
             # For SUBSEQUENT completions: extract observation from fncall_messages
-            if completion_idx == 0:
+            if first_completion:
+                first_completion = False
+                if "tools" not in _as(completion.get("kwargs"), dict):
+                    tool_definitions = None
                 # First completion: process system and user messages
                 for msg in messages:
-                    role = msg.get("role", "")
+                    role = _as(msg, dict).get("role", "")
                     if role == "system":
                         # Add system message as first step
                         content_parts = msg.get("content", [])
-                        if isinstance(content_parts, list) and len(content_parts) > 0:
-                            system_content = content_parts[0].get("text", "")
+                        if system_content := _content(content_parts):
                             steps.append(
                                 Step(
                                     step_id=step_counter,
@@ -714,8 +765,7 @@ class OpenHands(BaseInstalledAgent):
                     elif role == "user":
                         # Add user message
                         content_parts = msg.get("content", [])
-                        if isinstance(content_parts, list) and len(content_parts) > 0:
-                            user_content = content_parts[0].get("text", "")
+                        if user_content := _content(content_parts):
                             steps.append(
                                 Step(
                                     step_id=step_counter,
@@ -729,11 +779,11 @@ class OpenHands(BaseInstalledAgent):
                 # Subsequent completions: extract observation from fncall_messages
                 # The observation is the last "tool" role message in fncall_messages
                 for msg in reversed(fncall_messages):
-                    if msg.get("role") == "tool":
+                    if _as(msg, dict).get("role") == "tool":
                         # Extract observation content
                         content_data = msg.get("content", [])
                         if isinstance(content_data, list) and len(content_data) > 0:
-                            observation_content = content_data[0].get("text", "")
+                            observation_content = _content(content_data)
                         elif isinstance(content_data, str):
                             observation_content = content_data
                         else:
@@ -754,15 +804,12 @@ class OpenHands(BaseInstalledAgent):
                         break
 
             # Process response - extract raw content and metrics
-            choices = response.get("choices", [])
-            if not choices:
-                continue
-
-            message = choices[0].get("message", {})
-            content = message.get("content") or ""
+            choices = _as(response.get("choices"), list)
+            message = _as(choices[0], dict).get("message") if choices else None
+            content = _content(_as(message, dict).get("content"))
 
             # Extract usage metrics
-            usage = response.get("usage", {})
+            usage = _token_usage(response.get("usage"))
             prompt_tokens = usage.get("prompt_tokens", 0)
             completion_tokens = usage.get("completion_tokens", 0)
             # Handle different cache token field names
@@ -771,7 +818,7 @@ class OpenHands(BaseInstalledAgent):
             )
 
             # Get cost from completion metadata
-            cost = completion.get("cost", 0.0)
+            cost = _cost(completion.get("cost"))
 
             # Update totals
             total_prompt_tokens += prompt_tokens
@@ -787,6 +834,9 @@ class OpenHands(BaseInstalledAgent):
                 cost_usd=cost if cost > 0 else None,
             )
 
+            if not (_as(message, dict) or metrics.model_dump(exclude_none=True)):
+                continue
+
             # Add agent response step with raw content (no tool_calls parsing)
             steps.append(
                 Step(
@@ -799,6 +849,9 @@ class OpenHands(BaseInstalledAgent):
             )
             step_counter += 1
 
+        if not steps:
+            return None
+
         # Build final metrics
         final_metrics = FinalMetrics(
             total_prompt_tokens=total_prompt_tokens
@@ -810,7 +863,7 @@ class OpenHands(BaseInstalledAgent):
             total_cached_tokens=total_cached_tokens
             if total_cached_tokens > 0
             else None,
-            total_cost_usd=total_cost_usd if total_cost_usd > 0 else None,
+            total_cost_usd=_cost(total_cost_usd) or None,
         )
 
         # Build trajectory
@@ -850,11 +903,13 @@ class OpenHands(BaseInstalledAgent):
         session_dir = self._get_session_dir()
         if not session_dir:
             self.logger.debug("No session directory found")
+            self._remove_stale_trajectory()
             return
 
         events_dir = session_dir / "events"
-        if not events_dir.exists():
+        if not self._contained(events_dir) or not events_dir.is_dir():
             self.logger.debug(f"Events directory {events_dir} does not exist")
+            self._remove_stale_trajectory()
             return
 
         # Convert to trajectory based on raw_content setting
@@ -870,26 +925,36 @@ class OpenHands(BaseInstalledAgent):
             trajectory = self._convert_events_to_trajectory(events_dir)
 
         if not trajectory:
+            self._remove_stale_trajectory()
             self.logger.debug("Failed to convert to trajectory")
             return
 
         trajectory_path = self.logs_dir / "trajectory.json"
         try:
+            if not self._contained(trajectory_path):
+                raise ValueError("Trajectory path escapes log directory")
             with open(trajectory_path, "w") as f:
                 json.dump(trajectory.to_json_dict(), f, indent=2)
         except Exception as e:
             self.logger.debug(f"Failed to write trajectory file: {e}")
-            return
 
         # Populate context from trajectory Pydantic model
         if trajectory.final_metrics:
             metrics = trajectory.final_metrics
             context.cost_usd = metrics.total_cost_usd
-            context.n_input_tokens = metrics.total_prompt_tokens or 0
-            context.n_cache_tokens = metrics.total_cached_tokens or 0
-            context.n_output_tokens = metrics.total_completion_tokens or 0
+            context.n_input_tokens = metrics.total_prompt_tokens
+            context.n_cache_tokens = metrics.total_cached_tokens
+            context.n_output_tokens = metrics.total_completion_tokens
         else:
             self.logger.debug("No final_metrics found in trajectory")
+
+    def _remove_stale_trajectory(self) -> None:
+        path = self.logs_dir / "trajectory.json"
+        if self._contained(path) and path.is_file():
+            try:
+                path.unlink()
+            except OSError as e:
+                self.logger.debug("Could not remove stale trajectory: %s", e)
 
     @override
     async def install(self, environment: BaseEnvironment) -> None:
