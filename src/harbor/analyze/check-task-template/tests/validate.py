@@ -10,21 +10,42 @@ import sys
 from pathlib import Path
 
 VALID_OUTCOMES = {"pass", "fail", "not_applicable"}
+MAX_JSON_BYTES = 1024 * 1024
+
+
+def load_json(path: Path, label: str):
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_JSON_BYTES + 1)
+        if len(raw) > MAX_JSON_BYTES:
+            raise ValueError(f"{label} exceeds 1 MiB: {path}")
+        return json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid {label}: {path}: {error}") from error
+
+
+def resolve_result(value: str) -> Path:
+    root = Path.cwd().resolve()
+    path = Path(value)
+    path = (path if path.is_absolute() else root / path).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError(f"result path escapes task workspace: {value}")
+    return path
 
 
 def main() -> int:
-    result_path = Path(sys.argv[1])
-    criteria_path = Path(__file__).parent / "criteria.json"
-    criteria = set(json.loads(criteria_path.read_text()))
-
-    if not result_path.exists():
-        print(f"missing result file: {result_path}")
-        return 1
-
     try:
-        data = json.loads(result_path.read_text())
-    except json.JSONDecodeError as e:
-        print(f"invalid JSON: {e}")
+        result_path = resolve_result(sys.argv[1])
+        criteria_path = Path(__file__).parent / "criteria.json"
+        criteria_data = load_json(criteria_path, "criteria file")
+        if not isinstance(criteria_data, list) or not all(
+            isinstance(name, str) for name in criteria_data
+        ):
+            raise ValueError("criteria file must contain a JSON array of strings")
+        criteria = set(criteria_data)
+        data = load_json(result_path, "result file")
+    except (IndexError, OSError, RuntimeError, ValueError) as error:
+        print(f"validation error: {error}")
         return 1
 
     if not isinstance(data, dict):
@@ -41,7 +62,8 @@ def main() -> int:
         if not isinstance(check, dict):
             errors.append(f"{name}: value must be an object")
             continue
-        if check.get("outcome") not in VALID_OUTCOMES:
+        outcome = check.get("outcome")
+        if not isinstance(outcome, str) or outcome not in VALID_OUTCOMES:
             errors.append(f"{name}: outcome must be one of {sorted(VALID_OUTCOMES)}")
         explanation = check.get("explanation")
         if not isinstance(explanation, str) or not explanation.strip():
