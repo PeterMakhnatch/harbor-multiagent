@@ -9,10 +9,30 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from harbor.hosted.api import ENV_VAR_RE
 from harbor.hosted.credential_proxy import CredentialProxyConfig
 from harbor.models.job.config import JobConfig, RetryConfig
-from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TrialConfig
+from harbor.models.trial.config import (
+    AgentConfig,
+    EnvironmentConfig,
+    TrialConfig,
+    VerifierConfig,
+)
+
+
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*\Z", re.ASCII)
+
+
+def _validate_text(value: str) -> None:
+    if not value.strip() or any(
+        ord(char) < 32 or ord(char) == 127 for char in value
+    ):
+        raise ValueError("value must not be blank or contain ASCII control characters")
+
+
+def _reject_boolean_number(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("boolean values are not valid numeric settings")
+    return value
 
 
 class HostedRegradeSource(BaseModel):
@@ -33,7 +53,8 @@ class HostedRegradeSource(BaseModel):
     def request_payload(self) -> dict[str, object]:
         if self.source_job_id is None:
             return {"source_trial_id": str(self.source_trial_ids[0])}
-        return self.model_dump(mode="json")
+        payload: dict[str, object] = self.model_dump(mode="json")
+        return payload
 
 
 class CredentialMode(str, Enum):
@@ -53,6 +74,15 @@ class JobSecretSource(BaseModel):
         description="Local environment variable containing the secret value.",
     )
 
+    @field_validator("from_env")
+    @classmethod
+    def _validate_from_env(cls, value: str) -> str:
+        if _ENV_VAR_NAME_RE.fullmatch(value) is None:
+            raise ValueError(
+                "environment variable names must look like OPENAI_API_KEY"
+            )
+        return value
+
 
 class SecretSelection(BaseModel):
     """One stored source, exact tag and trial environment name."""
@@ -65,16 +95,15 @@ class SecretSelection(BaseModel):
     @field_validator("name", "as_")
     @classmethod
     def _name(cls, value: str) -> str:
-        if (
-            not isinstance(value, str)
-            or re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", value) is None
-        ):
+        _validate_text(value)
+        if not isinstance(value, str) or _ENV_VAR_NAME_RE.fullmatch(value) is None:
             raise ValueError("secret names must look like OPENAI_API_KEY")
         return value
 
     @field_validator("tag")
     @classmethod
     def _tag(cls, value: str) -> str:
+        _validate_text(value)
         if (
             not isinstance(value, str)
             or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", value) is None
@@ -99,7 +128,7 @@ class SecretSelection(BaseModel):
 def merge_secret_selections(
     items: list[SecretSelection] | None, added: list[SecretSelection]
 ) -> list[SecretSelection]:
-    selections = list(items or [])
+    selections: list[SecretSelection] = list(items or [])
     by_output = {item.output_name: item for item in selections}
     for item in added:
         old = by_output.get(item.output_name)
@@ -130,6 +159,17 @@ class HostedAgentConfig(AgentConfig):
         default=None,
         description="Optional structured agent source descriptor.",
     )
+
+    @field_validator(
+        "n_concurrent",
+        "override_timeout_sec",
+        "override_setup_timeout_sec",
+        "max_timeout_sec",
+        mode="before",
+    )
+    @classmethod
+    def _reject_boolean_numbers(cls, value: object) -> object:
+        return _reject_boolean_number(value)
 
     @model_validator(mode="after")
     def _validate_secret_names(self) -> Self:
@@ -182,6 +222,37 @@ class HostedRetryConfig(RetryConfig):
         "include_exceptions.",
     )
 
+    @field_validator(
+        "max_retries",
+        "wait_multiplier",
+        "min_wait_sec",
+        "max_wait_sec",
+        mode="before",
+    )
+    @classmethod
+    def _reject_boolean_numbers(cls, value: object) -> object:
+        return _reject_boolean_number(value)
+
+
+class HostedVerifierConfig(VerifierConfig):
+    """Verifier configuration with hosted numeric validation."""
+
+    @field_validator("override_timeout_sec", "max_timeout_sec", mode="before")
+    @classmethod
+    def _reject_boolean_numbers(cls, value: object) -> object:
+        return _reject_boolean_number(value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_verifier_config(cls, value: object) -> object:
+        if isinstance(value, VerifierConfig) and not isinstance(value, cls):
+            return {
+                name: getattr(value, name)
+                for name, field in type(value).model_fields.items()
+                if field.exclude is not True
+            }
+        return value
+
 
 class HostedEnvironmentConfig(EnvironmentConfig):
     """Hosted environment extensions shared by job and resolved trial configs."""
@@ -196,6 +267,17 @@ class HostedEnvironmentConfig(EnvironmentConfig):
             "allowlists are configured separately."
         ),
     )
+
+    @field_validator(
+        "override_cpus",
+        "override_memory_mb",
+        "override_storage_mb",
+        "override_gpus",
+        mode="before",
+    )
+    @classmethod
+    def _reject_boolean_numbers(cls, value: object) -> object:
+        return _reject_boolean_number(value)
 
     @model_validator(mode="before")
     @classmethod
@@ -266,6 +348,7 @@ class HostedJobConfig(JobConfig):
     environment: HostedEnvironmentConfig = Field(
         default_factory=HostedEnvironmentConfig
     )
+    verifier: HostedVerifierConfig = Field(default_factory=HostedVerifierConfig)
     job_secrets: dict[str, JobSecretSource] = Field(
         default_factory=dict,
         description=(
@@ -273,6 +356,27 @@ class HostedJobConfig(JobConfig):
             "Every entry must be selected by an agent."
         ),
     )
+
+    @field_validator("organization")
+    @classmethod
+    def _validate_organization(cls, value: str | None) -> str | None:
+        if value is not None:
+            _validate_text(value)
+        return value
+
+    @field_validator(
+        "n_attempts",
+        "timeout_multiplier",
+        "agent_timeout_multiplier",
+        "verifier_timeout_multiplier",
+        "agent_setup_timeout_multiplier",
+        "environment_build_timeout_multiplier",
+        "n_concurrent_trials",
+        mode="before",
+    )
+    @classmethod
+    def _reject_boolean_numbers(cls, value: object) -> object:
+        return _reject_boolean_number(value)
 
     @field_validator("retry", mode="before")
     @classmethod
@@ -298,7 +402,7 @@ class HostedJobConfig(JobConfig):
             if item.tag == "default"
         }
         for name in self.job_secrets:
-            if ENV_VAR_RE.fullmatch(name) is None:
+            if _ENV_VAR_NAME_RE.fullmatch(name) is None:
                 raise ValueError(
                     f"job secret name {name!r} must look like OPENAI_API_KEY"
                 )
@@ -333,3 +437,16 @@ class HostedTrialConfig(TrialConfig):
     environment: HostedEnvironmentConfig = Field(
         default_factory=HostedEnvironmentConfig
     )
+    verifier: HostedVerifierConfig = Field(default_factory=HostedVerifierConfig)
+
+    @field_validator(
+        "timeout_multiplier",
+        "agent_timeout_multiplier",
+        "verifier_timeout_multiplier",
+        "agent_setup_timeout_multiplier",
+        "environment_build_timeout_multiplier",
+        mode="before",
+    )
+    @classmethod
+    def _reject_boolean_numbers(cls, value: object) -> object:
+        return _reject_boolean_number(value)

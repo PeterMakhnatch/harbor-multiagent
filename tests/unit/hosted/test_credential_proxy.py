@@ -134,7 +134,7 @@ def test_policy_values_are_preserved_for_hub_validation(model) -> None:
                             "Authorization": "Bearer ${JUDGE_API_KEY@tag}",
                             "authorization": "${unrecognized.reference}",
                             "x bad": "${UNFINISHED",
-                            "x-unsafe": "value\r\nnot-sanitized",
+                            "x-unsafe": "value-not-sanitized",
                         }
                     }
                 ],
@@ -188,6 +188,63 @@ def test_policy_values_are_preserved_for_hub_validation(model) -> None:
 def test_reject_malformed_or_unknown_proxy_structure(invalid: object) -> None:
     with pytest.raises(ValidationError):
         HostedEnvironmentConfig.model_validate({"credential_proxy": invalid})
+
+
+def _proxy_with_structural_value(field: str, value: str):
+    match = {"path": {"startsWith": "/v1/"}, "method": ["POST"]}
+    headers = {"Authorization": "Bearer token"}
+    if field == "path":
+        match["path"]["startsWith"] = value
+    elif field == "method":
+        match["method"] = ["POST", value, "get"]
+    elif field == "header_name":
+        headers = {value: "value"}
+    elif field == "header_value":
+        headers = {"Authorization": value}
+    else:
+        raise AssertionError(f"unknown structural field: {field}")
+    return {
+        "judge.example.com": [
+            {"match": match, "transform": [{"headers": headers}]}
+        ]
+    }
+
+
+@pytest.mark.parametrize("field", ["path", "method", "header_name", "header_value"])
+@pytest.mark.parametrize(
+    "control", ["\x00", "\n", "\r", "\t", "\x01", "\x7f", "\r\n"]
+)
+def test_reject_ascii_controls_in_structural_fields(field: str, control: str) -> None:
+    proxy = _proxy_with_structural_value(field, control)
+    with pytest.raises(ValidationError):
+        HostedEnvironmentConfig.model_validate({"credential_proxy": proxy})
+
+
+@pytest.mark.parametrize("field", ["path", "method"])
+@pytest.mark.parametrize("blank", ["", " ", "   ", "\u2003"])
+def test_reject_blank_path_and_method_entries(field: str, blank: str) -> None:
+    proxy = _proxy_with_structural_value(field, blank)
+    with pytest.raises(ValidationError):
+        HostedEnvironmentConfig.model_validate({"credential_proxy": proxy})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("path", " /v1/%2e%2e/\u0080 "),
+        ("method", " custom "),
+        ("header_name", "x bad"),
+        ("header_name", ""),
+        ("header_value", "${unrecognized.reference}\u0080"),
+        ("header_value", ""),
+    ],
+)
+def test_structural_validation_preserves_hub_policy_values(
+    field: str, value: str
+) -> None:
+    proxy = _proxy_with_structural_value(field, value)
+    config = HostedEnvironmentConfig.model_validate({"credential_proxy": proxy})
+    assert config.model_dump(mode="json")["credential_proxy"] == proxy
 
 
 def test_multiple_secret_references_remain_declarative() -> None:
