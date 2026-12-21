@@ -4,7 +4,6 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
@@ -49,7 +48,7 @@ from harbor.server.models import (
     UploadJobRequest,
     UploadJobResponse,
 )
-from harbor.server.projections import result_projection
+from harbor.server.projections import identity_projection, result_projection
 from harbor.server.relay import Relay
 from harbor.server.resolution import (
     ResolvedJob,
@@ -682,6 +681,7 @@ class Service:
             config.trials_dir = self.work_dir / "rollouts" / str(rollout.id)
             config.job_id = rollout.job_id
             lock = rollout.lock
+            identity = identity_projection(config)
             result = TrialResult(
                 id=rollout.id,
                 trial_name=rollout.name,
@@ -691,10 +691,10 @@ class Service:
                 task_checksum=lock.task.digest.removeprefix("sha256:"),
                 trial_uri=rollout.uri,
                 agent_info=AgentInfo(
-                    name=cast(str, config.agent.name or config.agent.import_path),
+                    name=identity["agent_name"] or "unknown",
                     version="",
-                    model_info=ModelInfo(name=config.agent.model_name)
-                    if config.agent.model_name
+                    model_info=ModelInfo(name=identity["model_name"])
+                    if identity["model_name"]
                     else None,
                 ),
                 started_at=rollout.started_at,

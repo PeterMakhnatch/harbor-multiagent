@@ -8,7 +8,7 @@ Missing measurements stay null; cached input is already included in input totals
 from typing import Any
 
 from harbor.models.job.lock import TrialLock
-from harbor.models.trial.config import TrialConfig
+from harbor.models.trial.config import AgentConfig, TrialConfig
 from harbor.models.trial.result import TrialResult
 from harbor.server.models import RolloutPhase
 
@@ -29,15 +29,28 @@ def current_phase(result: TrialResult | None) -> RolloutPhase | None:
     return None
 
 
+def identity_projection(
+    config: TrialConfig, seat: str | None = None
+) -> dict[str, str | None]:
+    agent: AgentConfig | None = config.agent
+    if seat is not None:
+        agent = next((p for p in config.participants if p.seat == seat), None)
+    elif config.participants:
+        agent = None  # The task, not the roster order, identifies the tested seat.
+    effort = agent.kwargs.get("reasoning_effort") if agent else None
+    return {
+        "agent_name": (agent.name or agent.import_path) if agent else None,
+        "model_name": agent.model_name if agent else None,
+        "reasoning_effort": effort if isinstance(effort, str) else None,
+    }
+
+
 def input_projection(config: TrialConfig, lock: TrialLock) -> dict[str, Any]:
-    effort = config.agent.kwargs.get("reasoning_effort")
     return {
         "task_name": lock.task.name,
         "task_digest": lock.task.digest,
         "task_source": lock.task.source,
-        "agent_name": config.agent.name or config.agent.import_path,
-        "model_name": config.agent.model_name,
-        "reasoning_effort": effort if isinstance(effort, str) else None,
+        **identity_projection(config),
         "environment_type": config.environment.type or config.environment.import_path,
     }
 
@@ -46,12 +59,13 @@ def result_projection(result: TrialResult) -> dict[str, Any]:
     errors = result.recorded_exceptions()
     n_input, n_cached, n_output, cost = result.compute_token_cost_totals()
     model = result.agent_info.model_info
+    seat = next((s.seat for s in result.seat_results or [] if s.under_test), None)
+    identity = identity_projection(result.config, seat)
     return {
-        "agent_name": result.config.agent.name
-        or result.config.agent.import_path
-        or result.agent_info.name,
+        "reasoning_effort": identity["reasoning_effort"],
+        "agent_name": identity["agent_name"] or result.agent_info.name,
         "agent_version": result.agent_info.version or None,
-        "model_name": result.config.agent.model_name or (model.name if model else None),
+        "model_name": identity["model_name"] or (model.name if model else None),
         "model_provider": model.provider if model else None,
         "phase": current_phase(result),
         "error_type": errors[0].exception_type if errors else None,

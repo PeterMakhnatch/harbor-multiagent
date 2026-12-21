@@ -12,11 +12,12 @@ from cryptography.fernet import Fernet
 from harbor.models.agent.context import AgentContext
 from harbor.models.job.config import JobConfig, RetryConfig
 from harbor.models.job.lock import TaskLock, TrialLock, VerifierLock
-from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
+from harbor.models.trial.config import AgentConfig, Participant, TaskConfig, TrialConfig
 from harbor.models.trial.result import (
     AgentInfo,
     ExceptionInfo,
     ModelInfo,
+    SeatResult,
     StepResult,
     TrialResult,
 )
@@ -67,18 +68,22 @@ def add_job(db, owner="local"):
     return record
 
 
-def add_rollout(db, job, *, parent=None, state="queued"):
+def add_rollout(db, job, *, parent=None, state="queued", participants=None):
     config = TrialConfig(
         task=TaskConfig(path=db.data_dir / "task"),
-        agent=AgentConfig(
+        agent=AgentConfig()
+        if participants
+        else AgentConfig(
             name="nop", model_name="openai/gpt-5", kwargs={"reasoning_effort": "high"}
         ),
+        participants=participants or [],
     )
     lock = TrialLock(
         task=TaskLock(
             name="task", type="local", digest="sha256:" + "a" * 64, source="examples"
         ),
         agent=config.agent,
+        participants=config.participants,
         environment=config.environment,
         verifier=VerifierLock(),
     )
@@ -234,6 +239,79 @@ def test_reward_and_error_semantics_match_trial_result(
         "count": int(valid),
     }
     assert rows(store, "rollout_step") == []
+
+
+async def test_seat_failure_before_checkpoint_keeps_agent_unknown(server):
+    service, _, _ = server
+    store = service.database
+    record = add_rollout(
+        store,
+        add_job(store),
+        state="finished",
+        participants=[Participant(seat="one", name="nop")],
+    )
+    store.db.create_function("current_owner_id", 0, lambda: "local")
+    assert rows(store, "rollout")[0]["agent_name"] is None
+    save(store, record, service._failure(record, RuntimeError("before checkpoint")))
+    detail = await service.get_rollout(record.id)
+    assert detail.result is not None
+    assert detail.result.agent_info.name == detail.agent.name == "unknown"
+    assert rows(store, "rollout")[0]["agent_name"] == "unknown"
+
+
+@pytest.mark.parametrize("with_trial_error", [False, True])
+def test_seat_errors_and_identity_projection(store, with_trial_error):
+    participants = [
+        Participant(seat="helper", name="oracle"),
+        Participant(
+            seat="tested",
+            name="nop",
+            model_name="openai/gpt-5",
+            kwargs={"reasoning_effort": "low"},
+        ),
+    ]
+    job = add_job(store)
+    own = add_rollout(store, job, state="finished", participants=participants)
+    store.db.create_function("current_owner_id", 0, lambda: "local")
+    timeout = error("AgentTimeoutError")
+    cancelled = error("CancelledError")
+    result = result_for(
+        own,
+        exception_info=cancelled if with_trial_error else None,
+        verifier_result=VerifierResult(rewards={"reward": 1}),
+    )
+    result.seat_results = [
+        SeatResult(seat="helper", under_test=False, exception_info=timeout),
+        SeatResult(
+            seat="tested",
+            under_test=True,
+            exception_info=cancelled,
+            agent_info=result.agent_info,
+            agent_result=AgentContext(n_input_tokens=7),
+        ),
+    ]
+    save(store, own, result)
+    projection = rows(store, "rollout")[0]
+    assert projection["agent_name"] == "nop"
+    assert projection["agent_version"] == "1.2.3"
+    assert projection["model_name"] == "openai/gpt-5"
+    assert projection["model_provider"] == "openai"
+    assert projection["reasoning_effort"] == "low"
+    assert projection["n_input_tokens"] == 7
+    assert rows(store, "rollout_step") == []
+    errors = rows(store, "rollout_error")
+    assert {r["rollout_id"] for r in errors} == {str(own.id)}
+    assert {r["step_index"] for r in errors} == {None}
+    assert sorted(
+        (r["error_type"], datetime.fromisoformat(r["occurred_at"])) for r in errors
+    ) == sorted((e.exception_type, e.occurred_at) for e in result.recorded_exceptions())
+    assert {
+        (r["error_type"], r["is_cancellation"], r["is_timeout"]) for r in errors
+    } == {("AgentTimeoutError", 0, 1), ("CancelledError", 1, 0)}
+    assert rows(store, "rollout_reward")[0]["value"] is None
+    assert store.batch_summaries([str(job.id)])[str(job.id)]["n_errors"] == 1
+    store.db.create_function("current_owner_id", 0, lambda: "other")
+    assert rows(store, "rollout_error") == []
 
 
 def test_multistep_usage_errors_and_latest_retry_aggregates(store):

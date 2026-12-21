@@ -25,6 +25,8 @@ from harbor.models.trial.result import (
     AgentInfo,
     ExceptionInfo,
     ModelInfo,
+    SeatResult,
+    StepResult,
     TimingInfo,
     TrialResult,
 )
@@ -471,6 +473,18 @@ def mock_uploader():
         yield uploader
 
 
+async def _upload_trial(
+    uploader: Uploader, trial: TrialResult, trial_dir: Path
+) -> None:
+    result = await uploader.upload_single_trial(
+        trial_result=trial,
+        trial_dir=trial_dir,
+        trial_lock=_read_trial_lock_for_upload(trial_dir),
+        job_id=uuid4(),
+    )
+    assert result.error is None
+
+
 class TestUploadJob:
     @pytest.mark.parametrize(
         ("exception_type", "reward", "expected"),
@@ -744,6 +758,121 @@ class TestUploadJob:
             assert usage["n_cache_tokens"] == 10
             assert usage["n_output_tokens"] == 50
             assert usage["cost_usd"] == 0.012
+
+    @pytest.mark.parametrize(
+        ("kind", "support_cost"), [("step", 0.008), ("seat", 0.008), ("seat", None)]
+    )
+    @pytest.mark.asyncio
+    async def test_publishes_aggregate_model_usage(
+        self, tmp_path, mock_uploader, kind, support_cost
+    ) -> None:
+        trial = _make_trial_result()
+        tested = trial.agent_result
+        trial.agent_result = None
+        helper = AgentContext(
+            n_input_tokens=7, n_cache_tokens=2, n_output_tokens=3, cost_usd=support_cost
+        )
+        if kind == "step":
+            trial.step_results = [
+                StepResult(step_name="first", agent_result=helper),
+                StepResult(step_name="second", agent_result=tested),
+            ]
+        else:
+            trial.seat_results = [
+                SeatResult(
+                    seat=seat,
+                    under_test=seat == "tested",
+                    agent_info=trial.agent_info,
+                    agent_result=context,
+                )
+                for seat, context in [("helper", helper), ("tested", tested)]
+            ]
+        await _upload_trial(mock_uploader, trial, _write_trial_dir(tmp_path, trial))
+        (usage,) = mock_uploader._api.trials.create.await_args.kwargs["models"]
+        assert (usage["name"], usage["provider"]) == ("claude-opus-4-1", "anthropic")
+        assert usage["n_input_tokens"] == 107
+        assert usage["n_cache_tokens"] == 12
+        assert usage["n_output_tokens"] == 53
+        expected_cost = (
+            None if support_cost is None else pytest.approx(0.012 + support_cost)
+        )
+        assert usage["cost_usd"] == expected_cost
+
+    @pytest.mark.parametrize(
+        ("support_model", "tested_model", "expected"),
+        [("a", None, "a"), ("a", "b", "b"), (None, None, None)],
+    )
+    @pytest.mark.asyncio
+    async def test_selects_known_seat_model(
+        self, tmp_path, mock_uploader, support_model, tested_model, expected
+    ) -> None:
+        trial = _make_trial_result(include_model=False, agent_name="oracle")
+        trial.agent_result = None
+        trial.seat_results = [
+            SeatResult(
+                seat=name,
+                under_test=tested,
+                agent_info=AgentInfo(
+                    name=name,
+                    version="1",
+                    model_info=ModelInfo(name=model) if model else None,
+                ),
+                agent_result=AgentContext(n_input_tokens=42) if not tested else None,
+            )
+            for name, tested, model in [
+                ("helper", False, support_model),
+                ("oracle", True, None),
+                ("other-tested", True, tested_model),
+            ]
+        ]
+        await _upload_trial(mock_uploader, trial, _write_trial_dir(tmp_path, trial))
+        metadata = mock_uploader._api.trials.create.await_args.kwargs
+        assert metadata["agent"] == {"name": "oracle", "version": "1.0"}
+        usage = metadata["models"]
+        assert [m["name"] for m in usage] == ([expected] if expected else [])
+        if usage:
+            assert "provider" not in usage[0]
+            assert usage[0]["n_input_tokens"] == 42
+
+    @pytest.mark.parametrize(
+        ("root", "tested", "seat_files", "expected"),
+        [
+            (True, True, ["z-support", "tested"], "."),
+            (False, True, ["z-support", "tested"], "seats/tested"),
+            (False, True, ["z-support", "a-support"], "seats/z-support"),
+            (False, False, ["z-support", "tested"], "seats/z-support"),
+            (False, True, [], None),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_selects_optional_seat_trajectory(
+        self, tmp_path, mock_uploader, root, tested, seat_files, expected
+    ) -> None:
+        trial = _make_trial_result()
+        trial.agent_result = None
+        outside = tmp_path / trial.trial_name / "outside"
+        support = ["z-support", "a-support"]
+        names = ["../outside", str(outside), "linked", *support, "missing", "tested"]
+        trial.seat_results = [
+            SeatResult(seat=name, under_test=tested and name not in support)
+            for name in names
+        ]
+        trial_dir = _write_trial_dir(tmp_path, trial, include_trajectory=root)
+        (outside / "agent").mkdir(parents=True)
+        (outside / "agent/trajectory.json").write_text("{}")
+        seats = trial_dir / "seats"
+        seats.mkdir()
+        (seats / "linked").symlink_to(outside, target_is_directory=True)
+        for name in seat_files:
+            path = seats / name / "agent/trajectory.json"
+            path.parent.mkdir(parents=True)
+            path.write_text("{}")
+        await _upload_trial(mock_uploader, trial, trial_dir)
+        files = mock_uploader._upload_artifacts.await_args.kwargs["files"]
+        traces = [(f.source, f.optional) for f in files if f.role == "trajectory"]
+        assert traces == (
+            [(trial_dir / expected / "agent/trajectory.json", True)] if expected else []
+        )
 
     @pytest.mark.asyncio
     async def test_resumes_partial_job_uploading_missing_trials_and_finalizing(
