@@ -1,4 +1,5 @@
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from typer import Typer
 
@@ -21,7 +22,7 @@ def list_plugins() -> None:
         console.print("No Harbor plugins installed.")
         console.print(
             "Plugins register under the "
-            f"[bold]{PLUGIN_ENTRY_POINT_GROUP}[/bold] entry point group."
+            f"[bold]{escape(PLUGIN_ENTRY_POINT_GROUP)}[/bold] entry point group."
         )
         return
 
@@ -29,5 +30,5 @@ def list_plugins() -> None:
     table.add_column("Name")
     table.add_column("Import path")
     for name in sorted(registered):
-        table.add_row(name, registered[name])
+        table.add_row(escape(name), escape(registered[name]))
     console.print(table)
