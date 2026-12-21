@@ -12,13 +12,40 @@ Output round-trips through the same loader ``harbor run -c`` uses.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shlex
+import tempfile
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from typer.core import TyperGroup
 import yaml
+
+
+def _normalize_format(fmt: str) -> str:
+    normalized = fmt.lower()
+    if normalized not in {"yaml", "yml", "json"}:
+        raise typer.BadParameter(
+            f"unsupported format {fmt!r}; choose yaml, yml, or json.",
+            param_hint="--format",
+        )
+    return normalized
+
+
+def _validate_output(output: Path, *, force: bool) -> None:
+    if ".." in output.parts:
+        raise typer.BadParameter(f"{output} must not contain parent traversal.")
+    for parent in (output.parent, *output.parent.parents):
+        if parent.is_symlink():
+            raise typer.BadParameter(f"{output} has a symlinked parent: {parent}.")
+    if output.is_symlink():
+        raise typer.BadParameter(f"{output} is a symlink; refusing to replace it.")
+    if output.is_dir():
+        raise typer.BadParameter(f"{output} is a directory, not a config file.")
+    if output.exists() and not force:
+        raise typer.BadParameter(f"{output} exists. Pass --force to overwrite.")
 
 
 _Full = Annotated[
@@ -55,6 +82,7 @@ def _write(
     # Bare filenames live under configs/; an explicit dir or absolute path wins.
     if output.parent == Path("."):
         output = Path("configs") / output
+    fmt = _normalize_format(fmt)
     # The output extension dictates serialization so the file and its contents agree.
     fmt = {".json": "json", ".yaml": "yaml", ".yml": "yaml"}.get(
         output.suffix.lower(), fmt
@@ -69,10 +97,21 @@ def _write(
         text = json.dumps(data, indent=2) + "\n"
     else:
         text = yaml.safe_dump(data, sort_keys=False)
-    if output.exists() and not force:
-        raise typer.BadParameter(f"{output} exists. Pass --force to overwrite.")
+    _validate_output(output, force=force)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(text)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=output.parent, delete=False
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(text)
+        _validate_output(output, force=force)
+        os.replace(temporary_path, output)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
     typer.echo(f"✓ wrote {output}")
     command = f"{run_cmd} -c {shlex.quote(str(output))}"
     if suggest_dry_run:
@@ -92,9 +131,10 @@ def _default_name(agent, *, stem: str, fmt: str) -> Path:
     # {job|trial}-{agent}-{timestamp}, timestamped like a new dir under jobs/.
     from datetime import datetime
 
-    name = getattr(agent, "value", agent) or "agent"  # AgentName enum or str
+    name = str(getattr(agent, "value", agent) or "agent")  # AgentName enum or str
+    name = re.sub(r"[/\\\x00-\x1f\x7f-\x9f]", "-", name).replace("..", "-")
     ts = datetime.now().strftime("%Y-%m-%d__%H-%M-%S")
-    return Path(f"{stem}-{name}-{ts}.{fmt}")
+    return Path(f"{stem}-{name}-{ts}.{_normalize_format(fmt)}")
 
 
 def job_schema(
