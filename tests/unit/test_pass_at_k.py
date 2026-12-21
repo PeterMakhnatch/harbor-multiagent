@@ -8,6 +8,7 @@ implementation and cover the grouping/guard behavior of the public API.
 
 import math
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,44 @@ def test_pass_at_k_known_value() -> None:
     assert _pass_at_k_for_task(n=5, c=2, k=2) == pytest.approx(0.7)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("n", "c", "k"),
+    [
+        (True, 1, 1),
+        (False, 1, 1),
+        (1, True, 1),
+        (1, False, 1),
+        (1, 1, True),
+        (1, 1, False),
+    ],
+)
+def test_pass_at_k_rejects_boolean_inputs(n: int, c: int, k: int) -> None:
+    with pytest.raises(ValueError, match="must be integers, not booleans"):
+        _pass_at_k_for_task(n=n, c=c, k=k)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n", [0, -1])
+def test_pass_at_k_rejects_nonpositive_n(n: int) -> None:
+    with pytest.raises(ValueError, match="n must be greater than 0"):
+        _pass_at_k_for_task(n=n, c=0, k=1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("c", [-1, 3])
+def test_pass_at_k_rejects_out_of_range_c(c: int) -> None:
+    with pytest.raises(ValueError, match=r"c must satisfy 0 <= c <= n"):
+        _pass_at_k_for_task(n=2, c=c, k=1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("k", [0, -1])
+def test_pass_at_k_rejects_nonpositive_k(k: int) -> None:
+    with pytest.raises(ValueError, match="k must be greater than 0"):
+        _pass_at_k_for_task(n=1, c=0, k=k)
+
+
 # --------------------------------------------------------------------------- #
 # _eligible_k_values
 # --------------------------------------------------------------------------- #
@@ -111,12 +150,14 @@ def test_eligible_k_values_is_sorted_and_deduplicated() -> None:
 # --------------------------------------------------------------------------- #
 
 _FINISHED_AT = datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc)
+_TRIAL_NAME_COUNTER = count()
 
 
 def _trial(
     *,
     task_name: str,
     reward: float | int | dict[str, float | int] | None,
+    trial_name: str | None = None,
     agent_name: str = "claude-code",
     model_name: str | None = "claude-opus-4-8",
     source: str | None = "test-dataset",
@@ -126,8 +167,14 @@ def _trial(
 
     ``reward`` is wrapped into a single-key ``{"reward": ...}`` dict unless it is
     already a dict (used to test the multi-key guard). ``has_verifier=False``
-    models a trial with no verifier result at all.
+    models a trial with no verifier result at all. Trial names are unique unless
+    supplied explicitly.
     """
+    resolved_trial_name = (
+        f"{task_name}__trial_{next(_TRIAL_NAME_COUNTER)}"
+        if trial_name is None
+        else trial_name
+    )
     if not has_verifier:
         verifier_result = None
     elif isinstance(reward, dict):
@@ -140,14 +187,14 @@ def _trial(
     config = TrialConfig.model_validate(
         {
             "task": {"name": task_name, "source": source},
-            "trial_name": f"{task_name}__trial",
+            "trial_name": resolved_trial_name,
             "agent": {"name": agent_name, "model_name": model_name},
         }
     )
 
     return TrialResult(
         task_name=task_name,
-        trial_name=f"{task_name}__trial",
+        trial_name=resolved_trial_name,
         trial_uri=f"file:///tmp/{task_name}",
         task_id=LocalTaskId(path=Path(f"/tmp/{task_name}")),
         source=source,
@@ -240,6 +287,54 @@ def test_compute_pass_at_k_non_binary_reward_is_skipped() -> None:
 @pytest.mark.unit
 def test_compute_pass_at_k_out_of_range_reward_is_skipped() -> None:
     trials = [_trial(task_name="t1", reward=2) for _ in range(2)]
+
+    assert compute_pass_at_k_by_evals(trials) == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reward", [True, False])
+def test_compute_pass_at_k_boolean_reward_is_skipped(reward: bool) -> None:
+    trials = [_trial(task_name="t1", reward=1) for _ in range(2)]
+    for trial in trials:
+        assert trial.verifier_result is not None
+        assert trial.verifier_result.rewards is not None
+        trial.verifier_result.rewards["reward"] = reward
+
+    assert compute_pass_at_k_by_evals(trials) == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reward", [math.nan, math.inf, -math.inf])
+def test_compute_pass_at_k_nonfinite_reward_is_skipped(reward: float) -> None:
+    trials = [_trial(task_name="t1", reward=reward) for _ in range(2)]
+
+    assert compute_pass_at_k_by_evals(trials) == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "trial_names",
+    [("duplicate", "duplicate"), ("duplicate", "other", "duplicate")],
+)
+def test_compute_pass_at_k_duplicate_trial_names_are_skipped(
+    trial_names: tuple[str, ...],
+) -> None:
+    trials = [
+        _trial(task_name="t1", reward=1, trial_name=trial_name)
+        for trial_name in trial_names
+    ]
+
+    assert compute_pass_at_k_by_evals(trials) == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("empty_index", [0, 1])
+def test_compute_pass_at_k_empty_trial_name_is_skipped(empty_index: int) -> None:
+    trials = [
+        _trial(task_name="t1", reward=1, trial_name="first"),
+        _trial(task_name="t1", reward=1, trial_name="second"),
+    ]
+    trials[empty_index].trial_name = ""
 
     assert compute_pass_at_k_by_evals(trials) == {}
 

@@ -1,5 +1,6 @@
 import pytest
 
+import harbor.utils.import_path as import_path_module
 from harbor.utils.import_path import import_class, import_symbol
 
 
@@ -19,6 +20,54 @@ def test_import_symbol_loads_class():
 def test_import_symbol_requires_colon():
     with pytest.raises(ValueError, match="module.path:ClassName"):
         import_symbol("invalid.path")
+
+
+@pytest.mark.parametrize(
+    "import_path",
+    [
+        "",
+        "module.path.Symbol",
+        "module.path:Symbol:extra",
+        "module::Symbol",
+        ":Symbol",
+        "module.path:",
+        ":",
+        ".module:Symbol",
+        "module.:Symbol",
+        "module..path:Symbol",
+        "1module:Symbol",
+        "module.1path:Symbol",
+        "module-path:Symbol",
+        "module:1Symbol",
+        "module:Symbol-Name",
+        " module.path:Symbol",
+        "module .path:Symbol",
+        "mod ule.path:Symbol",
+        "module.path: Symbol",
+        "module.path:Sym bol",
+        "module.path:Symbol ",
+        "module.\tpath:Symbol",
+        "module.path:Symbol\n",
+        "module.path:\u00a0Symbol",
+        "module.\u2003path:Symbol",
+        "module.\x00path:Symbol",
+        "module.path:Symbol\x1f",
+        "\x7fmodule.path:Symbol",
+        "module.path:\u009fSymbol",
+    ],
+)
+def test_import_symbol_rejects_invalid_syntax_before_import(import_path, monkeypatch):
+    def fail_import(module_path):
+        raise AssertionError(f"Unexpected import of {module_path!r}")
+
+    monkeypatch.setattr(import_path_module.importlib, "import_module", fail_import)
+
+    with pytest.raises(ValueError, match="module.path:ClassName"):
+        import_symbol(import_path)
+
+
+def test_import_symbol_loads_function():
+    assert import_symbol("math:sqrt")(9) == 3
 
 
 def test_import_symbol_raises_for_missing_module():

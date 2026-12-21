@@ -1,17 +1,26 @@
 from __future__ import annotations
 
 import importlib
+import unicodedata
 from typing import Any
 
 IMPORT_PATH_FORMAT = "module.path:ClassName"
 
 
 def import_symbol(import_path: str) -> Any:
-    if ":" not in import_path:
+    if import_path.count(":") != 1 or any(
+        character.isspace() or unicodedata.category(character) == "Cc"
+        for character in import_path
+    ):
         raise ValueError(f"Import path must be in format '{IMPORT_PATH_FORMAT}'")
 
-    module_path, symbol_name = import_path.split(":", 1)
-    if not module_path or not symbol_name:
+    module_path, symbol_name = import_path.split(":")
+    if (
+        not module_path
+        or not symbol_name
+        or not all(segment.isidentifier() for segment in module_path.split("."))
+        or not symbol_name.isidentifier()
+    ):
         raise ValueError(f"Import path must be in format '{IMPORT_PATH_FORMAT}'")
 
     try:
