@@ -1,6 +1,8 @@
 import json
 import shlex
+import sys
 import uuid
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -70,6 +72,47 @@ def _build_swe_agent_clone_command(
     )
 
 
+def _read_trajectory(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    if not isinstance(data, dict):
+        raise ValueError("SWE-agent trajectory must be a JSON object")
+    return data
+
+
+def _nonneg_int(v: Any) -> int | None:
+    return v if type(v) is int and v >= 0 else None
+
+
+def _nonneg_finite_float(v: Any) -> float | None:
+    return (
+        float(v) if type(v) in (int, float) and 0 <= v <= sys.float_info.max else None
+    )
+
+
+def _trajectory_info(trajectory: dict[str, Any]) -> dict[str, Any]:
+    info = trajectory.get("info")
+    return info if isinstance(info, dict) else {}
+
+
+def _usage_metrics(info: dict[str, Any]) -> FinalMetrics:
+    cost = _nonneg_finite_float(info.get("total_cost"))
+    return FinalMetrics(
+        total_prompt_tokens=_nonneg_int(info.get("input_tokens")),
+        total_completion_tokens=_nonneg_int(info.get("output_tokens")),
+        total_cost_usd=cost
+        if cost is not None
+        else _nonneg_finite_float(info.get("cost")),
+    )
+
+
+def _label(value: object, fallback: str = "unknown") -> str:
+    return value if isinstance(value, str) and value.strip() else fallback
+
+
+def _step_text(value: object) -> str:
+    return "" if value is None else str(value)
+
+
 def convert_swe_agent_to_atif(
     swe_agent_trajectory: dict[str, Any],
     session_id: str,
@@ -94,41 +137,46 @@ def convert_swe_agent_to_atif(
         "info": {...}  # metadata including model, cost, etc.
     }
     """
-    info = swe_agent_trajectory.get("info") or {}
-    model_name = info.get("model_name") or info.get("model") or "unknown"
-    swe_agent_version = info.get("swe_agent_version") or "unknown"
-    environment = swe_agent_trajectory.get("environment") or "unknown"
+    info = _trajectory_info(swe_agent_trajectory)
+    model_name = _label(info.get("model_name"), _label(info.get("model")))
+    swe_agent_version = _label(info.get("swe_agent_version"))
+    environment = _label(swe_agent_trajectory.get("environment"))
 
-    trajectory_steps = swe_agent_trajectory.get("trajectory") or []
+    trajectory_steps = swe_agent_trajectory.get("trajectory")
+    if not isinstance(trajectory_steps, list):
+        trajectory_steps = []
 
     steps: list[Step] = []
     step_id = 1
 
-    total_prompt_tokens = info.get("input_tokens") or 0
-    total_completion_tokens = info.get("output_tokens") or 0
-    total_cost_usd = info.get("total_cost") or info.get("cost") or 0.0
-
     # Add system message from first query if available
-    if trajectory_steps and trajectory_steps[0].get("query"):
-        first_query = trajectory_steps[0]["query"]
+    first_entry = next((s for s in trajectory_steps if isinstance(s, dict)), {})
+    first_query = first_entry.get("query")
+    if isinstance(first_query, list):
         for msg in first_query:
-            if msg.get("role") == "system":
+            if (
+                isinstance(msg, dict)
+                and msg.get("role") == "system"
+                and isinstance(content := msg.get("content"), str)
+            ):
                 steps.append(
                     Step(
                         step_id=step_id,
                         timestamp=datetime.now(timezone.utc).isoformat(),
                         source="system",
-                        message=msg.get("content") or "",
+                        message=content,
                     )
                 )
                 step_id += 1
                 break
 
     for entry in trajectory_steps:
-        thought = entry.get("thought") or ""
-        action = entry.get("action") or ""
-        observation = entry.get("observation") or ""
-        response = entry.get("response") or ""
+        if not isinstance(entry, dict):
+            continue
+        thought = _step_text(entry.get("thought"))
+        action = _step_text(entry.get("action"))
+        observation = _step_text(entry.get("observation"))
+        response = _step_text(entry.get("response"))
 
         tool_calls: list[ToolCall] | None = None
         tool_call_id: str | None = None
@@ -167,14 +215,6 @@ def convert_swe_agent_to_atif(
         )
         step_id += 1
 
-    final_metrics = FinalMetrics(
-        total_prompt_tokens=total_prompt_tokens if total_prompt_tokens > 0 else None,
-        total_completion_tokens=total_completion_tokens
-        if total_completion_tokens > 0
-        else None,
-        total_cost_usd=total_cost_usd if total_cost_usd > 0 else None,
-    )
-
     agent = Agent(
         name="swe-agent",
         version=swe_agent_version,
@@ -190,7 +230,7 @@ def convert_swe_agent_to_atif(
         session_id=session_id,
         agent=agent,
         steps=steps,
-        final_metrics=final_metrics,
+        final_metrics=_usage_metrics(info),
         notes="Converted from SWE-agent .traj format to ATIF",
     )
 
@@ -203,7 +243,7 @@ def convert_and_save_trajectory(
     _logger = logger.getChild(__name__)
 
     try:
-        swe_agent_trajectory = json.loads(swe_agent_trajectory_path.read_text())
+        swe_agent_trajectory = _read_trajectory(swe_agent_trajectory_path)
 
         atif_trajectory = convert_swe_agent_to_atif(
             swe_agent_trajectory,
@@ -587,46 +627,58 @@ class SweAgent(BaseInstalledAgent):
         return EnvironmentPaths.agent_dir / "trajectory.json"
 
     def _find_trajectory_file(self) -> Path | None:
-        output_dir = self.logs_dir / "swe-agent-output"
-        if not output_dir.exists():
+        root = self.logs_dir.resolve()
+
+        def contained(path: Path) -> Path | None:
+            with suppress(OSError, RuntimeError):
+                resolved = path.resolve(strict=True)
+                if resolved.is_relative_to(root):
+                    return resolved
             return None
 
-        traj_files = list(output_dir.glob("**/*.traj"))
-        assert len(traj_files) <= 1, (
-            f"Expected at most 1 trajectory file, found {len(traj_files)}"
-        )
-        return traj_files[0] if traj_files else None
+        found = None
+        output_dir = contained(root / "swe-agent-output")
+        if output_dir is not None and output_dir.is_dir():
+            for candidate in output_dir.rglob("*.traj"):
+                path = contained(candidate)
+                if path is None or not path.is_file():
+                    continue
+                if found is not None:
+                    logger.debug("Found multiple SWE-agent trajectory files")
+                    return None
+                found = path
+        if found is not None:
+            return found
+        fallback = contained(root / "swe-agent.trajectory.json")
+        return fallback if fallback is not None and fallback.is_file() else None
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        atif_path = self.logs_dir / "trajectory.json"
+        with suppress(OSError):
+            atif_path.unlink(missing_ok=True)
         traj_path = self._find_trajectory_file()
-
         if not traj_path:
-            fallback_path = self.logs_dir / "swe-agent.trajectory.json"
-            if fallback_path.exists():
-                traj_path = fallback_path
-            else:
-                logger.debug("SWE-agent trajectory file not found")
-                return
+            logger.debug("No unambiguous SWE-agent trajectory file found")
+            return
 
         try:
-            swe_trajectory = json.loads(traj_path.read_text())
+            swe_trajectory = _read_trajectory(traj_path)
         except Exception as e:
             logger.debug("Failed to load SWE-agent trajectory: %s", e)
             return
 
-        info = swe_trajectory.get("info") or {}
-        context.cost_usd = info.get("total_cost") or info.get("cost") or 0.0
-        context.n_input_tokens = info.get("input_tokens") or 0
-        context.n_output_tokens = info.get("output_tokens") or 0
+        metrics = _usage_metrics(_trajectory_info(swe_trajectory))
+        context.cost_usd = metrics.total_cost_usd
+        context.n_input_tokens = metrics.total_prompt_tokens
+        context.n_output_tokens = metrics.total_completion_tokens
 
         session_id = str(uuid.uuid4())
         try:
-            convert_and_save_trajectory(
-                swe_agent_trajectory_path=traj_path,
-                atif_trajectory_path=self.logs_dir / "trajectory.json",
-                session_id=session_id,
-            )
+            trajectory = convert_swe_agent_to_atif(swe_trajectory, session_id)
+            with atif_path.open("x", encoding="utf-8") as f:
+                json.dump(trajectory.to_json_dict(), f, indent=2)
+                f.write("\n")
         except Exception as e:
             logger.debug("Failed to convert trajectory to ATIF format: %s", e)
 
