@@ -1,5 +1,7 @@
 import json
 import shlex
+import sys
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, override
@@ -38,6 +40,20 @@ from harbor.models.trajectories import (
 )
 from harbor.models.trial.paths import EnvironmentPaths
 from harbor.utils.trajectory_utils import format_trajectory_json
+
+
+def _string_or_empty(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _nonneg_int(v: Any) -> int | None:
+    return v if type(v) is int and v >= 0 else None
+
+
+def _nonneg_finite_float(v: Any) -> float | None:
+    if type(v) in (int, float) and 0 <= v <= sys.float_info.max:
+        return float(v)
+    return None
 
 
 class ApiConnectionError(NonZeroAgentExitCodeError):
@@ -598,6 +614,22 @@ class Vibe(BaseInstalledAgent):
             env=env,
         )
 
+    def _contained_path(self, path: Path, *, directory: bool = False) -> Path | None:
+        try:
+            root = self.logs_dir.resolve()
+            folder = path if directory else path.parent
+            expected = root / folder.relative_to(self.logs_dir)
+            if folder.resolve(strict=True) != expected:
+                return None
+            if directory:
+                return path if path.is_dir() else None
+            target = path.resolve(strict=True)
+            if target.is_relative_to(root) and target.is_file():
+                return target
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
+
     def _get_session_chain(self) -> list[Path]:
         """Return the Vibe session directories for this run, ordered root→latest.
 
@@ -608,14 +640,15 @@ class Vibe(BaseInstalledAgent):
         return it oldest-first. Sessions outside the chain are ignored.
         """
         sessions_root = self.logs_dir / "vibe-home" / "logs" / "session"
-        if not sessions_root.is_dir():
+        if self._contained_path(sessions_root, directory=True) is None:
             return []
 
         try:
             session_dirs = [
                 d
                 for d in sessions_root.iterdir()
-                if d.is_dir() and (d / "messages.jsonl").is_file()
+                if self._contained_path(d, directory=True) is not None
+                and self._contained_path(d / "messages.jsonl") is not None
             ]
         except OSError as exc:
             self.logger.debug(
@@ -628,7 +661,9 @@ class Vibe(BaseInstalledAgent):
 
         metas = {d: self._read_meta(d) for d in session_dirs}
         dirs_by_id = {
-            meta["session_id"]: d for d, meta in metas.items() if meta.get("session_id")
+            sid: d
+            for d, meta in metas.items()
+            if (sid := _string_or_empty(meta.get("session_id")))
         }
 
         # The chain tip is a LEAF — a session no other session names as its
@@ -637,9 +672,9 @@ class Vibe(BaseInstalledAgent):
         # meta.json's start_time (ISO 8601, written at session creation) and
         # only fall back to mtime.
         parent_ids = {
-            meta["parent_session_id"]
+            pid
             for meta in metas.values()
-            if meta.get("parent_session_id")
+            if (pid := _string_or_empty(meta.get("parent_session_id")))
         }
         # A dir with messages but no meta yet (crash between vibe's messages
         # and meta writes) has no session_id: it counts as a leaf but loses
@@ -649,8 +684,7 @@ class Vibe(BaseInstalledAgent):
         leaves = [
             d
             for d in session_dirs
-            if not metas[d].get("session_id")
-            or metas[d]["session_id"] not in parent_ids
+            if _string_or_empty(metas[d].get("session_id")) not in parent_ids
         ]
         if not leaves:
             # Degenerate metadata (e.g. a parent cycle): consider everything.
@@ -669,7 +703,7 @@ class Vibe(BaseInstalledAgent):
         chain = [latest]
         seen = {latest}
         parent_id = metas[latest].get("parent_session_id")
-        while parent_id:
+        while isinstance(parent_id, str) and parent_id:
             parent_dir = dirs_by_id.get(parent_id)
             if parent_dir is None or parent_dir in seen:
                 break
@@ -681,21 +715,23 @@ class Vibe(BaseInstalledAgent):
         return chain
 
     def _read_meta(self, session_dir: Path) -> dict[str, Any]:
-        meta_path = session_dir / "meta.json"
-        if not meta_path.is_file():
+        meta_path = self._contained_path(session_dir / "meta.json")
+        if meta_path is None:
             return {}
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, RuntimeError, ValueError) as exc:
             self.logger.debug(f"Failed to read Vibe meta.json in {session_dir}: {exc}")
             return {}
         return meta if isinstance(meta, dict) else {}
 
     def _read_messages(self, session_dir: Path) -> list[dict[str, Any]]:
-        messages_path = session_dir / "messages.jsonl"
+        messages_path = self._contained_path(session_dir / "messages.jsonl")
+        if messages_path is None:
+            return []
         try:
-            content = messages_path.read_text(encoding="utf-8")
-        except OSError as exc:
+            content = messages_path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError, ValueError) as exc:
             self.logger.debug(f"Failed to read Vibe messages.jsonl: {exc}")
             return []
 
@@ -706,7 +742,7 @@ class Vibe(BaseInstalledAgent):
                 continue
             try:
                 parsed = json.loads(stripped)
-            except json.JSONDecodeError as exc:
+            except (RuntimeError, ValueError) as exc:
                 self.logger.debug(
                     f"Skipping malformed Vibe message line in {messages_path}: {exc}"
                 )
@@ -761,10 +797,9 @@ class Vibe(BaseInstalledAgent):
         # Stats accumulate across compactions, so the last session's meta.json
         # carries the run-wide totals, model, and current session id.
         last_metadata = self._read_meta(session_dirs[-1])
-        # ``config`` may be present but null, so guard with ``or {}`` rather than
-        # relying on the ``.get`` default (which only applies when the key is absent).
-        config = last_metadata.get("config") or {}
-        default_model_name = config.get("active_model") or self.model_name
+        config = last_metadata.get("config")
+        active_model = config.get("active_model") if isinstance(config, dict) else None
+        default_model_name = _string_or_empty(active_model) or self.model_name
 
         steps: list[Step] = []
 
@@ -816,7 +851,8 @@ class Vibe(BaseInstalledAgent):
 
         return Trajectory(
             schema_version="ATIF-v1.7",
-            session_id=last_metadata.get("session_id") or session_dirs[-1].name,
+            session_id=_string_or_empty(last_metadata.get("session_id"))
+            or session_dirs[-1].name,
             agent=Agent(
                 name=AgentName.VIBE.value,
                 version=self._version or "unknown",
@@ -839,7 +875,7 @@ class Vibe(BaseInstalledAgent):
         for message in raw_messages:
             if message.get("role") == "tool":
                 call_id = message.get("tool_call_id")
-                if call_id:
+                if isinstance(call_id, str) and call_id:
                     tool_outputs[call_id] = self._stringify_content(
                         message.get("content")
                     )
@@ -868,13 +904,18 @@ class Vibe(BaseInstalledAgent):
             )
             tool_calls: list[ToolCall] = []
             observation_results: list[ObservationResult] = []
-            for tc in message.get("tool_calls") or []:
-                function = tc.get("function") or {}
-                call_id = tc.get("id") or ""
+            calls = message.get("tool_calls")
+            for tc in calls if isinstance(calls, list) else ():
+                if not isinstance(tc, dict):
+                    continue
+                function = tc.get("function")
+                if not isinstance(function, dict):
+                    continue
+                call_id = _string_or_empty(tc.get("id"))
                 tool_calls.append(
                     ToolCall(
                         tool_call_id=call_id,
-                        function_name=function.get("name") or "",
+                        function_name=_string_or_empty(function.get("name")),
                         arguments=self._parse_arguments(function.get("arguments")),
                     )
                 )
@@ -908,16 +949,12 @@ class Vibe(BaseInstalledAgent):
         if not isinstance(stats, dict):
             return FinalMetrics(total_steps=total_steps)
 
-        # Token counts are measured, so a present 0 is a real zero and only
-        # an absent key means unknown. session_cost, by contrast, is DERIVED
-        # from configured per-token prices that default to 0 and is always
-        # present in stats: $0 is only a real cost when pricing was actually
-        # configured (e.g. explicit zero prices for a free model); otherwise
-        # it means "pricing unknown", not "free".
-        prompt_tokens = stats.get("session_prompt_tokens")
-        completion_tokens = stats.get("session_completion_tokens")
-        cost = stats.get("session_cost")
-        if not cost and not self._has_usable_pricing():
+        # Vibe derives cost from token prices that default to zero. Only a
+        # configured price can distinguish a free session from an unknown cost.
+        prompt_tokens = _nonneg_int(stats.get("session_prompt_tokens"))
+        completion_tokens = _nonneg_int(stats.get("session_completion_tokens"))
+        cost = _nonneg_finite_float(stats.get("session_cost"))
+        if cost == 0.0 and not self._has_usable_pricing():
             cost = None
 
         return FinalMetrics(
@@ -952,6 +989,10 @@ class Vibe(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        with suppress(OSError):
+            trajectory_path.unlink(missing_ok=True)
+
         try:
             session_dirs = self._get_session_chain()
         except Exception as exc:
@@ -972,11 +1013,9 @@ class Vibe(BaseInstalledAgent):
             self.logger.debug("Failed to convert Vibe session to trajectory")
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict()), encoding="utf-8"
-            )
+            with trajectory_path.open("x", encoding="utf-8") as f:
+                f.write(format_trajectory_json(trajectory.to_json_dict()))
             self.logger.debug(f"Wrote Vibe trajectory to {trajectory_path}")
         except OSError as exc:
             self.logger.debug(
