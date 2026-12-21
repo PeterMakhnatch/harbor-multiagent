@@ -3,13 +3,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import posixpath
 import re
 import shlex
 import shutil
+import stat
+import tempfile
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, override
+from typing import Any, Literal, TypeGuard, override
+from uuid import uuid4
 
 from pydantic import Field
 
@@ -52,6 +56,49 @@ logger = logging.getLogger(__name__)
 _MAX_SUMMARY_BYTES = 1_000_000
 # Cap on the runner's full graph result, read back to build the ATIF trajectory.
 _MAX_RESULT_BYTES = 64_000_000
+
+
+def _write_log_file(path: Path, content: bytes) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}")
+    stream = temporary.open("xb")
+    try:
+        with stream:
+            stream.write(content)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _summary_file_info(path: Path, root: Path) -> os.stat_result:
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError("LangGraph run summary is not a regular file")
+    if path.resolve(strict=True).parent != root.resolve(strict=True):
+        raise ValueError("LangGraph run summary escapes its download directory")
+    if metadata.st_size > _MAX_SUMMARY_BYTES:
+        raise ValueError(
+            f"LangGraph run summary exceeds {_MAX_SUMMARY_BYTES} bytes; skipping"
+        )
+    return metadata
+
+
+def _read_summary(path: Path, root: Path) -> bytes:
+    before = _summary_file_info(path, root)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(before, opened) or opened.st_size > _MAX_SUMMARY_BYTES:
+            raise ValueError("LangGraph run summary changed before it could be read")
+        raw = stream.read(opened.st_size + 1)
+    if len(raw) > opened.st_size:
+        raise ValueError("LangGraph run summary grew while being read")
+    return raw
+
+
+def _is_token_count(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
 
 # Env vars forwarded from the host process to the agent container so the
 # graph can make LLM calls and emit LangSmith traces without requiring each
@@ -575,8 +622,9 @@ class LangGraph(BaseInstalledAgent):
             else self._REMOTE_RUNNER_PATH
         )
         local_runner_copy = self.logs_dir / remote_runner.name
-        local_runner_copy.write_text(
-            (Path(__file__).parent / remote_runner.name).read_text()
+        _write_log_file(
+            local_runner_copy,
+            (Path(__file__).parent / remote_runner.name).read_bytes(),
         )
 
         await environment.upload_dir(
@@ -886,7 +934,7 @@ class LangGraph(BaseInstalledAgent):
         context: AgentContext,
     ) -> None:
         instruction_path = self.logs_dir / "instruction.txt"
-        instruction_path.write_text(instruction)
+        _write_log_file(instruction_path, instruction.encode("utf-8"))
         await environment.upload_file(
             instruction_path,
             self._REMOTE_INSTRUCTION_PATH.as_posix(),
@@ -946,22 +994,37 @@ class LangGraph(BaseInstalledAgent):
         remote = (EnvironmentPaths.agent_dir / self._SUMMARY_FILENAME).as_posix()
         local = self.logs_dir / self._SUMMARY_FILENAME
         try:
-            await environment.download_file(remote, local)
-            raw = local.read_text()
-            if len(raw) > _MAX_SUMMARY_BYTES:
-                logger.warning(
-                    "LangGraph run summary %s exceeds %d bytes; skipping",
-                    remote,
-                    _MAX_SUMMARY_BYTES,
-                )
-                return
-            summary = json.loads(raw)
+            try:
+                _summary_file_info(local, self.logs_dir)
+            except FileNotFoundError:
+                pass
+            # A path-based downloader must not write into the sandbox-visible log dir.
+            with tempfile.TemporaryDirectory(
+                prefix="harbor-langgraph-summary-"
+            ) as directory:
+                staging_root = Path(directory)
+                staged = staging_root / self._SUMMARY_FILENAME
+                try:
+                    await environment.download_file(remote, staged)
+                except Exception as exc:  # Backends use different transport errors.
+                    logger.warning(
+                        "Could not download LangGraph summary %s: %s", remote, exc
+                    )
+                    return
+                try:
+                    raw = _read_summary(staged, staging_root)
+                except FileNotFoundError:
+                    # A no-op transfer can leave the sidecar in the mounted log dir.
+                    raw = _read_summary(local, self.logs_dir)
+                else:
+                    _write_log_file(local, raw)
+            summary = json.loads(raw.decode(encoding="utf-8", errors="replace"))
         except asyncio.CancelledError as exc:
             logger.warning(
                 "LangGraph run summary %s download was cancelled: %s", remote, exc
             )
             raise
-        except Exception as exc:  # noqa: BLE001 - sidecar is best-effort, never fatal
+        except (OSError, ValueError, RecursionError) as exc:
             logger.warning("Could not read LangGraph run summary %s: %s", remote, exc)
             return
 
@@ -978,11 +1041,11 @@ class LangGraph(BaseInstalledAgent):
             input_tokens = usage.get("input_tokens")
             output_tokens = usage.get("output_tokens")
             cache_tokens = usage.get("cache_read_tokens")
-            if isinstance(input_tokens, int):
+            if _is_token_count(input_tokens):
                 context.n_input_tokens = input_tokens
-            if isinstance(output_tokens, int):
+            if _is_token_count(output_tokens):
                 context.n_output_tokens = output_tokens
-            if isinstance(cache_tokens, int):
+            if _is_token_count(cache_tokens):
                 context.n_cache_tokens = cache_tokens
 
     async def _write_trajectory(
