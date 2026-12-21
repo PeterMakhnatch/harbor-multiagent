@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from harbor.models.job.config import RetryConfig
-from harbor.models.trial.config import TrialConfig
+from harbor.models.trial.config import AgentConfig, TrialConfig
 from harbor.models.trial.result import TrialResult
 from harbor.trial.hooks import HookCallback, TrialEvent, TrialHookEvent
 from harbor.utils.logger import logger
@@ -13,7 +13,13 @@ from harbor.utils.logger import logger
 
 @dataclass(frozen=True)
 class _AgentSemaphorePermit:
-    semaphores: tuple[asyncio.Semaphore, ...]
+    allocations: tuple[tuple[str, int], ...]
+
+
+@dataclass
+class _AgentPool:
+    limit: int
+    available: int
 
 
 class TrialQueue:
@@ -43,8 +49,9 @@ class TrialQueue:
         self._hooks = hooks
         self._logger = logger.getChild(__name__)
         self._semaphore = asyncio.Semaphore(n_concurrent)
-        self._agent_pool_limits: dict[str, int] = {}
-        self._agent_pool_semaphores: dict[str, asyncio.Semaphore] = {}
+        self._agent_pool_limits: dict[str, int | None] = {}
+        self._agent_pool_semaphores: dict[str, _AgentPool] = {}
+        self._agent_pool_condition = asyncio.Condition()
         self._held_agent_permits: dict[str, list[_AgentSemaphorePermit]] = {}
 
     def add_hook(self, event: TrialEvent, callback: HookCallback) -> "TrialQueue":
@@ -102,72 +109,93 @@ class TrialQueue:
                 trial.add_hook(event, hook)
 
     def _uses_agent_concurrency(self, trial_config: TrialConfig) -> bool:
-        return trial_config.agent.n_concurrent is not None
+        specs = self._agent_specs(trial_config)
+        return any(spec.n_concurrent is not None for spec in specs)
 
-    def _agent_pool_key(self, trial_config: TrialConfig) -> str:
-        return trial_config.agent.concurrency_key
+    def _agent_specs(self, trial_config: TrialConfig) -> list[AgentConfig]:
+        if trial_config.participants:
+            return list(trial_config.participants)
+        return [trial_config.agent]
 
-    def _get_agent_pool_semaphore(
-        self, trial_config: TrialConfig
-    ) -> asyncio.Semaphore | None:
-        limit = trial_config.agent.n_concurrent
-        if limit is None:
-            return None
+    def _collect_trial_pool_requirements(
+        self, trial_config: TrialConfig, pending: dict[str, int | None] | None = None
+    ) -> list[tuple[str, int]]:
+        new_limits: dict[str, int | None] = {} if pending is None else pending
+        required: dict[str, int] = {}
+        for spec in self._agent_specs(trial_config):
+            limit = spec.n_concurrent
+            if spec.concurrency_group is not None and limit is None:
+                raise ValueError(
+                    f"Agents in concurrency_group {spec.concurrency_group!r} must "
+                    "set n_concurrent."
+                )
+            key = spec.concurrency_key
+            if key in self._agent_pool_limits:
+                existing_limit = self._agent_pool_limits[key]
+            else:
+                existing_limit = new_limits.setdefault(key, limit)
+            if existing_limit != limit:
+                raise ValueError(
+                    f"Conflicting n_concurrent values for agent concurrency pool {key!r}: "
+                    f"{existing_limit} and {limit}."
+                )
+            if limit is not None:
+                count = required.get(key, 0) + 1
+                if count > limit:
+                    raise ValueError(
+                        f"Trial requires {count} permits from agent concurrency pool "
+                        f"{key!r}, exceeding its n_concurrent limit of {limit}."
+                    )
+                required[key] = count
+        if pending is None:
+            self._register_agent_pools(new_limits)
+        return sorted(required.items())
 
-        key = self._agent_pool_key(trial_config)
-        existing_limit = self._agent_pool_limits.get(key)
-        if existing_limit is not None and existing_limit != limit:
-            raise ValueError(
-                f"Conflicting n_concurrent values for agent concurrency pool {key!r}: "
-                f"{existing_limit} and {limit}."
-            )
-
-        self._agent_pool_limits[key] = limit
-        if key not in self._agent_pool_semaphores:
-            self._agent_pool_semaphores[key] = asyncio.Semaphore(limit)
-        return self._agent_pool_semaphores[key]
+    def _register_agent_pools(self, pending: dict[str, int | None]) -> None:
+        self._agent_pool_limits.update(pending)
+        for key, limit in pending.items():
+            if limit is not None:
+                self._agent_pool_semaphores[key] = _AgentPool(limit, limit)
 
     def _validate_agent_concurrency(self, configs: list[TrialConfig]) -> None:
+        pending: dict[str, int | None] = {}
         for config in configs:
-            self._get_agent_pool_semaphore(config)
+            self._collect_trial_pool_requirements(config, pending)
+        self._register_agent_pools(pending)
 
     async def _acquire_agent_permit(self, event: TrialHookEvent) -> None:
-        semaphores = [
-            semaphore
-            for semaphore in (self._get_agent_pool_semaphore(event.config),)
-            if semaphore is not None
-        ]
-        acquired: list[asyncio.Semaphore] = []
-        try:
-            for semaphore in semaphores:
-                await semaphore.acquire()
-                acquired.append(semaphore)
-        except BaseException:
-            for semaphore in reversed(acquired):
-                semaphore.release()
-            raise
-
-        if acquired:
+        reqs = self._collect_trial_pool_requirements(event.config)
+        if not reqs:
+            return
+        pools = self._agent_pool_semaphores
+        async with self._agent_pool_condition:
+            await self._agent_pool_condition.wait_for(
+                lambda: all(pools[key].available >= count for key, count in reqs)
+            )
+            for key, count in reqs:
+                pools[key].available -= count
             self._held_agent_permits.setdefault(event.trial_name, []).append(
-                _AgentSemaphorePermit(semaphores=tuple(acquired))
+                _AgentSemaphorePermit(allocations=tuple(reqs))
             )
 
-    async def _release_agent_permit(self, event: TrialHookEvent) -> None:
-        permits = self._held_agent_permits.get(event.trial_name)
-        if not permits:
-            return
-
-        permit = permits.pop()
-        for semaphore in reversed(permit.semaphores):
-            semaphore.release()
-        if not permits:
-            self._held_agent_permits.pop(event.trial_name, None)
+    async def _release_agent_permit(
+        self, event: TrialHookEvent, *, all_permits: bool = False
+    ) -> None:
+        async with self._agent_pool_condition:
+            permits = self._held_agent_permits.get(event.trial_name)
+            if not permits:
+                return
+            while permits:
+                for key, count in permits.pop().allocations:
+                    self._agent_pool_semaphores[key].available += count
+                if not all_permits:
+                    break
+            if not permits:
+                self._held_agent_permits.pop(event.trial_name)
+            self._agent_pool_condition.notify_all()
 
     async def _release_all_agent_permits(self, event: TrialHookEvent) -> None:
-        permits = self._held_agent_permits.pop(event.trial_name, [])
-        for permit in reversed(permits):
-            for semaphore in reversed(permit.semaphores):
-                semaphore.release()
+        await self._release_agent_permit(event, all_permits=True)
 
     async def _execute_trial_with_retries(
         self, trial_config: TrialConfig
@@ -238,4 +266,4 @@ class TrialQueue:
         Return coroutines for multiple trials, ordered to match `configs`.
         """
         self._validate_agent_concurrency(configs)
-        return [self.submit(config) for config in configs]
+        return [self._run_trial(config) for config in configs]

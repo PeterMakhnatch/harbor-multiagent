@@ -1,4 +1,5 @@
 import warnings
+from collections import Counter
 from datetime import datetime
 from fnmatch import fnmatch
 from pathlib import Path
@@ -7,6 +8,7 @@ from uuid import UUID
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     field_serializer,
     field_validator,
@@ -408,6 +410,8 @@ def migrate_legacy_job_config(data: Any) -> Any:
 
 
 class JobConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     # Unversioned documents are permanently version 1. Future versions must
     # dispatch/migrate missing versions as v1 before applying current defaults.
     schema_version: Literal[1] = Field(
@@ -440,8 +444,8 @@ class JobConfig(BaseModel):
         default=4,
         ge=1,
         description=(
-            "Maximum concurrent trials to run. Agent n_concurrent is a per-agent "
-            "sub-limit under this value."
+            "Maximum concurrent trials to run. Agent n_concurrent caps concurrent "
+            "agent runs, which may include multiple seats per trial."
         ),
     )
     quiet: bool = Field(default=False, description="Suppress trial progress displays")
@@ -555,6 +559,7 @@ class JobConfig(BaseModel):
                     "n_concurrent_trials or lower agent n_concurrent."
                 )
 
+        def register_pool(agent: AgentConfig) -> str:
             if agent.concurrency_group is not None and agent.n_concurrent is None:
                 raise ValueError(
                     f"Agents in concurrency_group {agent.concurrency_group!r} must "
@@ -562,11 +567,7 @@ class JobConfig(BaseModel):
                 )
 
             pool_key = agent.concurrency_key
-            if pool_key not in pool_limits:
-                pool_limits[pool_key] = agent.n_concurrent
-                continue
-
-            existing_limit = pool_limits[pool_key]
+            existing_limit = pool_limits.setdefault(pool_key, agent.n_concurrent)
             if existing_limit != agent.n_concurrent:
                 pool_name = (
                     f"concurrency_group {agent.concurrency_group!r}"
@@ -582,6 +583,26 @@ class JobConfig(BaseModel):
                 raise ValueError(
                     f"Agents in {pool_name} must use the same n_concurrent value: "
                     f"{existing_limit_label} and {current_limit_label}."
+                )
+            return pool_key
+
+        for agent in self.agents:
+            register_pool(agent)
+
+        required_counts: Counter[tuple[str, int]] = Counter()
+        for participant in self.participants:
+            key = register_pool(participant)
+            if participant.n_concurrent is not None:
+                required_counts[key, participant.n_concurrent] += 1
+
+        for (key, limit), required_count in required_counts.items():
+            max_limit = self.n_concurrent_trials * required_count
+            if not required_count <= limit <= max_limit:
+                raise ValueError(
+                    f"Participant pool {key!r} requires {required_count} permits per "
+                    f"trial. With {self.n_concurrent_trials} concurrent trials, "
+                    f"n_concurrent must be between {required_count} and {max_limit}; "
+                    f"got {limit}."
                 )
 
     @model_validator(mode="after")

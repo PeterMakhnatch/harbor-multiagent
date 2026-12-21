@@ -10,6 +10,7 @@ from harbor.models.job.lock import VerifierLock, TaskLock, TrialLock
 from harbor.models.trial.config import (
     AgentConfig,
     EnvironmentConfig,
+    Participant,
     TaskConfig,
     TrialConfig,
 )
@@ -36,6 +37,31 @@ def _make_trial_lock(task_name: str = "task") -> TrialLock:
         agent=AgentConfig(name="claude-code"),
         environment=EnvironmentConfig(),
         verifier=VerifierLock(),
+    )
+
+
+def _agent_start_event(config: TrialConfig) -> TrialHookEvent:
+    return TrialHookEvent(
+        event=TrialEvent.AGENT_START,
+        task_name="task",
+        config=config,
+        result=_make_trial_result(config),
+        lock=_make_trial_lock(),
+    )
+
+
+def _pool_event(name: str, groups: list[str | None], limit: int) -> TrialHookEvent:
+    return _agent_start_event(
+        TrialConfig(
+            task=TaskConfig(path=Path("/test/task")),
+            trial_name=name,
+            participants=[
+                Participant(
+                    seat=f"seat-{i}", concurrency_group=group, n_concurrent=limit
+                )
+                for i, group in enumerate(groups)
+            ],
+        )
     )
 
 
@@ -598,6 +624,184 @@ class TestTrialQueue:
 
         await asyncio.wait_for(queue._acquire_agent_permit(second), timeout=1)
         await queue._release_agent_permit(second)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "release_event", [TrialEvent.AGENT_END, TrialEvent.END, TrialEvent.CANCEL]
+    )
+    async def test_multi_seat_pool_blocks_until_release(self, release_event):
+        queue = TrialQueue(n_concurrent=2)
+        first = _pool_event("first", [None, None], 2)
+        second = _pool_event("second", [None, None], 2)
+        trial = MagicMock(config=first.config)
+        queue._setup_hooks(trial)
+        callbacks = dict(call.args for call in trial.add_hook.call_args_list)
+        start = callbacks[TrialEvent.AGENT_START]
+        release = callbacks[release_event]
+
+        async with asyncio.timeout(1), asyncio.TaskGroup() as tg:
+            await start(first)
+            key = first.config.participants[0].concurrency_key
+            pool = queue._agent_pool_semaphores[key]
+            assert pool.available == 0
+            blocked = tg.create_task(start(second))
+            await asyncio.sleep(0)
+            assert not blocked.done()
+
+            await release(first.model_copy(update={"event": release_event}))
+            await blocked
+            assert pool.available == 0
+            await callbacks[TrialEvent.AGENT_END](
+                second.model_copy(update={"event": TrialEvent.AGENT_END})
+            )
+            assert pool.available == 2
+
+    @pytest.mark.unit
+    async def test_same_pool_acquires_seats_atomically(self, trial_config):
+        queue = TrialQueue(n_concurrent=3)
+        first = _pool_event("first", [None, None], 3)
+        second = _pool_event("second", [None, None], 3)
+        single = _agent_start_event(
+            trial_config.model_copy(update={"agent": AgentConfig(n_concurrent=3)})
+        )
+
+        async with asyncio.timeout(1), asyncio.TaskGroup() as tg:
+            await queue._acquire_agent_permit(first)
+            blocked = tg.create_task(queue._acquire_agent_permit(second))
+            await asyncio.sleep(0)
+            assert not blocked.done()
+
+            # A two-seat waiter must not reserve the one remaining permit.
+            await queue._acquire_agent_permit(single)
+            assert not blocked.done()
+            pool = queue._agent_pool_semaphores[single.config.agent.concurrency_key]
+            assert pool.available == 0
+            await queue._release_agent_permit(first)
+            await blocked
+            assert pool.available == 0
+
+            await queue._release_agent_permit(second)
+            await queue._release_agent_permit(single)
+            assert pool.available == 3
+
+    @pytest.mark.unit
+    async def test_cross_pool_opposite_orders_acquire_atomically(self):
+        queue = TrialQueue(n_concurrent=3)
+        holder = _pool_event("holder", ["B"], 1)
+        first = _pool_event("first", ["A", "B"], 1)
+        second = _pool_event("second", ["B", "A"], 1)
+
+        async def run(event: TrialHookEvent):
+            await queue._acquire_agent_permit(event)
+            await asyncio.sleep(0)
+            await queue._release_agent_permit(event)
+
+        async with asyncio.timeout(1), asyncio.TaskGroup() as tg:
+            await queue._acquire_agent_permit(holder)
+            a = tg.create_task(run(first))
+            b = tg.create_task(run(second))
+            await asyncio.sleep(0)
+            assert not a.done()
+            assert not b.done()
+            assert queue._agent_pool_semaphores["group:A"].available == 1
+            assert queue._agent_pool_semaphores["group:B"].available == 0
+
+            await queue._release_agent_permit(holder)
+            await a
+            await b
+            assert queue._agent_pool_semaphores["group:A"].available == 1
+            assert queue._agent_pool_semaphores["group:B"].available == 1
+
+    @pytest.mark.unit
+    def test_multi_seat_pool_rejects_self_deadlock(self):
+        queue = TrialQueue(n_concurrent=2)
+        event = _pool_event("oversubscribed", ["shared", "shared"], 1)
+
+        with pytest.raises(
+            ValueError, match=r"(?=.*(?:seat|permit))(?=.*(?:limit|n_concurrent))"
+        ):
+            queue._validate_agent_concurrency([event.config])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("group", "first_limit", "second_limit"),
+        [(None, 2, 3), (None, 2, None), (None, None, 2), ("shared", 2, 3)],
+    )
+    @pytest.mark.parametrize(
+        "layout", ["within_trial", "across_trials", "participant_and_agent"]
+    )
+    def test_participant_pool_conflicts_are_rejected_safely(
+        self, trial_config, group, first_limit, second_limit, layout
+    ):
+        queue = TrialQueue(n_concurrent=3)
+        secret = "participant-secret-value"
+        first = Participant(
+            seat="first",
+            concurrency_group=group,
+            n_concurrent=first_limit,
+            env={"API_KEY": secret},
+        )
+        second = first.model_copy(
+            update={"seat": "second", "n_concurrent": second_limit}
+        )
+
+        if layout == "within_trial":
+            config = trial_config.model_copy(update={"participants": [first, second]})
+        else:
+            earlier = trial_config.model_copy(update={"trial_name": "earlier"})
+            if layout == "across_trials":
+                earlier.participants = [first]
+            else:
+                earlier.agent = AgentConfig(
+                    concurrency_group=group,
+                    n_concurrent=first_limit,
+                    env={"API_KEY": secret},
+                )
+            queue._validate_agent_concurrency([earlier])
+            config = trial_config.model_copy(update={"participants": [second]})
+
+        with pytest.raises(ValueError, match="Conflicting n_concurrent") as exc_info:
+            queue._validate_agent_concurrency([config])
+
+        assert secret not in str(exc_info.value)
+
+    @pytest.mark.unit
+    def test_participant_group_without_limit_is_rejected(self, trial_config):
+        queue = TrialQueue(n_concurrent=2)
+        participant = Participant(seat="seat", concurrency_group="shared")
+        config = trial_config.model_copy(update={"participants": [participant]})
+
+        with pytest.raises(ValueError, match="concurrency_group.*n_concurrent"):
+            queue._validate_agent_concurrency([config])
+
+    @pytest.mark.unit
+    async def test_cancelled_multi_seat_waiter_leaves_pool_capacity_intact(self):
+        queue = TrialQueue(n_concurrent=2)
+        holder = _pool_event("holder", ["B", "B"], 3)
+        waiter = _pool_event("waiter", ["A", "B", "B"], 3)
+
+        async with asyncio.timeout(1), asyncio.TaskGroup() as tg:
+            await queue._acquire_agent_permit(holder)
+            blocked = tg.create_task(queue._acquire_agent_permit(waiter))
+            await asyncio.sleep(0)
+            assert not blocked.done()
+            pool_a = queue._agent_pool_semaphores["group:A"]
+            pool_b = queue._agent_pool_semaphores["group:B"]
+            assert (pool_a.available, pool_b.available) == (3, 1)
+
+            blocked.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await blocked
+            await queue._release_all_agent_permits(
+                waiter.model_copy(update={"event": TrialEvent.CANCEL})
+            )
+            assert (pool_a.available, pool_b.available) == (3, 1)
+
+            await queue._release_agent_permit(holder)
+            await queue._acquire_agent_permit(waiter)
+            assert (pool_a.available, pool_b.available) == (2, 1)
+            await queue._release_agent_permit(waiter)
+            assert (pool_a.available, pool_b.available) == (3, 3)
 
 
 @pytest.mark.parametrize("retry_error", [False, True])

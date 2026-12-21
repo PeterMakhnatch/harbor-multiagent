@@ -62,8 +62,6 @@ def test_two_participants_for_one_seat_are_refused(model):
     [
         ("override_timeout_sec", 10),
         ("max_timeout_sec", 10),
-        ("n_concurrent", 2),
-        ("concurrency_group", "pool"),
         ("skills", ["./skills"]),
         ("load_trajectory", "t.json"),
         ("extra_allowed_hosts", ["example.com"]),
@@ -72,6 +70,123 @@ def test_two_participants_for_one_seat_are_refused(model):
 def test_per_agent_run_settings_are_refused_on_a_participant(field, value):
     with pytest.raises(ValidationError, match=f"sets {field}"):
         Participant(seat="maya", name="nop", **{field: value})
+
+
+def test_participants_parse_concurrency_settings():
+    config = _trial_config(
+        participants=[
+            {**ROSTER[0], "n_concurrent": 2, "concurrency_group": "pool"},
+            {**ROSTER[1], "n_concurrent": 1},
+        ]
+    )
+
+    assert [(p.n_concurrent, p.concurrency_group) for p in config.participants] == [
+        (2, "pool"),
+        (1, None),
+    ]
+
+
+def test_participant_implicit_concurrency_keys_ignore_seat_and_limit():
+    identity = {"name": "claude-code", "model_name": "anthropic/claude-opus-5"}
+    first = Participant(seat="maya", n_concurrent=2, **identity)
+    second = Participant(seat="raj", n_concurrent=3, **identity)
+
+    assert first.concurrency_key == second.concurrency_key
+    assert first.concurrency_key == AgentConfig(**identity).concurrency_key
+    assert first.concurrency_key != Participant(**ROSTER[1]).concurrency_key
+
+
+def test_participant_explicit_concurrency_keys_use_the_group():
+    first = Participant(**ROSTER[0], n_concurrent=2, concurrency_group="shared")
+    second = Participant(**ROSTER[1], n_concurrent=2, concurrency_group="shared")
+    other = Participant(**ROSTER[0], n_concurrent=2, concurrency_group="other")
+
+    assert first.concurrency_key == second.concurrency_key
+    assert first.concurrency_key != other.concurrency_key
+    assert first.concurrency_key != Participant(**ROSTER[0]).concurrency_key
+
+
+@pytest.mark.parametrize("limit", [2, 3, 4])
+def test_job_allows_participant_pool_capacity_within_trial_bounds(limit):
+    job = JobConfig(
+        n_concurrent_trials=2,
+        participants=[
+            {**ROSTER[0], "n_concurrent": limit},
+            {**ROSTER[0], "seat": "lee", "n_concurrent": limit},
+            {**ROSTER[1], "n_concurrent": 1},
+        ],
+    )
+
+    assert [p.n_concurrent for p in job.participants] == [limit, limit, 1]
+
+
+@pytest.mark.parametrize("limit", [1, 5])
+def test_job_rejects_participant_pool_capacity_outside_trial_bounds(limit):
+    with pytest.raises(ValidationError):
+        JobConfig(
+            n_concurrent_trials=2,
+            participants=[
+                {**ROSTER[0], "n_concurrent": limit},
+                {**ROSTER[0], "seat": "lee", "n_concurrent": limit},
+                {**ROSTER[1], "n_concurrent": 1},
+            ],
+        )
+
+
+def test_job_rejects_participant_concurrency_group_without_limit():
+    with pytest.raises(ValidationError, match="must set n_concurrent"):
+        JobConfig(participants=[{**ROSTER[0], "concurrency_group": "shared"}])
+
+
+@pytest.mark.parametrize("cross_agents", [False, True])
+def test_job_rejects_conflicting_participant_concurrency_group_limits(cross_agents):
+    first = {"name": "claude-code", "n_concurrent": 2, "concurrency_group": "shared"}
+    second = {**ROSTER[1], "n_concurrent": 3, "concurrency_group": "shared"}
+    kwargs = (
+        {"agents": [AgentConfig(**first)], "participants": [second]}
+        if cross_agents
+        else {"participants": [{"seat": "maya", **first}, second]}
+    )
+
+    with pytest.raises(ValidationError, match="concurrency_group 'shared'"):
+        JobConfig(**kwargs)
+
+
+@pytest.mark.parametrize("cross_agents", [False, True])
+@pytest.mark.parametrize("first_limit, second_limit", [(2, 3), (None, 2), (2, None)])
+def test_job_rejects_participant_implicit_pool_conflicts_without_env_leak(
+    cross_agents, first_limit, second_limit
+):
+    secret = "secret-123"
+    first = {
+        "name": "claude-code",
+        "model_name": "anthropic/claude-opus-5",
+        "n_concurrent": first_limit,
+        "env": {"ANTHROPIC_API_KEY": secret},
+    }
+    second = {"seat": "raj", **first, "n_concurrent": second_limit}
+    kwargs = (
+        {"agents": [AgentConfig(**first)], "participants": [second]}
+        if cross_agents
+        else {"participants": [{"seat": "maya", **first}, second]}
+    )
+
+    with pytest.raises(ValidationError, match="implicit agent concurrency pool") as exc:
+        JobConfig(**kwargs)
+
+    assert secret not in exc.value.errors(include_input=False)[0]["msg"]
+    assert secret not in str(exc.value)
+
+
+def test_job_allows_matching_agent_and_participant_pool_limits():
+    participant = Participant(**ROSTER[0], n_concurrent=2)
+    agent = AgentConfig(
+        name=participant.name, model_name=participant.model_name, n_concurrent=2
+    )
+    job = JobConfig(n_concurrent_trials=2, agents=[agent], participants=[participant])
+
+    assert job.agents[0].concurrency_key == job.participants[0].concurrency_key
+    assert job.agents[0].n_concurrent == job.participants[0].n_concurrent == 2
 
 
 def test_empty_participants_leave_dumps_unchanged():
@@ -90,7 +205,11 @@ def test_trial_config_round_trips_participants():
 
 
 def test_job_plan_passes_participants_to_every_trial():
-    job = JobConfig(participants=ROSTER)
+    job = JobConfig(
+        participants=[
+            {**p, "n_concurrent": 2, "concurrency_group": "shared"} for p in ROSTER
+        ]
+    )
 
     trials = JobPlan.build_trial_configs(
         job,
@@ -98,8 +217,7 @@ def test_job_plan_passes_participants_to_every_trial():
         job_id=uuid4(),
     )
 
-    assert [len(trial.participants) for trial in trials] == [2, 2]
-    assert trials[0].participants[0].seat == "maya"
+    assert [trial.participants for trial in trials] == [job.participants] * 2
 
 
 def _lock(participants) -> TrialLock:
