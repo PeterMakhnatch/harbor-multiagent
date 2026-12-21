@@ -11,7 +11,7 @@ import shutil
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,6 +59,7 @@ from harbor.viewer.models import (
     TaskDefinitionDetail,
     TaskDefinitionFilters,
     TaskDefinitionSummary,
+    TrialSeatsResponse,
     TaskFilters,
     TaskSummary,
     TrialSummary,
@@ -76,7 +77,10 @@ from harbor.viewer.sources.remote import HarborApiSource
 from harbor.viewer.task_scanner import TaskDefinitionScanner
 from harbor.viewer.trial_utils import (
     agent_name_from_config,
+    build_seat_summaries,
+    primary_agent_config,
     reasoning_effort_from_config,
+    reasoning_effort_from_result,
     agent_name_from_result,
     model_info_from_model_name,
     partial_trial_result_from_config,
@@ -1271,13 +1275,30 @@ def _register_job_endpoints(
             raise HTTPException(status_code=400, detail="Invalid trial name")
         return trial_dir
 
-    def _resolve_step_root(trial_dir: Path, step: str | None) -> Path:
+    def _resolve_trial_root(
+        trial_dir: Path,
+        *,
+        step: str | None = None,
+        seat: str | None = None,
+        known_seats: Collection[str] | None = None,
+    ) -> Path:
         """Return the directory to read step-scoped files from.
 
         When ``step`` is set, resolves to ``trial_dir/steps/{step}`` after
         validating the path stays inside the trial directory. When it's
         ``None``, returns ``trial_dir`` unchanged.
+        A ``seat`` instead resolves to the direct child ``trial_dir/seats/{seat}``.
         """
+        if seat is not None:
+            if step is not None:
+                raise HTTPException(400, "Specify a step or a seat, not both")
+            seat_dir = (trial_dir / "seats" / seat).resolve()
+            if seat_dir.parent != trial_dir.resolve() / "seats":
+                raise HTTPException(status_code=400, detail="Invalid seat name")
+            unknown = known_seats is not None and seat not in known_seats
+            if unknown or not seat_dir.is_dir():
+                raise HTTPException(status_code=404, detail=f"Seat '{seat}' not found")
+            return seat_dir
         if step is None:
             return trial_dir
         trial_resolved = trial_dir.resolve()
@@ -1287,6 +1308,18 @@ def _register_job_endpoints(
         if not step_dir.exists():
             raise HTTPException(status_code=404, detail=f"Step '{step}' not found")
         return step_dir
+
+    def _scoped_root(
+        job_name: str,
+        trial_name: str,
+        trial_dir: Path,
+        step: str | None,
+        seat: str | None,
+    ) -> Path:
+        """Resolve a request's step or seat root; seats must be in the trial config."""
+        config = scanner.get_trial_config(job_name, trial_name) if seat else None
+        known = {p.seat for p in config.participants} if config else None
+        return _resolve_trial_root(trial_dir, step=step, seat=seat, known_seats=known)
 
     def _find_trial_recording(trial_dir: Path) -> tuple[Path, str] | None:
         """Find an OSWorld-style trial recording under agent/recording.mp4."""
@@ -1321,11 +1354,12 @@ def _register_job_endpoints(
             environment_type: str | None = None
             if config:
                 sources = _job_source_labels(config)
+                job_agents = config.participants or config.agents
                 agents = sorted(
-                    set(agent.name for agent in config.agents if agent.name is not None)
+                    set(agent.name for agent in job_agents if agent.name is not None)
                 )
                 # Extract provider from model_name (format: "provider/model")
-                for agent in config.agents:
+                for agent in job_agents:
                     if agent.model_name:
                         parts = agent.model_name.split("/", 1)
                         if len(parts) == 2:
@@ -1775,7 +1809,8 @@ def _register_job_endpoints(
                 if not config:
                     continue
                 agent_name = agent_name_from_config(config)
-                model_info = model_info_from_model_name(config.agent.model_name)
+                model_name = primary_agent_config(config).model_name
+                model_info = model_info_from_model_name(model_name)
                 source = config.task.source
                 task_name = task_name_from_config(config)
                 key = (
@@ -2191,7 +2226,7 @@ def _register_job_endpoints(
                     source=result.source,
                     agent_name=result_agent_name,
                     reported_agent_name=result.agent_info.name,
-                    reasoning_effort=reasoning_effort_from_config(result.config),
+                    reasoning_effort=reasoning_effort_from_result(result),
                     model_provider=model_info.provider if model_info else None,
                     model_name=model_info.name if model_info else None,
                     reward=reward,
@@ -2372,6 +2407,24 @@ def _register_job_endpoints(
             config_path=config_path,
         )
 
+    @app.get("/api/jobs/{job_name}/trials/{trial_name}/seats")
+    def get_trial_seats(job_name: str, trial_name: str) -> TrialSeatsResponse:
+        """List the seats of a multi-agent trial (none for single-agent trials)."""
+        trial_dir = _validate_trial_path(job_name, trial_name)
+        result = scanner.get_trial_result(job_name, trial_name)
+        config = (
+            result.config if result else scanner.get_trial_config(job_name, trial_name)
+        )
+        if not config:
+            detail = f"Trial '{trial_name}' not found in job '{job_name}'"
+            raise HTTPException(status_code=404, detail=detail)
+        seat_files = (trial_dir / "seats").rglob("*")
+        paths = (f.relative_to(trial_dir).as_posix() for f in seat_files if f.is_file())
+        seat_results = result.seat_results if result else None
+        return TrialSeatsResponse(
+            seats=build_seat_summaries(config.participants, seat_results, paths)
+        )
+
     @app.post("/api/jobs/{job_name}/trials/{trial_name}/summarize")
     async def summarize_trial(
         job_name: str, trial_name: str, request: TrialSummarizeRequest
@@ -2404,6 +2457,7 @@ def _register_job_endpoints(
         job_name: str,
         trial_name: str,
         step: str | None = Query(default=None, description="Step name to scope to"),
+        seat: str | None = Query(default=None, description="Seat name to scope to"),
     ) -> dict[str, Any] | None:
         """Get trajectory.json content for a trial (optionally a specific step)."""
         trial_dir = _validate_trial_path(job_name, trial_name)
@@ -2413,7 +2467,7 @@ def _register_job_endpoints(
                 detail=f"Trial '{trial_name}' not found in job '{job_name}'",
             )
 
-        root = _resolve_step_root(trial_dir, step)
+        root = _scoped_root(job_name, trial_name, trial_dir, step, seat)
         trajectory_path = root / "agent" / "trajectory.json"
         if not trajectory_path.exists():
             return None
@@ -2444,7 +2498,7 @@ def _register_job_endpoints(
                 detail=f"Trial '{trial_name}' not found in job '{job_name}'",
             )
 
-        root = _resolve_step_root(trial_dir, step)
+        root = _resolve_trial_root(trial_dir, step=step)
 
         def read_text(path: str | None) -> str | None:
             if path is None or not (root / path).is_file():
@@ -2500,7 +2554,7 @@ def _register_job_endpoints(
                 detail=f"Trial '{trial_name}' not found in job '{job_name}'",
             )
 
-        verifier_dir = _resolve_step_root(trial_dir, step) / "verifier"
+        verifier_dir = _resolve_trial_root(trial_dir, step=step) / "verifier"
 
         def _read_text(path: Path) -> str | None:
             if not path.exists():
@@ -2528,6 +2582,7 @@ def _register_job_endpoints(
         job_name: str,
         trial_name: str,
         step: str | None = Query(default=None, description="Step name to scope to"),
+        seat: str | None = Query(default=None, description="Seat name to scope to"),
     ) -> list[FileInfo]:
         """List all files in a trial directory (optionally a specific step)."""
         trial_dir = _validate_trial_path(job_name, trial_name)
@@ -2537,7 +2592,7 @@ def _register_job_endpoints(
                 detail=f"Trial '{trial_name}' not found in job '{job_name}'",
             )
 
-        root = _resolve_step_root(trial_dir, step)
+        root = _scoped_root(job_name, trial_name, trial_dir, step, seat)
         files: list[FileInfo] = []
 
         def scan_dir(dir_path: Path, relative_base: str = "") -> None:
@@ -2632,6 +2687,7 @@ def _register_job_endpoints(
         trial_name: str,
         file_path: str,
         step: str | None = Query(default=None, description="Step name to scope to"),
+        seat: str | None = Query(default=None, description="Seat name to scope to"),
     ) -> PlainTextResponse | FileResponse:
         """Get content of a file in a trial directory.
 
@@ -2645,7 +2701,7 @@ def _register_job_endpoints(
                 detail=f"Trial '{trial_name}' not found in job '{job_name}'",
             )
 
-        root = _resolve_step_root(trial_dir, step)
+        root = _scoped_root(job_name, trial_name, trial_dir, step, seat)
 
         # Resolve the path and ensure it's within the trial directory (prevent traversal)
         try:
@@ -2707,6 +2763,7 @@ def _register_job_endpoints(
         job_name: str,
         trial_name: str,
         step: str | None = Query(default=None, description="Step name to scope to"),
+        seat: str | None = Query(default=None, description="Seat name to scope to"),
     ) -> dict[str, Any]:
         """Get artifacts collected from the trial sandbox."""
         trial_dir = _validate_trial_path(job_name, trial_name)
@@ -2716,7 +2773,8 @@ def _register_job_endpoints(
                 detail=f"Trial '{trial_name}' not found in job '{job_name}'",
             )
 
-        artifacts_dir = _resolve_step_root(trial_dir, step) / "artifacts"
+        root = _scoped_root(job_name, trial_name, trial_dir, step, seat)
+        artifacts_dir = root / "artifacts"
         if not artifacts_dir.exists():
             return {"files": [], "manifest": None}
 
@@ -2762,6 +2820,7 @@ def _register_job_endpoints(
         job_name: str,
         trial_name: str,
         step: str | None = Query(default=None, description="Step name to scope to"),
+        seat: str | None = Query(default=None, description="Seat name to scope to"),
     ) -> dict[str, Any]:
         """Get agent log files (oracle.txt, setup/stdout.txt, command-*/stdout.txt)."""
         trial_dir = _validate_trial_path(job_name, trial_name)
@@ -2771,7 +2830,7 @@ def _register_job_endpoints(
                 detail=f"Trial '{trial_name}' not found in job '{job_name}'",
             )
 
-        root = _resolve_step_root(trial_dir, step)
+        root = _scoped_root(job_name, trial_name, trial_dir, step, seat)
         agent_dir = root / "agent"
         logs: dict[str, Any] = {
             "oracle": None,

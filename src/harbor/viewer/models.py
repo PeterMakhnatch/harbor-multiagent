@@ -1,7 +1,7 @@
 """API response models for the viewer."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 from harbor.server.models import (
     JobSummary as ServerJobSummary,
@@ -136,6 +136,31 @@ class TrialSummary(BaseModel):
     cached_input_tokens: int | None = None
     output_tokens: int | None = None
     cost_usd: float | None = None
+
+
+SeatStatus = Literal["pending", "running", "completed", "error"]
+
+
+class SeatSummary(BaseModel):
+    """Summary of one seat of a multi-agent trial."""
+
+    name: str
+    under_test: bool | None = None  # None until the trial records its seats
+    agent_name: str | None = None
+    reasoning_effort: str | None = None
+    model_provider: str | None = None
+    model_name: str | None = None
+    status: SeatStatus
+    error_type: str | None = None
+    n_files: int = 0
+    has_trajectory: bool = False
+    has_logs: bool = False
+
+
+class TrialSeatsResponse(BaseModel):
+    """Seats of a trial in participant order; empty for single-agent trials."""
+
+    seats: list[SeatSummary]
 
 
 class ModelPricing(BaseModel):

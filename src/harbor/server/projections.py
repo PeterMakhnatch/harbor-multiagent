@@ -5,10 +5,11 @@ Observed agent versions and model providers become available at result checkpoin
 Missing measurements stay null; cached input is already included in input totals.
 """
 
+from collections.abc import Iterable
 from typing import Any
 
 from harbor.models.job.lock import TrialLock
-from harbor.models.trial.config import TrialConfig
+from harbor.models.trial.config import AgentConfig, TrialConfig
 from harbor.models.trial.result import TrialResult
 from harbor.server.models import RolloutPhase
 
@@ -16,7 +17,7 @@ from harbor.server.models import RolloutPhase
 def current_phase(result: TrialResult | None) -> RolloutPhase | None:
     if result is None:
         return None
-    targets = [result, *(result.step_results or [])]
+    targets = [result, *(result.step_results or []), *(result.seat_results or [])]
     for target in reversed(targets):
         for name in ("verifier", "agent_execution", "agent_setup", "environment_setup"):
             timing = getattr(target, name, None)
@@ -29,14 +30,32 @@ def current_phase(result: TrialResult | None) -> RolloutPhase | None:
     return None
 
 
+def primary_agent_config(
+    config: TrialConfig, under_test: Iterable[str] = ()
+) -> AgentConfig:
+    """Participant of the first seat under test, else the first one, else ``agent``."""
+    participants = config.participants
+    return next(
+        (p for seat in under_test for p in participants if p.seat == seat),
+        participants[0] if participants else config.agent,
+    )
+
+
+def result_agent_config(result: TrialResult) -> AgentConfig:
+    return primary_agent_config(
+        result.config, (s.seat for s in result.seat_results or [] if s.under_test)
+    )
+
+
 def input_projection(config: TrialConfig, lock: TrialLock) -> dict[str, Any]:
-    effort = config.agent.kwargs.get("reasoning_effort")
+    agent = primary_agent_config(config)
+    effort = agent.kwargs.get("reasoning_effort")
     return {
         "task_name": lock.task.name,
         "task_digest": lock.task.digest,
         "task_source": lock.task.source,
-        "agent_name": config.agent.name or config.agent.import_path,
-        "model_name": config.agent.model_name,
+        "agent_name": agent.name or agent.import_path,
+        "model_name": agent.model_name,
         "reasoning_effort": effort if isinstance(effort, str) else None,
         "environment_type": config.environment.type or config.environment.import_path,
     }
@@ -46,12 +65,13 @@ def result_projection(result: TrialResult) -> dict[str, Any]:
     errors = result.recorded_exceptions()
     n_input, n_cached, n_output, cost = result.compute_token_cost_totals()
     model = result.agent_info.model_info
+    agent = result_agent_config(result)
+    effort = agent.kwargs.get("reasoning_effort")
     return {
-        "agent_name": result.config.agent.name
-        or result.config.agent.import_path
-        or result.agent_info.name,
+        "agent_name": agent.name or agent.import_path or result.agent_info.name,
         "agent_version": result.agent_info.version or None,
-        "model_name": result.config.agent.model_name or (model.name if model else None),
+        "model_name": agent.model_name or (model.name if model else None),
+        "reasoning_effort": effort if isinstance(effort, str) else None,
         "model_provider": model.provider if model else None,
         "phase": current_phase(result),
         "error_type": errors[0].exception_type if errors else None,

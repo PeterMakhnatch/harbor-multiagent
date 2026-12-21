@@ -29,9 +29,11 @@ from harbor.server.models import (
 )
 from harbor.viewer.models import (
     PaginatedResponse,
+    TrialSeatsResponse,
     projected_trial,
     job_summary_from_server,
 )
+from harbor.viewer.trial_utils import build_seat_summaries
 from harbor.viewer.sources.base import ViewerSource
 
 
@@ -110,12 +112,22 @@ class ViewerApiAdapter:
         return json.loads(text) if text else None
 
     @staticmethod
-    def prefix(step: str | None) -> str:
-        if step is None:
+    def prefix(
+        step: str | None = None,
+        seat: str | None = None,
+        rollout: RolloutDetail | None = None,
+    ) -> str:
+        if step is not None and seat is not None:
+            raise HTTPException(400, "Specify a step or a seat, not both")
+        kind, name = ("step", step) if seat is None else ("seat", seat)
+        if name is None:
             return ""
-        if not step or "/" in step or "\\" in step or step in {".", ".."}:
-            raise HTTPException(400, "Invalid step")
-        return f"steps/{step}/"
+        if not name or "/" in name or "\\" in name or name in {".", ".."}:
+            raise HTTPException(400, f"Invalid {kind}")
+        if seat is not None and rollout is not None:
+            if seat not in {p.seat for p in rollout.lock.participants}:
+                raise HTTPException(404, f"Seat '{seat}' not found")
+        return f"{kind}s/{name}/"
 
 
 def register_api_adapter(app: FastAPI, source: ViewerSource):
@@ -372,6 +384,7 @@ def register_api_adapter(app: FastAPI, source: ViewerSource):
                 "source": r.task.source,
                 "config": {
                     "agent": r.lock.agent,
+                    "participants": r.lock.participants,
                     "environment": r.lock.environment,
                     "user_agent": r.lock.user_agent,
                 },
@@ -392,6 +405,7 @@ def register_api_adapter(app: FastAPI, source: ViewerSource):
                 "agent_execution": None,
                 "verifier": None,
                 "step_results": None,
+                "seat_results": None,
             }
         )
         return {
@@ -403,11 +417,21 @@ def register_api_adapter(app: FastAPI, source: ViewerSource):
             "finished_at": r.finished_at,
         }
 
+    @app.get("/api/jobs/{job_id}/trials/{rollout_id}/seats")
+    async def seats(job_id: UUID, rollout_id: UUID) -> TrialSeatsResponse:
+        r = await adapter.rollout(job_id, rollout_id)
+        seat_results = r.result.seat_results if r.result else None
+        return TrialSeatsResponse(
+            seats=build_seat_summaries(r.lock.participants, seat_results, r.artifacts)
+        )
+
     @app.get("/api/jobs/{job_id}/trials/{rollout_id}/trajectory")
-    async def trajectory(job_id: UUID, rollout_id: UUID, step: str | None = None):
+    async def trajectory(
+        job_id: UUID, rollout_id: UUID, step: str | None = None, seat: str | None = None
+    ):
+        r = await adapter.rollout(job_id, rollout_id)
         return await adapter.object(
-            await adapter.rollout(job_id, rollout_id),
-            adapter.prefix(step) + "agent/trajectory.json",
+            r, adapter.prefix(step, seat, r) + "agent/trajectory.json"
         )
 
     @app.get("/api/jobs/{job_id}/trials/{rollout_id}/verifier-output")
@@ -425,9 +449,11 @@ def register_api_adapter(app: FastAPI, source: ViewerSource):
         return artifacts.verifier_output(contents)
 
     @app.get("/api/jobs/{job_id}/trials/{rollout_id}/files")
-    async def files(job_id: UUID, rollout_id: UUID, step: str | None = None):
+    async def files(
+        job_id: UUID, rollout_id: UUID, step: str | None = None, seat: str | None = None
+    ):
         r = await adapter.rollout(job_id, rollout_id)
-        return artifacts.file_listing(r.artifacts, adapter.prefix(step))
+        return artifacts.file_listing(r.artifacts, adapter.prefix(step, seat, r))
 
     @app.api_route(
         "/api/jobs/{job_id}/trials/{rollout_id}/files/{path:path}",
@@ -439,9 +465,10 @@ def register_api_adapter(app: FastAPI, source: ViewerSource):
         path: str,
         request: Request,
         step: str | None = None,
+        seat: str | None = None,
     ):
         r = await adapter.rollout(job_id, rollout_id)
-        prefix = adapter.prefix(step)
+        prefix = adapter.prefix(step, seat, r)
         if path in {"config.json", "lock.json"} and not prefix:
             if path == "lock.json":
                 return Response(r.lock.model_dump_json(), media_type="application/json")
@@ -486,10 +513,10 @@ def register_api_adapter(app: FastAPI, source: ViewerSource):
 
     @app.get("/api/jobs/{job_id}/trials/{rollout_id}/artifacts")
     async def collected_artifacts(
-        job_id: UUID, rollout_id: UUID, step: str | None = None
+        job_id: UUID, rollout_id: UUID, step: str | None = None, seat: str | None = None
     ):
         r = await adapter.rollout(job_id, rollout_id)
-        prefix = adapter.prefix(step) + "artifacts/"
+        prefix = adapter.prefix(step, seat, r) + "artifacts/"
         return {
             "files": [
                 entry
@@ -500,9 +527,11 @@ def register_api_adapter(app: FastAPI, source: ViewerSource):
         }
 
     @app.get("/api/jobs/{job_id}/trials/{rollout_id}/agent-logs")
-    async def logs(job_id: UUID, rollout_id: UUID, step: str | None = None):
+    async def logs(
+        job_id: UUID, rollout_id: UUID, step: str | None = None, seat: str | None = None
+    ):
         r = await adapter.rollout(job_id, rollout_id)
-        prefix = adapter.prefix(step) + "agent/"
+        prefix = adapter.prefix(step, seat, r) + "agent/"
         commands = []
         for path in sorted(r.artifacts):
             relative = path.removeprefix(prefix)
