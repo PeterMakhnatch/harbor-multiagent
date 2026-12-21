@@ -1,14 +1,13 @@
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Annotated
+from unicodedata import category
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
-from harbor.cli.utils import (
-    DATASET_RESOLUTION_ERRORS,
-    abort_dataset_resolution,
-    run_async,
-)
+from harbor.cli.utils import DATASET_RESOLUTION_ERRORS, run_async
 
 console = Console()
 
@@ -16,11 +15,63 @@ console = Console()
 def _contains_only_task_version_not_found(exc: BaseException) -> bool:
     from harbor.registry.errors import TaskVersionNotFoundError
 
-    if isinstance(exc, BaseExceptionGroup):
-        return bool(exc.exceptions) and all(
-            _contains_only_task_version_not_found(child) for child in exc.exceptions
+    pending = [exc]
+    while pending:
+        child = pending.pop()
+        if isinstance(child, BaseExceptionGroup):
+            pending.extend(child.exceptions)
+        elif not isinstance(child, TaskVersionNotFoundError):
+            return False
+    return True
+
+
+def _validate_token(value: str | None, label: str) -> None:
+    if value is not None and (
+        not value or any(char.isspace() or category(char) == "Cc" for char in value)
+    ):
+        console.print(
+            f"[red]Error: {label} must be non-empty and contain no whitespace "
+            "or control characters.[/red]"
         )
-    return isinstance(exc, TaskVersionNotFoundError)
+        raise typer.Exit(1)
+
+
+def _validate_output_dir(output_dir: Path | None) -> None:
+    if output_dir is None:
+        return
+    try:
+        try:
+            if S_ISDIR(output_dir.stat().st_mode):
+                return
+        except FileNotFoundError:
+            if not output_dir.is_symlink():
+                return
+    except (OSError, ValueError):
+        pass
+    console.print("[red]Error: --output-dir must be a directory.[/red]")
+    raise typer.Exit(1)
+
+
+def _validate_download_inputs(
+    name: str,
+    ref: str | None,
+    output_dir: Path | None,
+    registry_url: str | None = None,
+    repo: str | None = None,
+) -> None:
+    _validate_token(name, "Name")
+    if (
+        name.startswith("/")
+        or name.endswith("/")
+        or "//" in name
+        or (repo is None and name.count("/") > 1)
+    ):
+        console.print("[red]Error: Name must be in 'name' or 'org/name' format.[/red]")
+        raise typer.Exit(1)
+    _validate_token(ref, "Ref")
+    _validate_token(registry_url, "--registry-url")
+    _validate_token(repo, "--repo")
+    _validate_output_dir(output_dir)
 
 
 def _resolve_export_mode(export: bool, cache: bool) -> bool | None:
@@ -46,6 +97,7 @@ async def _download_task(
     export: bool = False,
 ) -> None:
     """Download a single task by package reference."""
+    _validate_download_inputs(name, ref, output_dir)
     from harbor.registry.errors import TaskVersionNotFoundError
     from harbor.models.task.id import PackageTaskId
     from harbor.tasks.client import TaskClient
@@ -58,7 +110,8 @@ async def _download_task(
         ref=ref,
     )
 
-    console.print(f"[cyan]Downloading task: {name}@{ref}[/cyan]")
+    display_ref = escape(f"{name}@{ref}")
+    console.print(f"[cyan]Downloading task: {display_ref}[/cyan]")
 
     task_client = TaskClient()
     try:
@@ -75,7 +128,7 @@ async def _download_task(
         ):
             raise
         console.print(
-            f"[red]Error: Task '{name}@{ref}' was not found or you do not "
+            f"[red]Error: Task '{display_ref}' was not found or you do not "
             "have access.[/red]"
         )
         raise typer.Exit(1) from None
@@ -96,6 +149,7 @@ async def _download_dataset(
     repo: str | None = None,
 ) -> None:
     """Download a dataset (registry, package, or git repo)."""
+    _validate_download_inputs(name, version, output_dir, registry_url, repo)
     from rich.live import Live
     from rich.progress import (
         BarColumn,
@@ -110,6 +164,14 @@ async def _download_dataset(
     from harbor.registry.client.base import BaseRegistryClient
     from harbor.tasks.client import TaskDownloadResult, TaskIdType
 
+    # In export mode, create a dataset-name wrapper directory (like git clone).
+    # Resolve export=None here so we know the effective mode.
+    effective_export = export if export is not None else True
+    if effective_export and output_dir is not None:
+        dataset_name = name.split("/")[-1]
+        output_dir = output_dir / dataset_name
+        _validate_output_dir(output_dir)
+
     client: BaseRegistryClient
 
     if repo is not None:
@@ -121,7 +183,7 @@ async def _download_dataset(
             )
             raise typer.Exit(1)
 
-        console.print(f"[blue]Using git repo registry: {repo}[/blue]")
+        console.print(f"[blue]Using git repo registry: {escape(repo)}[/blue]")
         client = RegistryClientFactory.create(repo=repo, registry_path=registry_path)
         dataset_ref = f"{name}@{version}" if version else name
     elif "/" in name:
@@ -139,23 +201,19 @@ async def _download_dataset(
             raise typer.Exit(1)
 
         if registry_path is not None:
-            console.print(f"[blue]Using local registry: {registry_path}[/blue]")
+            console.print(
+                f"[blue]Using local registry: {escape(str(registry_path))}[/blue]"
+            )
         elif registry_url is not None:
-            console.print(f"[blue]Using remote registry: {registry_url}[/blue]")
+            console.print(f"[blue]Using remote registry: {escape(registry_url)}[/blue]")
 
         client = RegistryClientFactory.create(
             registry_url=registry_url, registry_path=registry_path
         )
         dataset_ref = f"{name}@{version}" if version else name
 
-    console.print(f"[cyan]Downloading dataset: {name}@{version or 'latest'}[/cyan]")
-
-    # In export mode, create a dataset-name wrapper directory (like git clone).
-    # Resolve export=None here so we know the effective mode.
-    effective_export = export if export is not None else True
-    if effective_export and output_dir is not None:
-        dataset_name = name.split("/")[-1]
-        output_dir = output_dir / dataset_name
+    display_ref = escape(f"{name}@{version or 'latest'}")
+    console.print(f"[cyan]Downloading dataset: {display_ref}[/cyan]")
 
     progress = Progress(
         SpinnerColumn(),
@@ -184,10 +242,14 @@ async def _download_dataset(
                 on_total_known=on_total_known,
             )
     except DATASET_RESOLUTION_ERRORS as exc:
-        abort_dataset_resolution(console, exc, "No files were downloaded.")
+        console.print(
+            f"[red]Error: {escape(str(exc))}. No files were downloaded.[/red]"
+        )
+        raise typer.Exit(1) from None
     except (KeyError, ValueError):
         console.print(
-            f"[red]Error: Dataset '{name}' (version: '{version}') not found[/red]"
+            f"[red]Error: Dataset '{escape(name)}' (version: "
+            f"'{escape(str(version))}') not found[/red]"
         )
         raise typer.Exit(1)
 
@@ -296,14 +358,16 @@ def download_command(
         bare_name = name
         ref = None
 
+    _validate_download_inputs(bare_name, ref, output_dir, registry_url, repo)
+    if repo is not None and "/" in bare_name:
+        console.print(
+            "[red]Error: dataset name with --repo must be a bare name (no '/')[/red]"
+        )
+        raise typer.Exit(1)
+
     # Keep storage authentication and downloads on the same event loop.
     async def _dispatch() -> None:
-        if repo is not None:
-            if "/" in bare_name:
-                console.print(
-                    "[red]Error: dataset name with --repo must be a bare name (no '/')[/red]"
-                )
-                raise typer.Exit(1)
+        if repo is not None or "/" not in bare_name:
             await _download_dataset(
                 name=bare_name,
                 version=ref,
@@ -313,19 +377,6 @@ def download_command(
                 registry_path=registry_path,
                 export=export_mode,
                 repo=repo,
-            )
-            return
-
-        if "/" not in bare_name:
-            # No org prefix → registry dataset
-            await _download_dataset(
-                name=bare_name,
-                version=ref,
-                overwrite=overwrite,
-                output_dir=output_dir,
-                registry_url=registry_url,
-                registry_path=registry_path,
-                export=export_mode,
             )
             return
 
@@ -347,7 +398,7 @@ def download_command(
 
         if pkg_type is None:
             console.print(
-                f"[red]Error: Package '{bare_name}' was not found or you do not "
+                f"[red]Error: Package '{escape(bare_name)}' was not found or you do not "
                 "have access.[/red]"
             )
             raise typer.Exit(1)
@@ -372,7 +423,8 @@ def download_command(
             )
         else:
             console.print(
-                f"[red]Error: Unknown package type '{pkg_type}' for '{bare_name}'[/red]"
+                f"[red]Error: Unknown package type '{escape(str(pkg_type))}' "
+                f"for '{escape(bare_name)}'[/red]"
             )
             raise typer.Exit(1)
 

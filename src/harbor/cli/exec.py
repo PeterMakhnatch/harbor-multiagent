@@ -1,16 +1,21 @@
 import glob
+import io
 import json
+import os
 import posixpath
 import re
+import stat
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, override
 from uuid import uuid4
 
+import click
 import typer
-from pydantic import ValidationError
 from rich.console import Console
+from rich.markup import escape
+from typer.models import TyperPath
 
 from harbor.cli.job_plugins import PluginConfig, plugin_configs_from_cli
 from harbor.cli.jobs import print_job_results_tables
@@ -51,6 +56,8 @@ EXEC_COMMAND_HELP = (
     "to override them, or --disable-verification to skip existence-only checks."
 )
 EXPERIMENTAL_WARNING = "`harbor exec` is experimental; flags and behavior may change."
+MAX_CONFIG_FILE_BYTES = 4 * 1024 * 1024
+ASCII_CONTROLS = re.compile(r"[\x00-\x1f\x7f]")
 
 KNOWN_EXTS = (
     "md|txt|pdf|png|jpg|jpeg|gif|svg|csv|json|jsonl|xml|yaml|yml|toml|"
@@ -82,6 +89,53 @@ FILE_MENTION_PATTERN = re.compile(
 )
 
 
+class _ExecPath(TyperPath):
+    @override
+    def convert(
+        self,
+        value: str | os.PathLike[str],
+        param: click.Parameter | None,
+        ctx: click.Context | None,
+    ) -> str | bytes | os.PathLike[str]:
+        if ASCII_CONTROLS.search(os.fsdecode(value)):
+            self.fail("Path must not contain ASCII control characters.", param, ctx)
+        return super().convert(value, param, ctx)
+
+
+def _validate_cli_values(parameters: dict[str, object]) -> None:
+    for name, value in parameters.items():
+        values = value if isinstance(value, (list, tuple)) else (value,)
+        for item in values:
+            if isinstance(item, (str, Path)) and ASCII_CONTROLS.search(str(item)):
+                label = name.replace("_", " ")
+                raise ValueError(f"{label} must not contain ASCII control characters.")
+
+
+def _open_nonblocking(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
+def _read_regular_text(path: Path) -> str:
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError(f"Expected a regular file: {path}")
+        with open(path, "rb", opener=_open_nonblocking) as file:
+            metadata = os.fstat(file.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
+                raise ValueError(f"Expected a regular file: {path}")
+            if metadata.st_size > MAX_CONFIG_FILE_BYTES:
+                raise ValueError(f"File exceeds 4 MiB limit: {path}")
+            data = file.read(MAX_CONFIG_FILE_BYTES + 1)
+            if len(data) > MAX_CONFIG_FILE_BYTES:
+                raise ValueError(f"File exceeds 4 MiB limit: {path}")
+    except (FileNotFoundError, NotADirectoryError):
+        raise
+    except OSError as exc:
+        raise ValueError(f"Could not read {path}: {exc.strerror}") from exc
+    with io.TextIOWrapper(io.BytesIO(data)) as text:
+        return text.read()
+
+
 def _printed_exec_config(config: ExecConfig) -> dict[str, Any]:
     """Record defaults without replacing inherited task-template settings."""
     from harbor.compile.environment import resolve_environment
@@ -95,11 +149,14 @@ def _printed_exec_config(config: ExecConfig) -> dict[str, Any]:
         return data
     template = compile_config.task_template
     path = template.expanduser() / "task.toml" if template is not None else None
-    definition = (
-        TaskDefinitionConfig.model_validate_toml(path.read_text())
-        if path is not None and path.exists()
-        else None
-    )
+    definition = None
+    if path is not None:
+        try:
+            text = _read_regular_text(path)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        else:
+            definition = TaskDefinitionConfig.model_validate_toml(text)
     for index, environment in enumerate(compile_config.environments):
         resolved = resolve_environment(
             environment, definition.environment if definition is not None else None
@@ -120,6 +177,7 @@ def exec_command(
         typer.Option(
             "-c",
             "--config",
+            click_type=_ExecPath(),
             help="ExecConfig YAML, JSON, or TOML path. Cannot be combined with flags mode.",
             rich_help_panel="Config",
             show_default=False,
@@ -176,6 +234,7 @@ def exec_command(
         Path | None,
         typer.Option(
             "--instruction-path",
+            click_type=_ExecPath(),
             help="Markdown or text path containing the task instruction.",
             rich_help_panel="Task Compilation",
             show_default=False,
@@ -185,6 +244,7 @@ def exec_command(
         Path | None,
         typer.Option(
             "--task-template",
+            click_type=_ExecPath(),
             help="Optional Harbor task template directory.",
             rich_help_panel="Task Compilation",
             show_default=False,
@@ -249,6 +309,7 @@ def exec_command(
         Path | None,
         typer.Option(
             "--tasks-dir",
+            click_type=_ExecPath(),
             help=(
                 "Directory to save compiled tasks after task compilation. "
                 "If omitted, compiled tasks are ephemeral and cleaned up after "
@@ -293,6 +354,7 @@ def exec_command(
         Path | None,
         typer.Option(
             "--jobs-dir",
+            click_type=_ExecPath(),
             help="Directory to store map and reduce job results. Defaults to jobs.",
             rich_help_panel="Jobs",
             show_default=False,
@@ -395,6 +457,7 @@ def exec_command(
         Path | None,
         typer.Option(
             "--reduce-instruction-path",
+            click_type=_ExecPath(),
             help="Markdown or text path containing the reducer instruction.",
             rich_help_panel="Reduce Task",
             show_default=False,
@@ -404,6 +467,7 @@ def exec_command(
         Path | None,
         typer.Option(
             "--reduce-task-template",
+            click_type=_ExecPath(),
             help="Optional Harbor task template directory for the reducer.",
             rich_help_panel="Reduce Task",
             show_default=False,
@@ -550,6 +614,7 @@ def exec_command(
     """
 
     try:
+        _validate_cli_values(locals())
         plugin_configs = plugin_configs_from_cli(job_plugin, plugin_kwargs)
         if config_path is not None:
             _reject_config_flag_mix(
@@ -649,20 +714,14 @@ def exec_command(
             cleanup_task_output_dir=config_path is None and tasks_dir is None,
             plugin_configs=plugin_configs,
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
-    except ValidationError as exc:
-        messages = [
-            error["msg"] for error in exc.errors(include_url=False, include_input=False)
-        ]
-        console.print(f"[red]Error:[/red] Invalid exec config: {'; '.join(messages)}")
+    except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
 
 
 def _load_config(path: Path) -> ExecConfig:
     suffix = path.suffix.lower()
-    text = path.read_text()
+    text = _read_regular_text(path)
     if suffix in {".yaml", ".yml"}:
         return ExecConfig.model_validate_yaml(text)
     if suffix == ".json":
@@ -1308,12 +1367,15 @@ def _render_result(
     elif task_output_is_temporary:
         console.print("Compiled tasks used a temporary directory.")
     else:
-        console.print(f"Map tasks written to {result.map.task_dirs[0].parent}")
-    console.print(f"Map job written to {result.map.job_dir}")
+        console.print(
+            f"Map tasks written to {escape(str(result.map.task_dirs[0].parent))}"
+        )
+    console.print(f"Map job written to {escape(str(result.map.job_dir))}")
 
     if result.reduce is None:
         console.print(
-            f"Inspect results by running `harbor view {result.map.job_dir.parent}`"
+            "Inspect results by running `harbor view "
+            f"{escape(str(result.map.job_dir.parent))}`"
         )
         console.print()
         return
@@ -1321,10 +1383,13 @@ def _render_result(
     console.print("[bold]Reduce Results[/bold]")
     print_job_results_tables(result.reduce.job_result)
     if not task_output_is_temporary:
-        console.print(f"Reduce task written to {result.reduce.task_dirs[0]}")
-    console.print(f"Reduce job written to {result.reduce.job_dir}")
+        console.print(
+            f"Reduce task written to {escape(str(result.reduce.task_dirs[0]))}"
+        )
+    console.print(f"Reduce job written to {escape(str(result.reduce.job_dir))}")
     console.print(
-        f"Inspect results by running `harbor view {result.reduce.job_dir.parent}`"
+        "Inspect results by running `harbor view "
+        f"{escape(str(result.reduce.job_dir.parent))}`"
     )
     console.print()
 
