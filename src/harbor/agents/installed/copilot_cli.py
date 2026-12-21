@@ -1,13 +1,17 @@
 """GitHub Copilot CLI agent implementation for Harbor."""
 
 import json
+import math
+import os
 import re
 import shlex
+import stat
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, override
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import (
@@ -44,19 +48,28 @@ from harbor.models.trajectories import (
 _USD_PER_NANO_AIU = 0.01 / 1_000_000_000
 _UNPRICED_AI_CREDITS_STATUSES = frozenset({"partial", "unavailable"})
 
+_TokenCount = Annotated[StrictInt, Field(ge=0)]
+_UsageAmount = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)]
+
+
+def _stream_token_count(value: object) -> int | None:
+    if value is None:
+        return 0
+    return value if type(value) is int and value >= 0 else None
+
 
 class _CopilotTokenUsage(BaseModel):
     # Copilot's input tokens include cache reads and writes.
-    input_tokens: int = Field(default=0, alias="inputTokens")
-    output_tokens: int = Field(default=0, alias="outputTokens")
-    cache_read_tokens: int = Field(default=0, alias="cacheReadTokens")
-    cache_write_tokens: int = Field(default=0, alias="cacheWriteTokens")
-    reasoning_tokens: int = Field(default=0, alias="reasoningTokens")
+    input_tokens: _TokenCount = Field(default=0, alias="inputTokens")
+    output_tokens: _TokenCount = Field(default=0, alias="outputTokens")
+    cache_read_tokens: _TokenCount = Field(default=0, alias="cacheReadTokens")
+    cache_write_tokens: _TokenCount = Field(default=0, alias="cacheWriteTokens")
+    reasoning_tokens: _TokenCount = Field(default=0, alias="reasoningTokens")
 
 
 class _CopilotModelMetrics(BaseModel):
     usage: _CopilotTokenUsage = Field(default_factory=_CopilotTokenUsage)
-    total_nano_aiu: float | None = Field(default=None, alias="totalNanoAiu")
+    total_nano_aiu: _UsageAmount | None = Field(default=None, alias="totalNanoAiu")
     ai_credits_status: str | None = Field(default=None, alias="aiCreditsStatus")
 
     @property
@@ -73,7 +86,7 @@ class _CopilotUsageSnapshot(BaseModel):
     """Session-cumulative usage written by Copilot CLI ``--usage-output-file``."""
 
     session_start_time: str | None = Field(default=None, alias="sessionStartTime")
-    premium_requests: float = Field(default=0.0, alias="totalPremiumRequestCost")
+    premium_requests: _UsageAmount = Field(default=0.0, alias="totalPremiumRequestCost")
     ai_credits_status: str | None = Field(default=None, alias="aiCreditsStatus")
     model_metrics: dict[str, _CopilotModelMetrics] = Field(
         default_factory=dict, alias="modelMetrics"
@@ -97,7 +110,7 @@ class _CopilotUsageSnapshot(BaseModel):
                 continue
             usage = metrics.usage.model_copy(
                 update={
-                    name: value - getattr(prior.usage, name)
+                    name: max(0, value - getattr(prior.usage, name))
                     for name, value in metrics.usage
                 }
             )
@@ -105,6 +118,7 @@ class _CopilotUsageSnapshot(BaseModel):
                 metrics.total_nano_aiu - prior.total_nano_aiu
                 if metrics.total_nano_aiu is not None
                 and prior.total_nano_aiu is not None
+                and metrics.total_nano_aiu >= prior.total_nano_aiu
                 else None
             )
             model_metrics[model] = metrics.model_copy(
@@ -112,7 +126,9 @@ class _CopilotUsageSnapshot(BaseModel):
             )
         return self.model_copy(
             update={
-                "premium_requests": self.premium_requests - baseline.premium_requests,
+                "premium_requests": max(
+                    0.0, self.premium_requests - baseline.premium_requests
+                ),
                 "model_metrics": model_metrics,
             }
         )
@@ -130,7 +146,7 @@ class _CopilotUsageSnapshot(BaseModel):
             if model_cost_usd is None:
                 return None
             cost_usd += model_cost_usd
-        return cost_usd
+        return cost_usd if math.isfinite(cost_usd) else None
 
     def model_usage(self) -> dict[str, ModelUsage]:
         return {
@@ -144,16 +160,15 @@ class _CopilotUsageSnapshot(BaseModel):
         }
 
     def metadata(self) -> dict[str, Any]:
-        cost_usd = self.cost_usd
+        nano_aiu = None
+        if self.cost_usd is not None:
+            total = sum(m.total_nano_aiu or 0.0 for m in self.model_metrics.values())
+            nano_aiu = total if math.isfinite(total) else None
         return {
             "source": "usage-output-file",
             "premium_requests": self.premium_requests,
             "ai_credits_status": self.ai_credits_status,
-            "nano_aiu": (
-                sum(m.total_nano_aiu or 0.0 for m in self.model_metrics.values())
-                if cost_usd is not None
-                else None
-            ),
+            "nano_aiu": nano_aiu,
             "cache_write_tokens": self.total("cache_write_tokens"),
             "reasoning_tokens": self.total("reasoning_tokens"),
         }
@@ -431,11 +446,37 @@ class CopilotCli(BaseInstalledAgent):
             f"~/.copilot/skills/ 2>/dev/null || true"
         )
 
+    def _read_log(self, path: Path) -> str:
+        root = self.logs_dir.resolve()
+        target = path.resolve(strict=True)
+        relative = target.relative_to(root)
+        if not target.is_file():
+            raise ValueError(f"Not a regular log file: {path}")
+        if os.name == "nt":
+            return target.read_text(encoding="utf-8", errors="replace")
+
+        # Pin the resolved directories so a concurrent replacement cannot
+        # redirect the read. O_NONBLOCK also lets us reject a substituted FIFO.
+        with ExitStack() as stack:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            parent = os.open(root, flags)
+            stack.callback(os.close, parent)
+            for part in relative.parts[:-1]:
+                parent = os.open(part, flags, dir_fd=parent)
+                stack.callback(os.close, parent)
+            file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(relative.name, file_flags, dir_fd=parent)
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"Not a regular log file: {path}")
+            with open(fd, encoding="utf-8", errors="replace", closefd=False) as log:
+                return log.read()
+
     def _read_copilot_cli_jsonl(self, jsonl_path: Path) -> list[dict[str, Any]]:
         """Read and parse the Copilot CLI JSONL output file."""
         try:
-            text = jsonl_path.read_text(encoding="utf-8")
-        except OSError as ex:
+            text = self._read_log(jsonl_path)
+        except (OSError, RuntimeError, ValueError) as ex:
             self.logger.debug(
                 "Error reading Copilot CLI trajectory file %s: %s",
                 jsonl_path,
@@ -604,8 +645,10 @@ class CopilotCli(BaseInstalledAgent):
 
             # --- usage ---
             elif event_type == "usage":
-                input_tokens = event.get("input_tokens", 0)
-                output_tokens = event.get("output_tokens", 0)
+                input_tokens = _stream_token_count(event.get("input_tokens"))
+                output_tokens = _stream_token_count(event.get("output_tokens"))
+                if input_tokens is None or output_tokens is None:
+                    raise ValueError("Usage token counts must be non-negative integers")
 
                 total_input_tokens += input_tokens
                 total_output_tokens += output_tokens
@@ -635,7 +678,7 @@ class CopilotCli(BaseInstalledAgent):
                     for request in data.get("toolRequests") or []
                 ]
 
-                output_tokens = data.get("outputTokens") or 0
+                output_tokens = _stream_token_count(data.get("outputTokens")) or 0
                 total_output_tokens += output_tokens
 
                 # Copilot reports the model's readable reasoning summary on each
@@ -1026,18 +1069,18 @@ class CopilotCli(BaseInstalledAgent):
         After running the agent, parse the Copilot CLI JSONL output and usage
         file, then populate the context with token counts and cost.
         """
+        atif_path = self.logs_dir / "trajectory.json"
+        with suppress(OSError):
+            atif_path.unlink(missing_ok=True)
+
         jsonl_path = self.logs_dir / self._TRAJECTORY_FILENAME
-        trajectory: Trajectory | None = None
-        if jsonl_path.exists():
-            try:
-                trajectory = self._convert_jsonl_to_trajectory(jsonl_path)
-            except Exception as e:
-                self.logger.debug(
-                    "Error converting Copilot CLI trajectory from file %s: %s",
-                    jsonl_path,
-                    e,
-                    exc_info=True,
-                )
+        try:
+            trajectory = self._convert_jsonl_to_trajectory(jsonl_path)
+        except Exception:
+            self.logger.debug(
+                "Error converting Copilot CLI trajectory %s", jsonl_path, exc_info=True
+            )
+            trajectory = None
 
         if trajectory and trajectory.final_metrics:
             # Pass prompt tokens through as-is: None means "absent" (the
@@ -1056,16 +1099,11 @@ class CopilotCli(BaseInstalledAgent):
             self._apply_usage(context, trajectory, usage)
 
         if trajectory:
-            atif_path = self.logs_dir / "trajectory.json"
             try:
-                atif_path.write_text(
-                    json.dumps(
-                        trajectory.to_json_dict(),
-                        indent=2,
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
-                )
+                with atif_path.open("x", encoding="utf-8") as f:
+                    json.dump(
+                        trajectory.to_json_dict(), f, indent=2, ensure_ascii=False
+                    )
             except Exception as e:
                 self.logger.debug(
                     "Error writing ATIF trajectory to file %s: %s",
@@ -1080,29 +1118,21 @@ class CopilotCli(BaseInstalledAgent):
         The snapshot covers the whole session, so a resumed run subtracts the
         snapshot its previous run left behind.
         """
-        usage_path = self.logs_dir / self._USAGE_FILENAME
-        if not usage_path.exists():
-            return None
-        baseline_path = self.logs_dir / self._USAGE_BASELINE_FILENAME
-        try:
-            usage = _CopilotUsageSnapshot.model_validate_json(
-                usage_path.read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError) as e:
-            self.logger.warning("Could not read Copilot CLI usage file: %s", e)
-            return None
-        baseline = None
-        if baseline_path.exists():
+
+        def read_snapshot(filename: str) -> _CopilotUsageSnapshot | None:
             try:
-                baseline = _CopilotUsageSnapshot.model_validate_json(
-                    baseline_path.read_text(encoding="utf-8")
-                )
-            except (OSError, ValueError) as e:
-                # Without a usable baseline, report the full session snapshot.
-                self.logger.warning(
-                    "Could not read Copilot CLI usage baseline file: %s", e
-                )
-        return usage.since(baseline)
+                text = self._read_log(self.logs_dir / filename)
+                return _CopilotUsageSnapshot.model_validate_json(text)
+            except FileNotFoundError:
+                return None
+            except (OSError, RuntimeError, ValueError) as e:
+                self.logger.warning("Could not read Copilot CLI %s: %s", filename, e)
+                return None
+
+        usage = read_snapshot(self._USAGE_FILENAME)
+        if usage is None:
+            return None
+        return usage.since(read_snapshot(self._USAGE_BASELINE_FILENAME))
 
     @staticmethod
     def _apply_usage(
