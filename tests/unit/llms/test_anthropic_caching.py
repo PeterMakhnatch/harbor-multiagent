@@ -8,8 +8,10 @@ content blocks newest-first.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
+import pytest
 from litellm import Message
 
 from harbor.llms.utils import add_anthropic_caching
@@ -17,14 +19,18 @@ from harbor.llms.utils import add_anthropic_caching
 
 def _count_cache_blocks(messages: list[Any]) -> int:
     total = 0
-    for msg in messages:
-        content = msg["content"] if isinstance(msg, dict) else msg.content
-        if isinstance(content, list):
-            total += sum(
-                1
-                for item in content
-                if isinstance(item, dict) and "cache_control" in item
+    pending: list[Any] = [messages]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, Message) and not isinstance(current, dict):
+            pending.append(current.content)
+        elif isinstance(current, dict):
+            total += "cache_control" in current
+            pending.extend(
+                nested for key, nested in current.items() if key != "cache_control"
             )
+        elif isinstance(current, list):
+            pending.extend(current)
     return total
 
 
@@ -97,3 +103,110 @@ def test_total_never_exceeds_four_across_many_messages() -> None:
     messages = [_multimodal_user_message() for _ in range(10)]
     result = add_anthropic_caching(messages, "anthropic/claude-opus-4-1")
     assert _count_cache_blocks(result) == 4
+
+
+def test_existing_markers_consume_budget_and_are_preserved() -> None:
+    marker = {"type": "ephemeral", "ttl": "1h"}
+    messages = [
+        _multimodal_user_message(),
+        _multimodal_user_message(),
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "cached", "cache_control": marker}],
+        },
+    ]
+
+    result = add_anthropic_caching(messages, "anthropic/claude-opus-4-1")
+
+    assert _count_cache_blocks(result) == 4
+    assert _count_cache_blocks([result[0]]) == 1
+    assert _count_cache_blocks([result[1]]) == 2
+    assert result[2]["content"][0]["cache_control"] == marker
+
+
+def test_existing_markers_at_cap_prevent_new_markers() -> None:
+    messages = [
+        {
+            "role": "user",
+            "content": f"cached {index}",
+            "cache_control": {"type": "ephemeral"},
+        }
+        for index in range(4)
+    ]
+    messages.append({"role": "user", "content": "new"})
+
+    result = add_anthropic_caching(messages, "anthropic/claude-opus-4-1")
+
+    assert result == messages
+    assert result is not messages
+    assert _count_cache_blocks(result) == 4
+
+
+def test_excess_existing_markers_trim_oldest_without_mutating_input() -> None:
+    messages = [_multimodal_user_message() for _ in range(3)]
+    for item in messages[0]["content"]:
+        item["metadata"] = {"cache_control": {"type": "ephemeral"}}
+    for message in messages[1:]:
+        for item in message["content"]:
+            item["cache_control"] = {"type": "ephemeral"}
+    original = copy.deepcopy(messages)
+
+    result = add_anthropic_caching(messages, "anthropic/claude-opus-4-1")
+
+    assert _count_cache_blocks(result) == 4
+    assert _count_cache_blocks([result[0]]) == 0
+    assert _count_cache_blocks([result[1]]) == 2
+    assert _count_cache_blocks([result[2]]) == 2
+    assert messages == original
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    ["", None, 42, False, ["anthropic"]],
+    ids=["empty", "none", "integer", "boolean", "list"],
+)
+def test_invalid_model_names_are_no_ops(model_name: Any) -> None:
+    messages = [_multimodal_user_message()]
+    original = copy.deepcopy(messages)
+
+    result = add_anthropic_caching(messages, model_name)
+
+    assert result is messages
+    assert messages == original
+
+
+def test_nested_markers_on_dict_and_message_objects_consume_budget() -> None:
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "old",
+                    "metadata": {"cache_control": {"type": "ephemeral"}},
+                }
+            ],
+        },
+        Message.model_construct(
+            role="assistant",
+            content=[
+                {
+                    "type": "text",
+                    "text": "cached",
+                    "metadata": {"cache_control": {"type": "ephemeral"}},
+                }
+            ],
+        ),
+        _multimodal_user_message(),
+        _multimodal_user_message(),
+    ]
+    original = copy.deepcopy(messages)
+
+    result = add_anthropic_caching(messages, "anthropic/claude-opus-4-1")
+
+    assert _count_cache_blocks(result) == 4
+    assert _count_cache_blocks([result[0]]) == 1
+    assert _count_cache_blocks([result[1]]) == 1
+    assert _count_cache_blocks([result[2]]) == 0
+    assert _count_cache_blocks([result[3]]) == 2
+    assert messages == original

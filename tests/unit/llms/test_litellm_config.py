@@ -10,8 +10,12 @@ from harbor.agents.agent_auth_resolution import (
 )
 from harbor.llms.litellm_config import (
     configure_litellm_debug,
-    litellm_model_name,
     litellm_api_base,
+    litellm_credential_kwargs,
+    litellm_model_name,
+    require_litellm_credentials,
+    with_litellm_api_base,
+    with_litellm_credentials,
 )
 
 
@@ -172,3 +176,124 @@ def test_legacy_text_model_does_not_silently_ignore_messages_override(requested,
         litellm_model_name(
             requested, model_api_format="anthropic_messages", skip_model_parsing=skip
         )
+
+
+ASCII_CONTROLS = ["\x00", "\n", "\t", "\x1f", "\x7f"]
+
+
+def assert_control_rejected(deliver, field_name, value):
+    with pytest.raises(ValueError) as error:
+        deliver()
+    message = str(error.value)
+    assert field_name in message
+    assert value not in message
+    assert repr(value) not in message
+    assert "private-marker" not in message
+
+
+@pytest.mark.parametrize("control", ASCII_CONTROLS)
+@pytest.mark.parametrize(
+    "deliver",
+    [litellm_api_base, with_litellm_api_base, with_litellm_credentials],
+)
+@pytest.mark.parametrize("url_field", ["resolved_base_url", "user_supplied_base_url"])
+def test_execution_base_url_rejects_ascii_controls(deliver, control, url_field):
+    value = f"https://example.invalid/{control}private-marker"
+    connection = ResolvedModelConnection(
+        provider="openai",
+        base_url_source_name="OPENAI_BASE_URL",
+        **{url_field: value},
+    )
+    assert_control_rejected(lambda: deliver(connection), "OPENAI_BASE_URL", value)
+
+
+@pytest.mark.parametrize("control", ASCII_CONTROLS)
+@pytest.mark.parametrize("delivery", ["require", "kwargs", "env"])
+def test_api_key_rejects_ascii_controls_without_secret_disclosure(delivery, control):
+    value = f"api-key-{control}private-marker"
+    connection = ResolvedModelConnection(
+        provider="openai",
+        api_key=value,
+        api_key_source_name="PRIVATE_API_KEY",
+    )
+
+    def deliver():
+        if delivery == "require":
+            require_litellm_credentials(connection, "test-agent")
+        elif delivery == "kwargs":
+            litellm_credential_kwargs(connection)
+        else:
+            with_litellm_credentials(connection)
+
+    assert_control_rejected(deliver, "PRIVATE_API_KEY", value)
+
+
+@pytest.mark.parametrize("control", ASCII_CONTROLS)
+@pytest.mark.parametrize("source", ["explicit_env", "model_kwargs", "connection_env"])
+@pytest.mark.parametrize(
+    "parameter,env_name",
+    [
+        ("aws_access_key_id", "AWS_ACCESS_KEY_ID"),
+        ("aws_secret_access_key", "AWS_SECRET_ACCESS_KEY"),
+        ("aws_session_token", "AWS_SESSION_TOKEN"),
+        ("aws_region_name", "AWS_REGION_NAME"),
+        ("aws_profile_name", "AWS_PROFILE_NAME"),
+    ],
+)
+def test_selected_aws_value_rejects_ascii_controls(
+    source, parameter, env_name, control
+):
+    value = f"aws-{control}private-marker"
+    explicit_env = {env_name: value} if source == "explicit_env" else {}
+    model_kwargs = (
+        {parameter: "model-valid"}
+        if source == "explicit_env"
+        else {parameter: value}
+        if source == "model_kwargs"
+        else {}
+    )
+    connection = ResolvedModelConnection(
+        provider="amazon-bedrock",
+        env={env_name: value if source == "connection_env" else "connection-valid"},
+    )
+    field_name = parameter if source == "model_kwargs" else env_name
+    assert_control_rejected(
+        lambda: litellm_credential_kwargs(
+            connection, explicit_env=explicit_env, model_kwargs=model_kwargs
+        ),
+        field_name,
+        value,
+    )
+
+
+def test_none_empty_and_unselected_aws_values_keep_existing_behavior():
+    connection = ResolvedModelConnection(
+        provider="openai", api_key="", resolved_base_url=""
+    )
+    assert litellm_api_base(connection) == ""
+    assert with_litellm_api_base(connection) is connection
+    assert with_litellm_credentials(connection).env["OPENAI_API_KEY"] == ""
+    require_litellm_credentials(connection, "test-agent")
+    assert litellm_credential_kwargs(connection) == {"api_key": ""}
+
+    aws_connection = ResolvedModelConnection(provider="amazon-bedrock")
+    assert litellm_api_base(aws_connection) is None
+    assert litellm_credential_kwargs(aws_connection) == {}
+    require_litellm_credentials(aws_connection, "test-agent")
+
+    aws_connection = ResolvedModelConnection(
+        provider="amazon-bedrock",
+        env={
+            "AWS_SECRET_ACCESS_KEY": "connection\nprivate-marker",
+            "AWS_SESSION_TOKEN": "connection\x7fprivate-marker",
+        },
+    )
+    kwargs = litellm_credential_kwargs(
+        aws_connection,
+        explicit_env={"AWS_SECRET_ACCESS_KEY": ""},
+        model_kwargs={
+            "aws_secret_access_key": "model\tprivate-marker",
+            "aws_session_token": None,
+        },
+    )
+    assert kwargs == {"aws_secret_access_key": "", "aws_session_token": None}

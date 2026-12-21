@@ -1,8 +1,26 @@
+import math
 from pathlib import Path
 from typing import Any
 
 from harbor.llms.base import BaseLLM, LLMResponse
 from harbor.models.agent.rollout_detail import RolloutDetail
+
+
+def _valid_token_count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _valid_cost(value: Any) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        return 0.0
+    return value
 
 
 class Chat:
@@ -101,10 +119,12 @@ class Chat:
         # Get token usage and cost from the LLM response
         usage = llm_response.usage
         if usage is not None:
-            self._cumulative_input_tokens += usage.prompt_tokens
-            self._cumulative_output_tokens += usage.completion_tokens
-            self._cumulative_cache_tokens += usage.cache_tokens
-            self._cumulative_cost += usage.cost_usd
+            self._cumulative_input_tokens += _valid_token_count(usage.prompt_tokens)
+            self._cumulative_output_tokens += _valid_token_count(
+                usage.completion_tokens
+            )
+            self._cumulative_cache_tokens += _valid_token_count(usage.cache_tokens)
+            self._cumulative_cost += _valid_cost(usage.cost_usd)
 
         # Accumulate rollout details from the response
         self._accumulate_rollout_details(llm_response)
