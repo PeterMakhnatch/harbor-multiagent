@@ -494,6 +494,123 @@ def test_populate_context_tolerates_missing_or_bad_usage(tmp_path) -> None:
     assert context.n_input_tokens is None
 
 
+@pytest.mark.parametrize("inside_logs", [True, False], ids=["contained", "escaping"])
+def test_usage_symlink_only_reads_a_contained_target(tmp_path, inside_logs) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    target_dir = logs if inside_logs else tmp_path / "logs-other"
+    if not inside_logs:
+        target_dir.mkdir()
+    target = target_dir / "usage.json"
+    target.write_text('{"input_tokens": 12}')
+    (logs / "code-puppy-usage.json").symlink_to(target)
+    context = AgentContext(n_input_tokens=3)
+
+    _agent(logs).populate_context_post_run(context)
+
+    assert context.n_input_tokens == (12 if inside_logs else 3)
+
+
+def test_usage_directory_is_not_a_contained_file(tmp_path) -> None:
+    usage_path = tmp_path / "code-puppy-usage.json"
+    usage_path.mkdir()
+    agent = _agent(tmp_path)
+    context = AgentContext(n_input_tokens=3)
+
+    assert agent._contained_file(usage_path) is None
+    agent.populate_context_post_run(context)
+    assert context.n_input_tokens == 3
+
+
+def test_usage_replaces_invalid_utf8_without_losing_other_fields(tmp_path) -> None:
+    (tmp_path / "code-puppy-usage.json").write_bytes(
+        b'{"in\xffput_tokens": 30, "output_tokens": 12}'
+    )
+    context = AgentContext()
+
+    _agent(tmp_path).populate_context_post_run(context)
+
+    assert context == AgentContext(n_output_tokens=12)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"input_tokens": 0,',
+        b'{"input_tokens": 0, "extra":' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+        b'[{"input_tokens": 0}]',
+    ],
+    ids=["malformed", "deeply-nested", "non-object"],
+)
+def test_unusable_json_preserves_context(tmp_path, payload) -> None:
+    (tmp_path / "code-puppy-usage.json").write_bytes(payload)
+    context = AgentContext(n_input_tokens=7, cost_usd=0.5)
+
+    _agent(tmp_path).populate_context_post_run(context)
+
+    assert context == AgentContext(n_input_tokens=7, cost_usd=0.5)
+
+
+@pytest.mark.parametrize(
+    "field,attribute",
+    [
+        ("input_tokens", "n_input_tokens"),
+        ("output_tokens", "n_output_tokens"),
+        ("cache_read_tokens", "n_cache_tokens"),
+    ],
+)
+@pytest.mark.parametrize("invalid", [True, -1, "12", 1.5])
+def test_invalid_token_count_only_skips_its_field(
+    tmp_path, field, attribute, invalid
+) -> None:
+    usage = {
+        "input_tokens": 10,
+        "output_tokens": 2,
+        "cache_read_tokens": 0,
+        "cost_usd": 0,
+    }
+    usage[field] = invalid
+    (tmp_path / "code-puppy-usage.json").write_text(json.dumps(usage))
+    context = AgentContext(n_input_tokens=7, n_output_tokens=7, n_cache_tokens=7)
+    expected = AgentContext(
+        n_input_tokens=10, n_output_tokens=2, n_cache_tokens=0, cost_usd=0.0
+    )
+    setattr(expected, attribute, 7)
+
+    _agent(tmp_path).populate_context_post_run(context)
+
+    assert context == expected
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [False, -0.5, "0.25", float("nan"), float("inf"), float("-inf"), 10**400],
+)
+def test_invalid_cost_preserves_token_counts(tmp_path, invalid) -> None:
+    (tmp_path / "code-puppy-usage.json").write_text(
+        json.dumps({"cost_usd": invalid, "input_tokens": 0, "output_tokens": 5})
+    )
+    context = AgentContext(cost_usd=0.25)
+
+    _agent(tmp_path).populate_context_post_run(context)
+
+    assert context == AgentContext(n_input_tokens=0, n_output_tokens=5, cost_usd=0.25)
+
+
+def test_oversized_json_integer_does_not_hide_other_fields(tmp_path) -> None:
+    limit = sys.get_int_max_str_digits()
+    if not limit:
+        pytest.skip("Python's integer string conversion limit is disabled")
+    (tmp_path / "code-puppy-usage.json").write_text(
+        '{"input_tokens":' + "9" * (limit + 1) + ', "output_tokens": 4}'
+    )
+    context = AgentContext()
+
+    _agent(tmp_path).populate_context_post_run(context)
+
+    assert context == AgentContext(n_output_tokens=4)
+
+
 @pytest.mark.parametrize("selector", [None, "SELECTED_KEY"])
 @pytest.mark.parametrize(
     "model,skip",

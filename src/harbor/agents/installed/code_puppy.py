@@ -20,6 +20,8 @@ base URL: Harbor supplies one for the providers it knows about, and
 import base64
 from dataclasses import replace
 import json
+import math
+from pathlib import Path
 import shlex
 from typing import Any, Literal, override
 
@@ -92,6 +94,28 @@ def _custom_model_type(provider: str) -> str:
     if provider in _RESPONSES_PROVIDERS:
         return "custom_openai_responses"
     return "custom_openai"
+
+
+def _parse_usage_int(text: str) -> int | None:
+    try:
+        return int(text)
+    except ValueError:
+        # An integer beyond Python's digit limit must not hide sibling fields.
+        return None
+
+
+def _token_count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _usage_cost(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        cost = float(value)
+    except OverflowError:
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
 
 
 class CodePuppyOptions(InstalledAgentOptions):
@@ -444,25 +468,39 @@ class CodePuppy(BaseInstalledAgent):
             env=env,
         )
 
+    def _contained_file(self, path: Path) -> Path | None:
+        try:
+            root = self.logs_dir.resolve(strict=False)
+            resolved = path.resolve(strict=True)
+            if resolved.is_relative_to(root) and resolved.is_file():
+                return resolved
+        except (OSError, RuntimeError):
+            # Path.resolve raises RuntimeError for symlink loops on Python 3.12.
+            pass
+        return None
+
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Map Code Puppy's usage file onto Harbor's token/cost accounting."""
-        usage_path = self.logs_dir / self._USAGE_FILENAME
-        if not usage_path.is_file():
+        usage_path = self._contained_file(self.logs_dir / self._USAGE_FILENAME)
+        if usage_path is None:
             return
         try:
-            usage = json.loads(usage_path.read_text())
-        except (json.JSONDecodeError, OSError):
+            usage = json.loads(
+                usage_path.read_text(encoding="utf-8", errors="replace"),
+                parse_int=_parse_usage_int,
+            )
+        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
             self.logger.debug("Failed to read Code Puppy usage file", exc_info=True)
             return
         if not isinstance(usage, dict):
             return
 
-        if (value := usage.get("input_tokens")) is not None:
-            context.n_input_tokens = int(value)
-        if (value := usage.get("output_tokens")) is not None:
-            context.n_output_tokens = int(value)
-        if (value := usage.get("cache_read_tokens")) is not None:
-            context.n_cache_tokens = int(value)
-        if (cost := usage.get("cost_usd")) is not None:
-            context.cost_usd = float(cost)
+        if (value := _token_count(usage.get("input_tokens"))) is not None:
+            context.n_input_tokens = value
+        if (value := _token_count(usage.get("output_tokens"))) is not None:
+            context.n_output_tokens = value
+        if (value := _token_count(usage.get("cache_read_tokens"))) is not None:
+            context.n_cache_tokens = value
+        if (cost := _usage_cost(usage.get("cost_usd"))) is not None:
+            context.cost_usd = cost
