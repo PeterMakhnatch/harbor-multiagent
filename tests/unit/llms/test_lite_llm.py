@@ -1,10 +1,17 @@
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 from litellm.exceptions import BadRequestError as LiteLLMBadRequestError
+from litellm.exceptions import Timeout as LiteLLMTimeoutError
+from tenacity import wait_none
 
-from harbor.llms.base import ContextLengthExceededError, OutputLengthExceededError
-from harbor.llms.lite_llm import LiteLLM
+from harbor.llms.base import (
+    ContextLengthExceededError,
+    LLMRequestTimeoutError,
+    OutputLengthExceededError,
+)
+from harbor.llms.lite_llm import REQUEST_TIMEOUT_ENV_VAR, LiteLLM
 
 
 @pytest.mark.asyncio
@@ -737,3 +744,149 @@ async def test_explicit_format_wins_over_native_call_routing(
     assert extra_body["model"] == "wrong-model"
     assert llm._model_name == requested
     assert ("input" in captured) == (model_api_format == "openai_responses")
+
+
+def _make_completion_response():
+    return {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+
+
+def _capture_completion(captured):
+    async def fake_completion(**kwargs):
+        captured.update(kwargs)
+        return _make_completion_response()
+
+    return fake_completion
+
+
+@pytest.mark.parametrize(
+    "env_timeout, constructor_kwargs, call_kwargs, expected",
+    [
+        (None, {}, {}, 300.0),
+        ("45", {}, {}, 45.0),
+        ("45", {"request_timeout_sec": 20}, {}, 20.0),
+        ("45", {"timeout": 30}, {}, 30.0),
+        ("45", {"request_timeout": 35}, {}, 35.0),
+        ("45", {"request_timeout_sec": 20}, {"timeout": 7}, 7.0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_litellm_request_timeout_precedence(
+    monkeypatch, env_timeout, constructor_kwargs, call_kwargs, expected
+):
+    if env_timeout is None:
+        monkeypatch.delenv(REQUEST_TIMEOUT_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(REQUEST_TIMEOUT_ENV_VAR, env_timeout)
+    captured = {}
+    monkeypatch.setattr("litellm.acompletion", _capture_completion(captured))
+    llm = LiteLLM(model_name="fake/model", **constructor_kwargs)
+    await llm.call(prompt="hi", message_history=[], **call_kwargs)
+    assert captured["timeout"] == expected
+    assert "timeout" not in llm._llm_kwargs
+    assert "request_timeout" not in llm._llm_kwargs
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), True])
+def test_litellm_invalid_request_timeout(value):
+    with pytest.raises(ValueError):
+        LiteLLM(model_name="fake/model", request_timeout_sec=value)
+
+
+def test_litellm_invalid_env_request_timeout(monkeypatch):
+    monkeypatch.setenv(REQUEST_TIMEOUT_ENV_VAR, "abc")
+    with pytest.raises(ValueError):
+        LiteLLM(model_name="fake/model")
+
+
+@pytest.mark.asyncio
+async def test_litellm_invalid_per_call_timeout(monkeypatch):
+    monkeypatch.delenv(REQUEST_TIMEOUT_ENV_VAR, raising=False)
+    monkeypatch.setattr(LiteLLM.call.retry, "wait", wait_none())
+    monkeypatch.setattr("litellm.acompletion", _capture_completion({}))
+    llm = LiteLLM(model_name="fake/model")
+    with pytest.raises(ValueError):
+        await llm.call(prompt="hi", message_history=[], timeout=0)
+
+
+@pytest.mark.asyncio
+async def test_litellm_hung_completion_retries_three_times(monkeypatch):
+    monkeypatch.setattr(LiteLLM.call.retry, "wait", wait_none())
+    requests = []
+
+    async def fake_completion(**kwargs):
+        requests.append(kwargs)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("litellm.acompletion", fake_completion)
+    llm = LiteLLM(model_name="fake/model", request_timeout_sec=0.02)
+    with pytest.raises(LLMRequestTimeoutError, match="request exceeded 0.02s"):
+        await llm.call(prompt="hi", message_history=[])
+    assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_litellm_request_timeout_recovers_on_retry(monkeypatch):
+    monkeypatch.setattr(LiteLLM.call.retry, "wait", wait_none())
+    calls = 0
+
+    async def fake_completion(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.Event().wait()
+        return _make_completion_response()
+
+    monkeypatch.setattr("litellm.acompletion", fake_completion)
+    llm = LiteLLM(model_name="fake/model", request_timeout_sec=0.02)
+    response = await llm.call(prompt="hi", message_history=[])
+    assert response.content == "ok"
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_litellm_timeout_maps_to_request_timeout():
+    async def fake_request(**kwargs):
+        raise LiteLLMTimeoutError(
+            message="timed out", model="fake-model", llm_provider="fake-provider"
+        )
+
+    llm = LiteLLM(model_name="fake/model")
+    with pytest.raises(LLMRequestTimeoutError):
+        await llm._await_with_deadline(fake_request, {"timeout": 1})
+
+
+@pytest.mark.asyncio
+async def test_litellm_request_timeout_preserves_cancellation(monkeypatch):
+    started = asyncio.Event()
+    requests = []
+
+    async def fake_completion(**kwargs):
+        requests.append(kwargs)
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("litellm.acompletion", fake_completion)
+    llm = LiteLLM(model_name="fake/model", request_timeout_sec=30)
+    task = asyncio.create_task(llm.call(prompt="hi", message_history=[]))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_litellm_hung_responses_request_times_out(monkeypatch):
+    monkeypatch.setattr(LiteLLM.call.retry, "wait", wait_none())
+    requests = []
+
+    async def fake_aresponses(**kwargs):
+        requests.append(kwargs)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("litellm.aresponses", fake_aresponses)
+    llm = LiteLLM(model_name="fake/model", use_responses_api=True)
+    with pytest.raises(LLMRequestTimeoutError):
+        await llm.call(prompt="hi", message_history=[], timeout=0.02)
+    assert requests[0]["timeout"] == 0.02
+    assert len(requests) == 3
