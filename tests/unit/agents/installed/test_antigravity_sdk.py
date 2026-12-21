@@ -1,9 +1,11 @@
 """Unit tests for the Antigravity SDK agent."""
 
+import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import zipfile
@@ -16,6 +18,35 @@ from harbor.agents.installed import antigravity_sdk_runner
 from harbor.agents.installed.antigravity_sdk import AntigravitySDK
 from harbor.environments.base import ExecResult
 from harbor.models.agent.context import AgentContext
+
+
+@pytest.fixture
+def temp_dir(tmp_path):
+    return tmp_path
+
+
+@pytest.fixture
+def sdk_agent(tmp_path):
+    return AntigravitySDK(logs_dir=tmp_path, model_name="gemini/gemini-2.5-flash")
+
+
+@pytest.fixture
+def sdk_context():
+    return AgentContext(
+        n_input_tokens=101, n_output_tokens=102, n_cache_tokens=103, cost_usd=9.5
+    )
+
+
+def _write_sdk_trajectory(logs_dir, payload):
+    (logs_dir / "trajectory.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+PROMPT = "total_prompt_tokens"
+COMPLETION = "total_completion_tokens"
+CACHED = "total_cached_tokens"
+COST = "total_cost_usd"
+BASE = {PROMPT: 100, COMPLETION: 20, CACHED: 40}
+NAN, INF = float("nan"), float("inf")
 
 
 class TestAntigravitySDKBaseUrlForwarding:
@@ -218,7 +249,8 @@ class TestAntigravitySDKConfigure:
             recorded = (installed / "run_agent.python").read_text().strip()
             assert Path(recorded).is_file()
             if interpreter is not None:
-                assert recorded == interpreter
+                assert Path(recorded).samefile(interpreter)
+                assert Path(recorded).parent.samefile(Path(interpreter).parent)
                 assert (Path(recorded).parent / "preserved").read_text() == "keep"
             interpreter = recorded
             (Path(recorded).parent / "preserved").write_text("keep")
@@ -370,3 +402,171 @@ def test_parse_version_skips_the_uv_install_report(temp_dir):
     agent = AntigravitySDK(logs_dir=temp_dir)
 
     assert agent.parse_version("Installed 45 packages in 3.96s\n0.1.20\n") == "0.1.20"
+
+
+@pytest.mark.parametrize(
+    ("metrics", "expected"),
+    [
+        (
+            {PROMPT: 2**80, COMPLETION: 2**81, CACHED: 2**79, COST: 2**100},
+            (2**80, 2**81, 2**79, float(2**100)),
+        ),
+        (BASE, (100, 20, 40, 0.0000692)),
+        ({PROMPT: 20}, (20, 102, 103, 0.000006)),
+        ({COMPLETION: 7}, (101, 7, 103, 0.0000175)),
+        ({CACHED: 3}, (101, 102, 3, 0.00000009)),
+        ({PROMPT: 0, COMPLETION: 0, CACHED: 0}, (0, 0, 0, 0.0)),
+        ({PROMPT: 10**400}, (10**400, 102, 103, 9.5)),
+        ({COST: 0}, (101, 102, 103, 0.0)),
+        ({}, (101, 102, 103, 9.5)),
+        ({**BASE, COST: 0}, (100, 20, 40, 0.0000692)),
+        ({**BASE, PROMPT: False}, (101, 20, 40, 0.0000512)),
+        *[
+            ({**BASE, field: bad, COST: 1.25}, expected)
+            for field, expected in (
+                (PROMPT, (101, 20, 40, 1.25)),
+                (COMPLETION, (100, 102, 40, 1.25)),
+                (CACHED, (100, 20, 103, 1.25)),
+            )
+            for bad in (True, False, -1, 1.0, 1.5, None, "12", NAN, INF, -INF)
+        ],
+        *[
+            ({**BASE, COST: bad}, (100, 20, 40, 9.5))
+            for bad in (None, True, False, -0.01, NAN, INF, -INF, "1.25", 10**400)
+        ],
+    ],
+)
+def test_sdk_metrics_validation_and_pricing(
+    sdk_agent, sdk_context, tmp_path, metrics, expected
+):
+    _write_sdk_trajectory(tmp_path, {"final_metrics": metrics})
+
+    sdk_agent.populate_context_post_run(sdk_context)
+
+    assert (
+        sdk_context.n_input_tokens,
+        sdk_context.n_output_tokens,
+        sdk_context.n_cache_tokens,
+        sdk_context.cost_usd,
+    ) == (*expected[:3], pytest.approx(expected[3]))
+    assert isinstance(sdk_context.cost_usd, float)
+
+
+def test_sdk_zero_cost_survives_unavailable_pricing(tmp_path, sdk_context):
+    agent = AntigravitySDK(logs_dir=tmp_path, model_name="google/unpriced")
+    _write_sdk_trajectory(tmp_path, {"final_metrics": {**BASE, COST: 0}})
+
+    agent.populate_context_post_run(sdk_context)
+
+    assert sdk_context.cost_usd == 0.0
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "{",
+        *map(json.dumps, (None, [], "text", 1, True)),
+        *[
+            '{"final_metrics":' + json.dumps(value) + "}"
+            for value in (None, [], "text", 1, True)
+        ],
+        '{"final_metrics":' + "[" * 2_000 + "0" + "]" * 2_000 + "}",
+    ],
+)
+def test_sdk_bad_json_preserves_context(sdk_agent, sdk_context, tmp_path, raw):
+    (tmp_path / "trajectory.json").write_text(raw, encoding="utf-8")
+    before = sdk_context.model_dump()
+
+    sdk_agent.populate_context_post_run(sdk_context)
+
+    assert sdk_context.model_dump() == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX symlinks")
+def test_sdk_contained_symlink_and_invalid_utf8(sdk_agent, sdk_context, tmp_path):
+    actual = tmp_path / "nested" / "actual.json"
+    actual.parent.mkdir()
+    actual.write_bytes(
+        b'{"note":"\xff","final_metrics":{"total_prompt_tokens":12,'
+        b'"total_completion_tokens":4,"total_cached_tokens":2,'
+        b'"total_cost_usd":0.25}}'
+    )
+    (tmp_path / "trajectory.json").symlink_to(actual.relative_to(tmp_path))
+
+    sdk_agent.populate_context_post_run(sdk_context)
+
+    assert (
+        sdk_context.n_input_tokens,
+        sdk_context.n_output_tokens,
+        sdk_context.n_cache_tokens,
+        sdk_context.cost_usd,
+    ) == (12, 4, 2, 0.25)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX paths")
+@pytest.mark.parametrize("kind", ["relative", "absolute", "dangling", "directory"])
+def test_sdk_rejects_unsafe_trajectory_paths(tmp_path, sdk_context, kind):
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    trajectory = logs_dir / "trajectory.json"
+    if kind == "directory":
+        trajectory.mkdir()
+    else:
+        target = "missing.json"
+        if kind != "dangling":
+            outside = tmp_path / "trajectory.json"
+            _write_sdk_trajectory(tmp_path, {"final_metrics": {PROMPT: 12, COST: 0.25}})
+            target = outside if kind == "absolute" else "../trajectory.json"
+        trajectory.symlink_to(target)
+    before = sdk_context.model_dump()
+
+    AntigravitySDK(logs_dir=logs_dir).populate_context_post_run(sdk_context)
+
+    assert sdk_context.model_dump() == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX FIFOs and alarms")
+def test_sdk_fifo_does_not_block(sdk_agent, sdk_context, tmp_path):
+    os.mkfifo(tmp_path / "trajectory.json")
+
+    def fail_on_blocking_read(signum, frame):
+        raise AssertionError("FIFO trajectory blocked post-run processing")
+
+    previous = signal.signal(signal.SIGALRM, fail_on_blocking_read)
+    signal.alarm(2)
+    before = sdk_context.model_dump()
+    try:
+        sdk_agent.populate_context_post_run(sdk_context)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+    assert sdk_context.model_dump() == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX symlinks")
+@pytest.mark.parametrize("contained", [False, True])
+async def test_sdk_upload_runner_replaces_symlink(tmp_path, contained):
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    old_target = (logs_dir if contained else tmp_path) / "old.py"
+    old_target.write_bytes(b"keep original")
+    local_copy = logs_dir / "run_agent.py"
+    local_copy.symlink_to(old_target)
+    environment = AsyncMock()
+    uploaded = []
+
+    async def upload(source_path, target_path):
+        assert target_path == "/installed-agent/run_agent.py"
+        uploaded.append(Path(source_path).read_bytes())
+
+    environment.upload_file.side_effect = upload
+    agent = AntigravitySDK(logs_dir=logs_dir)
+
+    await agent._upload_runner(environment, None)
+
+    expected = Path(antigravity_sdk_runner.__file__).read_bytes()
+    assert uploaded == [expected]
+    assert local_copy.read_bytes() == expected
+    assert not local_copy.is_symlink()
+    assert old_target.read_bytes() == b"keep original"

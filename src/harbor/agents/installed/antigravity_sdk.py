@@ -1,6 +1,11 @@
 import json
+import math
+import os
 import re
+import stat
+from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from typing import Any, override
 
 from harbor.agents.capabilities import AgentCapabilities
@@ -20,6 +25,50 @@ from harbor.models.model_api_format import ModelApiFormat
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
 from harbor.models.trial.paths import EnvironmentPaths
+
+
+def _read_trajectory(root: Path, name: str) -> object:
+    try:
+        root = root.resolve(strict=True)
+        path = (root / name).resolve(strict=True)
+    except (FileNotFoundError, RuntimeError):
+        # Python 3.12 raises RuntimeError for a symlink loop.
+        return None
+    if not path.is_relative_to(root) or not path.is_file():
+        return None
+
+    with ExitStack() as directories:
+        if os.name == "posix":
+            # Reopen the resolved components beneath the root without following links.
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            parent = os.open(root, flags)
+            directories.callback(os.close, parent)
+            for part in path.relative_to(root).parts[:-1]:
+                parent = os.open(part, flags, dir_fd=parent)
+                directories.callback(os.close, parent)
+            fd = os.open(
+                path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+            )
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_BINARY)
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            return json.load(stream)
+
+
+def _valid_token_count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _valid_cost(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return None
+    try:
+        result = float(value)
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) else None
 
 
 class AntigravitySDKOptions(InstalledAgentOptions):
@@ -279,11 +328,15 @@ class AntigravitySDK(BaseInstalledAgent):
             )
 
         local_copy = self.logs_dir / "run_agent.py"
-        local_copy.write_text(script_text)
-        await environment.upload_file(
-            source_path=local_copy,
-            target_path="/installed-agent/run_agent.py",
-        )
+        with TemporaryDirectory(dir=self.logs_dir) as staging_dir:
+            staged = Path(staging_dir) / local_copy.name
+            with staged.open("x", encoding="utf-8") as stream:
+                stream.write(script_text)
+            await environment.upload_file(
+                source_path=staged,
+                target_path="/installed-agent/run_agent.py",
+            )
+            staged.replace(local_copy)
         await environment.exec(
             command="chmod -R 777 /installed-agent && chmod +x /installed-agent/run_agent.py",
             user="root",
@@ -299,7 +352,7 @@ class AntigravitySDK(BaseInstalledAgent):
         if not self.model_name:
             return None
 
-        # Extract normalized model name (e.g. google/gemini-3.5-flash -> gemini-3.5-flash)
+        # Use the native model ID from the provider-qualified name.
         model_key = self._parse_model_name(self.model_name)[1]
 
         pricing = self.MODEL_PRICING.get(model_key)
@@ -318,37 +371,49 @@ class AntigravitySDK(BaseInstalledAgent):
         cached = cached_tokens or 0
         output = completion_tokens or 0
 
-        return uncached * input_rate + cached * cache_read_rate + output * output_rate
+        try:
+            cost = (
+                uncached * input_rate + cached * cache_read_rate + output * output_rate
+            )
+        except OverflowError:
+            return None
+        return cost if math.isfinite(cost) else None
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        """
-        Populate context with results from agent trajectory.
-        """
-        trajectory_file = self.logs_dir / self._TRAJECTORY_FILENAME
-        if not trajectory_file.exists():
-            self.logger.debug(f"No trajectory file found at {trajectory_file}")
+        try:
+            trajectory_data = _read_trajectory(self.logs_dir, self._TRAJECTORY_FILENAME)
+        except (OSError, ValueError, RecursionError) as e:
+            # ValueError covers JSONDecodeError, UnicodeError and the integer digit limit.
+            self.logger.debug("Failed to read trajectory: %s", e)
+            return
+        if not isinstance(trajectory_data, dict):
+            return
+        final_metrics = trajectory_data.get("final_metrics")
+        if not isinstance(final_metrics, dict):
             return
 
-        try:
-            trajectory_data = json.loads(trajectory_file.read_text())
+        prompt = _valid_token_count(final_metrics.get("total_prompt_tokens"))
+        completion = _valid_token_count(final_metrics.get("total_completion_tokens"))
+        cached = _valid_token_count(final_metrics.get("total_cached_tokens"))
+        if prompt is not None:
+            context.n_input_tokens = prompt
+        if completion is not None:
+            context.n_output_tokens = completion
+        if cached is not None:
+            context.n_cache_tokens = cached
 
-            # Extract metrics from trajectory
-            final_metrics = trajectory_data.get("final_metrics", {})
-            context.cost_usd = final_metrics.get("total_cost_usd")
-            context.n_input_tokens = final_metrics.get("total_prompt_tokens", 0)
-            context.n_output_tokens = final_metrics.get("total_completion_tokens", 0)
-            context.n_cache_tokens = final_metrics.get("total_cached_tokens", 0)
-
-            if not context.cost_usd or context.cost_usd == 0.0:
-                context.cost_usd = self._compute_cost_from_pricing(
-                    context.n_input_tokens,
-                    context.n_output_tokens,
-                    context.n_cache_tokens,
-                )
-
-        except (json.JSONDecodeError, OSError) as e:
-            self.logger.error(f"Failed to parse trajectory file: {e}")
+        if "total_cost_usd" in final_metrics:
+            cost = _valid_cost(final_metrics.get("total_cost_usd"))
+            if cost is None:
+                return
+            context.cost_usd = cost
+            if cost != 0.0:
+                return
+        if prompt is not None or completion is not None or cached is not None:
+            estimate = self._compute_cost_from_pricing(prompt, completion, cached)
+            if estimate is not None:
+                context.cost_usd = estimate
 
     @override
     @with_prompt_template
