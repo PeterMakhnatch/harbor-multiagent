@@ -1,5 +1,6 @@
 import glob
 import json
+import os
 import re
 import shutil
 from collections.abc import Iterable
@@ -42,6 +43,44 @@ SCHEMA_VALIDATOR_TEMPLATE_PATH = (
 PROMOTE_REWARD_ARTIFACT_TEMPLATE_PATH = (
     COMPILED_TASK_TEMPLATE_TESTS_DIR / PROMOTE_REWARD_ARTIFACT_FILENAME
 )
+
+
+def _resolve_source_path(path: Path, root: Path | None = None) -> Path:
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Cannot resolve source path: {path}") from exc
+    if root is not None and not resolved.is_relative_to(root):
+        raise ValueError(f"Source path escapes source root: {path}")
+    if path.name == ".git" or ".git" in resolved.parts:
+        raise ValueError(f"Source path resolves inside .git: {path}")
+    return resolved
+
+
+def _validate_source_tree(
+    source_root: Path, *, max_depth: int = 128, max_entries: int = 100_000
+) -> None:
+    root = _resolve_source_path(source_root)
+    stack: list[tuple[Path, ...]] = [(root,)]
+    entries_seen = 0
+    while stack:
+        ancestors = stack.pop()
+        with os.scandir(ancestors[-1]) as entries:
+            for entry in entries:
+                if entry.name == ".git":
+                    continue
+                entries_seen += 1
+                if entries_seen > max_entries:
+                    raise ValueError(f"Source tree exceeds maximum entries: {root}")
+                if len(ancestors) > max_depth:
+                    raise ValueError(f"Source tree exceeds maximum depth: {root}")
+                if not entry.is_symlink() and not entry.is_dir():
+                    continue
+                target = _resolve_source_path(Path(entry.path), root)
+                if entry.is_dir():
+                    if target in ancestors:
+                        raise ValueError(f"Source tree directory cycle: {entry.path}")
+                    stack.append((*ancestors, target))
 
 
 class Compiler:
@@ -102,7 +141,8 @@ class Compiler:
         template_dir = self._resolve_path(self.config.task_template)
         if not template_dir.is_dir():
             raise ValueError(f"task_template must be a directory: {template_dir}")
-        shutil.copytree(template_dir, task_dir)
+        _validate_source_tree(template_dir)
+        shutil.copytree(template_dir, task_dir, ignore=shutil.ignore_patterns(".git"))
 
     def _write_instruction(
         self, paths: TaskPaths, instruction: CompileInstruction | None
@@ -151,7 +191,14 @@ class Compiler:
             shutil.rmtree(paths.environment_dir)
         paths.environment_dir.mkdir(parents=True, exist_ok=True)
 
+        target_names: dict[str, Path] = {}
         for source in self._expand_input_paths(environment.paths):
+            if source.name in target_names:
+                raise ValueError(
+                    f"Duplicate compiled environment input name: {source.name}"
+                )
+            target_names[source.name] = source
+        for source in target_names.values():
             self._copy_input(source, paths.environment_dir)
 
     def _write_verifier(
@@ -185,6 +232,9 @@ class Compiler:
             required_artifacts,
             auto_verifier.reward_artifact,
         )
+        for artifact in required_artifacts:
+            if not artifact.strip() or any(char in artifact for char in "\n\r\x00"):
+                raise ValueError(f"Invalid artifact manifest entry: {artifact!r}")
 
         if auto_verifier.artifact_json_schemas:
             script_template_path = AUTO_VERIFIER_WITH_SCHEMAS_TEMPLATE_PATH
@@ -283,7 +333,7 @@ class Compiler:
     def _expand_input_paths(self, patterns: Iterable[str]) -> list[Path]:
         matched: list[Path] = []
         for pattern in patterns:
-            resolved_pattern = self._resolve_pattern(pattern)
+            root, resolved_pattern = self._resolve_pattern(pattern)
             paths = sorted(
                 Path(path) for path in glob.glob(resolved_pattern, recursive=True)
             )
@@ -291,10 +341,16 @@ class Compiler:
                 raise ValueError(
                     f"Input path pattern did not match anything: {pattern}"
                 )
-            matched.extend(path.resolve() for path in paths)
+            for path in paths:
+                resolved = root
+                for part in path.relative_to(root).parts:
+                    resolved = _resolve_source_path(resolved / part, root)
+                matched.append(resolved)
         return matched
 
     def _copy_input(self, source: Path, destination_dir: Path) -> None:
+        if source.is_symlink():
+            source = _resolve_source_path(source, source.parent.resolve())
         if source.is_dir():
             target = destination_dir / source.name
             self._replace_dir(source, target)
@@ -305,15 +361,33 @@ class Compiler:
         raise ValueError(f"Input path must be a file or directory: {source}")
 
     def _resolve_path(self, path: Path) -> Path:
-        return path.expanduser().resolve()
+        try:
+            return path.expanduser().resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"Cannot resolve path: {path}") from exc
 
-    def _resolve_pattern(self, pattern: str) -> str:
-        return str(Path(pattern).expanduser().resolve())
+    def _resolve_pattern(self, pattern: str) -> tuple[Path, str]:
+        path = Path(pattern).expanduser()
+        directory = path if path.name == ".." else path.parent
+        while glob.has_magic(str(directory)):
+            directory = directory.parent
+
+        # Trust each explicitly named directory only within its resolved parent.
+        root = Path.cwd() if not directory.is_absolute() else Path(directory.anchor)
+        parts = directory.parts[1:] if directory.is_absolute() else directory.parts
+        for part in parts:
+            if part == "..":
+                root = root.parent
+            else:
+                root = _resolve_source_path(root / part, root)
+
+        return root, str(Path(glob.escape(str(root))) / path.relative_to(directory))
 
     def _replace_dir(self, source: Path, destination: Path) -> None:
+        _validate_source_tree(source)
         if destination.exists():
             shutil.rmtree(destination)
-        shutil.copytree(source, destination)
+        shutil.copytree(source, destination, ignore=shutil.ignore_patterns(".git"))
 
     def _task_dir_name(self, index: int) -> str:
         base = self.config.task_name_prefix or self.config.dataset_name or "task"
