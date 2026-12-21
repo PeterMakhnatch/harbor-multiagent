@@ -3,9 +3,21 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
+import re
+import stat
+import subprocess
 import sys
+import tempfile
+import tomllib
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+from click import ClickException
 
 _REVIEW_CHECKLIST = """\
 Context: Adapter Tutorial that tells you what adapters are, how to build adapters, and the detailed requirements.
@@ -702,18 +714,113 @@ An adapter converts an external benchmark dataset into Harbor's task format.
 """
 
 
+class _ReviewError(ClickException, ValueError):
+    pass
+
+
+_ADAPTER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_MAX_FILE_SIZE = 1024 * 1024
+_MAX_TOTAL_SIZE = 8 * _MAX_FILE_SIZE
+_METADATA = "adapter_metadata.json"
+_PARITY = "parity_experiment.json"
+
+
+def _safe_path(path: Path) -> Path:
+    if ".." in path.parts or not str(path).isprintable():
+        raise _ReviewError("Invalid review path.")
+    absolute = path.absolute()
+    if sys.platform == "darwin" and absolute.parts[1:2] in {("var",), ("tmp",)}:
+        absolute = Path("/private").joinpath(*absolute.parts[1:])
+    if absolute.resolve() != absolute:
+        raise _ReviewError("Review paths must not contain symbolic links.")
+    return absolute
+
+
+def _validate_config(path: Path, data: bytes) -> None:
+    try:
+        if path.as_posix() in {_METADATA, _PARITY}:
+            rows = json.loads(data.decode("utf-8"))
+            if not isinstance(rows, list) or not rows:
+                raise ValueError
+            for row in rows:
+                if not isinstance(row, dict) or not _ADAPTER_ID.fullmatch(row["adapter_name"]):
+                    raise ValueError
+                if path.name == _PARITY:
+                    groups = [row["metrics"]]
+                    if not all(isinstance(row[k], str) for k in ("agent", "model", "date")):
+                        raise ValueError
+                else:
+                    groups = [row["original_benchmark"], row.get("harbor_adapter", row.get("tb_adapter"))]
+                    builders = row["adapter_builders"]
+                    if not isinstance(builders, list) or not all(isinstance(b, str) for b in builders):
+                        raise ValueError
+                if not all(isinstance(g, list) and all(isinstance(v, dict) for v in g) for g in groups):
+                    raise ValueError
+        elif path == Path("pyproject.toml") or (
+            path.name == "task.toml" and not {"task-template", "template"}.intersection(path.parts)
+        ):
+            tomllib.loads(data.decode("utf-8"))
+    except (KeyError, ValueError, TypeError, RecursionError):
+        raise _ReviewError(f"Malformed {path.name}.") from None
+
+
+def _review_files(root: Path) -> Iterator[tuple[Path, bytes]]:
+    total = entries = 0
+    stack = [root]
+    while stack:
+        directory = stack.pop()
+        with os.scandir(_safe_path(directory)) as children:
+            for child in children:
+                entries += 1
+                if entries > 4096 or not child.name.isprintable() or child.is_symlink():
+                    raise _ReviewError("Unsafe review tree or too many entries.")
+                path = Path(child.path)
+                if child.is_dir(follow_symlinks=False):
+                    if not child.name.startswith(".") and child.name != "__pycache__":
+                        stack.append(path)
+                    continue
+                if child.name.startswith(".") or (path.suffix not in _INCLUDE_EXTENSIONS and child.name not in _INCLUDE_NAMES):
+                    continue
+                info = child.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_SIZE:
+                    raise _ReviewError("Unsafe or oversized review file.")
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                with os.fdopen(os.open(_safe_path(path), flags), "rb") as stream:
+                    if not os.path.samestat(info, os.fstat(stream.fileno())):
+                        raise _ReviewError("Review tree changed during collection.")
+                    data = stream.read(min(_MAX_FILE_SIZE, _MAX_TOTAL_SIZE - total) + 1)
+                total += len(data)
+                if len(data) > _MAX_FILE_SIZE or total > _MAX_TOTAL_SIZE:
+                    raise _ReviewError("Review input exceeds the size limit.")
+                yield path.relative_to(root), data
+
+
+@contextmanager
+def _snapshot(adapter_dir: Path) -> Iterator[Path]:
+    try:
+        root = _safe_path(adapter_dir)
+        if not _ADAPTER_ID.fullmatch(root.name) or not root.is_dir():
+            raise _ReviewError("Invalid adapter directory.")
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / root.name
+            snapshot.mkdir()
+            for path, data in _review_files(root):
+                _validate_config(path, data)
+                if path.name.upper() not in {"AGENTS.MD", "CLAUDE.MD", "GEMINI.MD"}:
+                    dest = snapshot / path
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(data)
+            yield snapshot
+    except (OSError, UnicodeError, RecursionError):
+        raise _ReviewError("Cannot read adapter review input.") from None
+
+
 def _collect_fork_context(fork_dir: Path) -> str:
-    """Pre-collect read-only context from the fork repo.
-
-    Runs git commands and reads files so the AI agent never needs direct
-    access to the fork directory.
-    """
-    import subprocess
-
-    sections: list[str] = [f"## Fork repo context (from `{fork_dir}`)\n"]
-
+    """Read history through a private Git directory with no repository config or hooks."""
+    fork_dir = _safe_path(fork_dir)
+    sections: list[str] = ["## Fork repo context\n"]
     git_commands: list[tuple[str, list[str]]] = [
-        ("git status", ["git", "status", "--short"]),
+        ("git status", ["git", "status", "--short", "--ignore-submodules=all"]),
         ("git log (recent 30 commits)", ["git", "log", "--oneline", "-30"]),
         (
             "git diff --stat (recent changes)",
@@ -721,23 +828,42 @@ def _collect_fork_context(fork_dir: Path) -> str:
         ),
         (
             "git diff (full patch of recent changes)",
-            ["git", "diff", "HEAD~30..HEAD"],
+            ["git", "diff", "--no-ext-diff", "--no-textconv", "HEAD~30..HEAD"],
         ),
     ]
-    for label, cmd in git_commands:
-        try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                cwd=str(fork_dir),
-                timeout=15,
-            )
-            output = result.stdout.strip() or "(empty)"
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-            output = "(unavailable)"
-        sections.append(f"### {label}\n```\n{output}\n```\n")
-
+    gitdir = _safe_path(fork_dir / ".git")
+    if gitdir.is_dir():
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(PATH=os.defpath, GIT_DIR=tmp, GIT_WORK_TREE=str(fork_dir),
+                       GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
+            head = _safe_path(gitdir / "HEAD")
+            if head.is_file():
+                with head.open("rb") as stream:
+                    (Path(tmp) / "HEAD").write_bytes(stream.read(1024))
+            for name in ("refs", "packed-refs", "objects", "index"):
+                src = _safe_path(gitdir / name)
+                if src.exists():
+                    (Path(tmp) / name).symlink_to(src, target_is_directory=src.is_dir())
+            for label, cmd in git_commands:
+                try:
+                    with subprocess.Popen(cmd, cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                        timer = threading.Timer(15, proc.kill)
+                        timer.start()
+                        try:
+                            if proc.stdout is None:
+                                raise RuntimeError("Git output pipe unavailable.")
+                            data = proc.stdout.read(100_001)
+                            output = data[:100_000].decode("utf-8", "replace").strip() or "(empty)"
+                            if len(data) > 100_000:
+                                output += "\n(truncated)"
+                            elif proc.wait():
+                                output = "(unavailable)"
+                        finally:
+                            proc.kill()
+                            timer.cancel()
+                except (subprocess.SubprocessError, OSError):
+                    output = "(unavailable)"
+                sections.append(f"### {label}\n```\n{output}\n```\n")
     sections.append("### Fork files\n")
     sections.append(_collect_files(fork_dir))
 
@@ -767,36 +893,50 @@ def _build_prompt(
 
 
 def _find_validator_module():
-    """Import validate_adapter from scripts/validate_adapter.py."""
-    # Walk up from this file: src/harbor/cli -> harbor root
-    candidates = [
-        Path(__file__).resolve().parents[3] / "scripts" / "validate_adapter.py",
-        Path.cwd() / "scripts" / "validate_adapter.py",
-    ]
-    for path in candidates:
-        if path.exists():
-            spec = importlib.util.spec_from_file_location("validate_adapter", str(path))
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                # Register before exec so dataclass type annotations resolve
-                sys.modules["validate_adapter"] = mod
-                spec.loader.exec_module(mod)
-                return mod
-    return None
+    """Import only Harbor's own regular, non-linked structural validator."""
+    source = Path(__file__).resolve()
+    if [part.name for part in source.parents[:3]] != ["cli", "harbor", "src"]:
+        return None
+    scripts = source.parents[3] / "scripts"
+    path = scripts / "validate_adapter.py"
+    try:
+        if scripts.is_symlink() or path.is_symlink() or not path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("validate_adapter", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        missing = object()
+        previous: Any = sys.modules.get("validate_adapter", missing)
+        try:
+            sys.modules["validate_adapter"] = mod
+            spec.loader.exec_module(mod)
+        finally:
+            if previous is missing:
+                sys.modules.pop("validate_adapter", None)
+            else:
+                sys.modules["validate_adapter"] = previous
+        return mod
+    except Exception:
+        raise _ReviewError("Unable to load the structural validator.") from None
 
 
 def run_structural_validation(adapter_dir: Path) -> tuple[bool, str]:
     """Run structural validation checks. Returns (passed, markdown_report)."""
-    mod = _find_validator_module()
-    if mod is None:
-        print(
-            "Warning: scripts/validate_adapter.py not found. "
-            "Run from the harbor repository root.",
-            file=sys.stderr,
-        )
-        return True, ""
-
-    report = mod.validate_adapter(adapter_dir)
+    with _snapshot(adapter_dir) as snapshot:
+        mod = _find_validator_module()
+        if mod is None:
+            print("Warning: Harbor's structural validator is unavailable.", file=sys.stderr)
+            return True, ""
+        try:
+            report = mod.validate_adapter(snapshot)
+        except Exception:
+            raise _ReviewError("Structural validation failed.") from None
+    for f in (*report.errors, *report.warnings):
+        if f.check == "Metadata: builder contact":
+            f.message = "Expected builder contact in Name (email@example.com) format."
+        elif f.check == "Parity PR link invalid URL":
+            f.message = "Expected an HTTP(S) URL."
 
     n_err = len(report.errors)
     n_warn = len(report.warnings)
@@ -804,22 +944,12 @@ def run_structural_validation(adapter_dir: Path) -> tuple[bool, str]:
 
     status = "PASS" if n_err == 0 else "FAIL"
 
-    # Print to terminal
+    # Print counts only: validator findings can contain reviewed file data.
     print(f"\n  {n_pass} passed | {n_err} errors | {n_warn} warnings  [{status}]\n")
-
     if report.errors:
-        print("  Errors (must fix):")
-        for f in report.errors:
-            loc = f"  ({f.file}:{f.line})" if f.file and f.line else ""
-            print(f"    [x] {f.check}: {f.message}{loc}")
-        print()
-
+        print("  Errors require changes; see the saved report.")
     if report.warnings:
-        print("  Warnings (recommended):")
-        for f in report.warnings:
-            loc = f"  ({f.file}:{f.line})" if f.file and f.line else ""
-            print(f"    [!] {f.check}: {f.message}{loc}")
-        print()
+        print("  Warnings identify recommended changes.")
 
     # Build markdown checklist
     md_lines: list[str] = []
@@ -866,12 +996,12 @@ async def _run_claude_review_async(
             TextBlock,
             query,
         )
-    except ModuleNotFoundError as e:
-        raise RuntimeError(
+    except ModuleNotFoundError:
+        raise _ReviewError(
             "Adapter AI review requires the optional adapter dependencies. "
             "Install them with `pip install 'harbor[adapter]'` or "
             "`uv tool install 'harbor[adapter]'`."
-        ) from e
+        ) from None
 
     # Suppress noisy "Task exception was never retrieved" from anyio cancel scope races
     loop = asyncio.get_running_loop()
@@ -891,8 +1021,10 @@ async def _run_claude_review_async(
     loop.set_exception_handler(_quiet_cancel_scope)
 
     opts: dict[str, Any] = {
-        "permission_mode": "bypassPermissions",
+        "permission_mode": "dontAsk",
+        "tools": ["Read", "Glob", "Grep", "WebFetch"],
         "allowed_tools": ["Read", "Glob", "Grep", "WebFetch"],
+        "setting_sources": [],
         "cwd": str(adapter_dir),
     }
     if model:
@@ -930,26 +1062,16 @@ _INCLUDE_EXTENSIONS = {
     ".txt",
 }
 _INCLUDE_NAMES = {"Dockerfile"}
-_MAX_FILE_SIZE = 100_000  # skip files larger than 100KB
 
 
 def _collect_files(target_dir: Path) -> str:
     """Read all relevant files and return as a single text block."""
     parts: list[str] = []
-    for path in sorted(target_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        if ".git" in path.parts:
-            continue
-        if path.stat().st_size > _MAX_FILE_SIZE:
-            continue
-        if path.suffix not in _INCLUDE_EXTENSIONS and path.name not in _INCLUDE_NAMES:
-            continue
+    for rel, data in sorted(_review_files(target_dir)):
         try:
-            content = path.read_text()
-        except (UnicodeDecodeError, OSError):
+            content = data.decode("utf-8")
+        except UnicodeDecodeError:
             continue
-        rel = path.relative_to(target_dir)
         parts.append(f"--- {rel} ---")
         parts.append(content)
         parts.append("")
@@ -962,6 +1084,11 @@ def _collect_files(target_dir: Path) -> str:
 _SUPPORTED_AGENTS = ("claude", "codex")
 
 
+def _validate_model(model: str | None) -> None:
+    if model is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,255}", model):
+        raise _ReviewError("Invalid model name")
+
+
 def run_ai_review(
     adapter_dir: Path,
     agent: str = "claude",
@@ -969,18 +1096,22 @@ def run_ai_review(
     fork_dir: Path | None = None,
 ) -> str:
     """Run AI-powered review of the adapter (and optional fork). Returns markdown."""
+    _validate_model(model)
+    with _snapshot(adapter_dir) as snapshot:
+        return _review_snapshot(snapshot, agent, model, fork_dir)
+
+
+def _review_snapshot(adapter_dir: Path, agent: str, model: str | None, fork_dir: Path | None) -> str:
     if agent not in _SUPPORTED_AGENTS:
         print(
-            f"Error: unsupported agent '{agent}'. "
-            f"Choose from: {', '.join(_SUPPORTED_AGENTS)}",
+            f"Error: unsupported agent. Choose from: {', '.join(_SUPPORTED_AGENTS)}",
             file=sys.stderr,
         )
         return ""
 
-    model_label = model or "default"
-    print(f"  Using agent: {agent}, model: {model_label}")
+    print(f"  Using agent: {agent}, model: {'custom' if model else 'default'}")
     if fork_dir:
-        print(f"  Including fork review: {fork_dir}")
+        print("  Including fork review.")
     print()
 
     fork_context = ""
@@ -990,8 +1121,6 @@ def run_ai_review(
 
     if agent == "codex":
         import shutil
-        import subprocess
-        import tempfile
 
         codex_bin = shutil.which("codex")
         if codex_bin is None:
@@ -1005,30 +1134,28 @@ def run_ai_review(
         prompt = _build_prompt(
             _LOCAL_PREAMBLE, fork_dir=fork_dir, fork_context=fork_context
         )
-        cmd: list[str] = [codex_bin, "exec"]
+        cmd: list[str] = [
+            codex_bin, "exec", "--sandbox", "read-only", "--skip-git-repo-check"
+        ]
         if model:
             cmd.extend(["--model", model])
 
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False) as tmp:
-            tmp.write(prompt)
-            tmp_path = tmp.name
-
         try:
-            cmd.append(f"Follow the instructions in {tmp_path}")
             result = subprocess.run(
-                cmd,
-                capture_output=True,
+                cmd + ["-"],
+                input=prompt,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 cwd=str(adapter_dir),
                 timeout=600,
             )
-        finally:
-            Path(tmp_path).unlink(missing_ok=True)
+        except (subprocess.TimeoutExpired, OSError, UnicodeError):
+            raise _ReviewError("Codex review failed.") from None
 
         if result.returncode != 0:
             print(f"Codex exited with code {result.returncode}", file=sys.stderr)
-            if result.stderr:
-                print(result.stderr, file=sys.stderr)
+            return ""
         return result.stdout
 
     # claude
@@ -1042,7 +1169,11 @@ def run_ai_review(
     except RuntimeError as exc:
         if "cancel scope" in str(exc):
             return ""
+        raise _ReviewError("Adapter AI review failed.") from None
+    except _ReviewError:
         raise
+    except Exception:
+        raise _ReviewError("Adapter AI review failed.") from None
 
 
 def save_review(
@@ -1054,6 +1185,12 @@ def save_review(
     model: str | None = None,
 ) -> None:
     """Combine structural and AI review sections into a single markdown file."""
+    if not _ADAPTER_ID.fullmatch(adapter_name) or agent not in _SUPPORTED_AGENTS:
+        raise _ReviewError("Invalid adapter name")
+    _validate_model(model)
+    output = _safe_path(output)
+    if output.exists() and not output.is_file():
+        raise _ReviewError("Invalid output path.")
     parts: list[str] = [f"# Adapter Review: {adapter_name}\n"]
 
     model_label = model or "default"
@@ -1067,6 +1204,15 @@ def save_review(
         parts.append(f"## AI Review (agent: {agent}, model: {model_label})\n")
         parts.append(ai_md)
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text("\n".join(parts))
-    print(f"\n  Review saved to {output}")
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=output.parent, delete=False, mode="w", encoding="utf-8") as tmp:
+            try:
+                tmp.write("\n".join(parts))
+                tmp.close()
+                os.replace(tmp.name, _safe_path(output))
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+    except OSError:
+        raise _ReviewError("Unable to save review.") from None
+    print("\n  Review saved.")
