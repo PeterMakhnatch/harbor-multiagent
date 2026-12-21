@@ -7,11 +7,14 @@ viewer backend host.
 
 import asyncio
 import contextlib
+import errno
 import ipaddress
 import logging
+import os
 import secrets
 import shlex
 import socket
+import stat
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -33,6 +36,65 @@ from harbor.environments.ssh import (
 logger = logging.getLogger(__name__)
 IDLE_TIMEOUT = 300
 MAX_EDITORS = 4
+MAX_STREAM_HANDLE_BYTES = 64 * 1024
+
+
+def _has_stream_handle(trial_dir: Path) -> bool:
+    try:
+        return stat.S_ISREG((trial_dir / STREAM_HANDLE_NAME).lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _read_stream_handle_text(trial_dir: Path) -> str:
+    path = trial_dir / STREAM_HANDLE_NAME
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("Stream handle must be a regular file")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | nofollow
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO, errno.ENODEV, errno.EISDIR):
+            raise ValueError("Stream handle must be a regular file") from exc
+        raise
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("Stream handle must be a regular file")
+        if not nofollow:
+            after = path.lstat()
+            if (
+                not stat.S_ISREG(after.st_mode)
+                or not os.path.samestat(before, opened)
+                or not os.path.samestat(after, opened)
+            ):
+                raise ValueError("Stream handle changed while opening")
+        limit = MAX_STREAM_HANDLE_BYTES
+        if opened.st_size > limit:
+            raise ValueError("Stream handle exceeds the size limit")
+        chunks: list[bytes] = []
+        remaining = limit + 1
+        while remaining:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if not remaining:
+            raise ValueError("Stream handle exceeds the size limit")
+        try:
+            return b"".join(chunks).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Stream handle must be valid UTF-8") from exc
+    finally:
+        os.close(fd)
 
 
 class StreamError(RuntimeError):
@@ -85,7 +147,15 @@ class StreamConnection:
         self.access = await self._resources.enter_async_context(
             EnvironmentFactory.connect_ssh(self.handle)
         )
-        scratch = self.access.scratch_dir.rstrip("/")
+        scratch = self.access.scratch_dir
+        if (
+            not isinstance(scratch, str)
+            or not scratch.startswith("/")
+            or not scratch.rstrip("/")
+            or any(char in scratch for char in "\n\r\0")
+        ):
+            raise StreamError("Invalid sandbox editor scratch directory.")
+        scratch = scratch.rstrip("/")
         remote_dir = self.remote_dir = f"{scratch}/harbor-stream-{uuid4().hex}"
         workspace = self.access.config.workspace
         remote_port = 49152 + secrets.randbelow(16384)
@@ -112,7 +182,9 @@ class StreamConnection:
             self.access.process(command, forward=(local_port, remote_port))
         )
         self.stage = "waiting for code-server through SSH"
-        async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
+        async with httpx.AsyncClient(
+            trust_env=False, timeout=2, follow_redirects=False
+        ) as client:
             async with asyncio.timeout(180):
                 while True:
                     if self.process.returncode is not None:
@@ -134,19 +206,32 @@ class StreamConnection:
         async with self._close_lock:
             self.url = None
             # EOF tells the remote supervisor to terminate only its editor group.
-            if self.process is not None and self.process.stdin is not None:
-                self.process.stdin.close()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(self.process.wait(), 5)
-            if self.access is not None and self.remote_dir is not None:
-                # Also remove partial uploads if startup failed before the supervisor.
-                with contextlib.suppress(Exception):
-                    await self.access.run(
-                        f"rm -rf -- {shlex.quote(self.remote_dir)}", timeout=5
-                    )
-            await self._resources.aclose()
-            self.access = None
-            self.process = None
+            process, self.process = self.process, None
+            access, self.access = self.access, None
+            async with self._resources:
+                try:
+                    if process is not None:
+                        if process.stdin is not None:
+                            process.stdin.close()
+                        if process.returncode is None:
+                            with contextlib.suppress(TimeoutError):
+                                await asyncio.wait_for(process.wait(), 5)
+                        if process.returncode is None:
+                            with contextlib.suppress(ProcessLookupError):
+                                process.terminate()
+                            with contextlib.suppress(TimeoutError):
+                                await asyncio.wait_for(process.wait(), 2)
+                        if process.returncode is None:
+                            with contextlib.suppress(ProcessLookupError):
+                                process.kill()
+                            await process.wait()
+                finally:
+                    if access is not None and self.remote_dir is not None:
+                        # Also remove partial uploads if startup failed before the supervisor.
+                        with contextlib.suppress(Exception):
+                            await access.run(
+                                f"rm -rf -- {shlex.quote(self.remote_dir)}", timeout=5
+                            )
 
 
 class StreamManager:
@@ -154,9 +239,7 @@ class StreamManager:
         self.connections: dict[Path, StreamConnection] = {}
 
     async def connect(self, trial_dir: Path) -> dict[str, Any]:
-        handle = StreamHandle.model_validate_json(
-            (trial_dir / STREAM_HANDLE_NAME).read_text(encoding="utf-8")
-        )
+        handle = StreamHandle.model_validate_json(_read_stream_handle_text(trial_dir))
         connection = self.connections.get(trial_dir)
         if (
             connection is not None
@@ -222,8 +305,21 @@ def register_stream_endpoints(
     app: FastAPI, jobs_dir: Path, manager: StreamManager
 ) -> None:
     def directory(job: str, trial: str) -> Path:
+        for segment in (job, trial):
+            if (
+                not isinstance(segment, str)
+                or not segment
+                or segment in (".", "..")
+                or any(char in segment for char in "/\\\0")
+                or Path(segment).drive
+            ):
+                raise HTTPException(404, "Trial not found")
         root = jobs_dir.resolve()
-        path = (root / job / trial).resolve()
+        job_dir = root / job
+        path = job_dir / trial
+        if job_dir.is_symlink() or path.is_symlink():
+            raise HTTPException(404, "Trial not found")
+        path = path.resolve()
         if path.parent.parent != root or not path.is_dir():
             raise HTTPException(404, "Trial not found")
         return path
@@ -259,7 +355,7 @@ def register_stream_endpoints(
                 return connection.status()
         return {
             "state": "disconnected",
-            "available": (path / STREAM_HANDLE_NAME).exists(),
+            "available": _has_stream_handle(path),
         }
 
     @app.post(route)
@@ -294,5 +390,5 @@ def register_stream_endpoints(
         await manager.disconnect(path)
         return {
             "state": "disconnected",
-            "available": (path / STREAM_HANDLE_NAME).exists(),
+            "available": _has_stream_handle(path),
         }

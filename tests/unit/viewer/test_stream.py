@@ -1,17 +1,20 @@
 import asyncio
+import builtins
 import contextlib
+import io
 import json
 import os
 import shlex
 import subprocess
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 from urllib.parse import urlparse
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from harbor.environments.ssh import SSHAccess, StreamHandle
@@ -35,7 +38,15 @@ def handle(path: Path) -> StreamHandle:
 
 @pytest.fixture
 def remote(monkeypatch, request):
-    process = SimpleNamespace(returncode=None, stdin=Mock(), wait=AsyncMock())
+    process = SimpleNamespace(
+        returncode=None, stdin=Mock(), terminate=Mock(), kill=Mock()
+    )
+
+    async def wait():
+        process.returncode = 0
+        return 0
+
+    process.wait = AsyncMock(side_effect=wait)
     launch = Mock()
     closed = Mock()
     released = Mock()
@@ -43,6 +54,7 @@ def remote(monkeypatch, request):
     @contextlib.asynccontextmanager
     async def start(command, **kwargs):
         launch(command, **kwargs)
+        process.returncode = None
         try:
             yield process
         finally:
@@ -110,8 +122,13 @@ async def test_connect_uses_shared_ssh_and_cleanup_is_scoped(tmp_path, remote):
     assert remote.access.run.call_args.args[0] == (
         f"umask 077; mkdir -p -- {root} && cat > {root}/stream.sh"
     )
+    stream.httpx.AsyncClient.assert_called_once_with(
+        trust_env=False, timeout=2, follow_redirects=False
+    )
     await connection.close()
     remote.process.stdin.close.assert_called_once()
+    remote.process.terminate.assert_not_called()
+    remote.process.kill.assert_not_called()
     remote.closed.assert_called_once()
     remote.released.assert_called_once()
     assert remote.access.run.call_args.args[0] == f"rm -rf -- {connection.remote_dir}"
@@ -132,6 +149,75 @@ async def test_failed_upload_releases_access_and_partial_files(tmp_path, remote)
     assert cleanup[:3] == ["rm", "-rf", "--"]
     assert PurePosixPath(cleanup[3]).parent == PurePosixPath(remote.scratch_dir)
     remote.released.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "remote",
+    ["", "/", "relative", "/tmp\npath", "/tmp\rpath", "/tmp\0path"],
+    indirect=True,
+)
+async def test_invalid_scratch_dir_does_not_run_commands(tmp_path, remote):
+    handle(tmp_path)
+    manager = StreamManager()
+    with pytest.raises(StreamError):
+        await manager.connect(tmp_path)
+    assert not manager.connections
+    remote.access.run.assert_not_awaited()
+    remote.launch.assert_not_called()
+    remote.released.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "failed_waits, expected_calls",
+    [
+        (0, [call.stdin.close(), call.wait()]),
+        (
+            1,
+            [call.stdin.close(), call.wait(), call.terminate(), call.wait()],
+        ),
+        (
+            2,
+            [
+                call.stdin.close(),
+                call.wait(),
+                call.terminate(),
+                call.wait(),
+                call.kill(),
+                call.wait(),
+            ],
+        ),
+    ],
+)
+async def test_close_waits_before_escalating(
+    tmp_path, monkeypatch, failed_waits, expected_calls
+):
+    process = Mock(returncode=None)
+
+    async def wait():
+        if process.wait.await_count <= failed_waits:
+            raise TimeoutError
+        process.returncode = 0
+        return 0
+
+    process.wait = AsyncMock(side_effect=wait)
+    timeouts = []
+
+    async def wait_for(awaitable, timeout):
+        timeouts.append(timeout)
+        return await awaitable
+
+    monkeypatch.setattr(stream.asyncio, "wait_for", wait_for)
+    connection = StreamConnection(handle(tmp_path))
+    connection.process = process
+    await connection.close()
+    assert process.mock_calls == expected_calls
+    if failed_waits:
+        assert len(timeouts) == 2
+        assert timeouts[0] == 5 and 0 < timeouts[1] < 5
+    else:
+        assert timeouts == [5]
+    assert process.returncode == 0
+    assert connection.process is None
 
 
 async def test_repeated_connect_reuses_editor(tmp_path, remote):
@@ -215,6 +301,123 @@ def test_local_endpoints_never_connect_on_get(tmp_path, monkeypatch):
         connect_mock.assert_not_awaited()
         assert client.post(url).status_code == 200
         connect_mock.assert_awaited_once_with(trial.resolve())
+
+
+@pytest.mark.parametrize("segment", ["", ".", "..", "./name", "a/b", "a\\b", "\0"])
+@pytest.mark.parametrize("argument", ["job", "trial"])
+async def test_stream_route_rejects_invalid_segments(tmp_path, segment, argument):
+    handle(tmp_path / "name/name")
+    if segment == "a\\b" and os.name != "nt":
+        handle(tmp_path / segment / "name")
+        handle(tmp_path / "name" / segment)
+    app = FastAPI()
+    register_stream_endpoints(app, tmp_path, StreamManager())
+    status = next(
+        route.endpoint
+        for route in app.routes
+        if isinstance(route, APIRoute)
+        and "GET" in route.methods
+        and route.path == "/api/jobs/{job_name}/trials/{trial_name}/stream"
+    )
+    request = Request({"type": "http", "client": ("127.0.0.1", 12345)})
+    job, trial = "name", "name"
+    if argument == "job":
+        job = segment
+    else:
+        trial = segment
+    with pytest.raises(HTTPException) as error:
+        await status(job, trial, request)
+    assert error.value.status_code == 404
+    assert error.value.detail == "Trial not found"
+
+
+@pytest.mark.parametrize("linked_segment", ["job", "trial"])
+def test_stream_route_rejects_linked_directories(tmp_path, linked_segment):
+    trial = tmp_path / "job/trial"
+    handle(trial)
+    if linked_segment == "job":
+        (tmp_path / "linked").symlink_to(trial.parent, target_is_directory=True)
+        url = "/api/jobs/linked/trials/trial/stream"
+    else:
+        (trial.parent / "linked").symlink_to(trial, target_is_directory=True)
+        url = "/api/jobs/job/trials/linked/stream"
+    app = FastAPI()
+    register_stream_endpoints(app, tmp_path, StreamManager())
+    with TestClient(app, client=("127.0.0.1", 12345)) as client:
+        response = client.get(url)
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Trial not found"}
+
+
+@pytest.mark.parametrize(
+    "kind", ["symlink", "fifo", "oversized", "invalid_utf8", "directory"]
+)
+def test_connect_rejects_invalid_handle(tmp_path, monkeypatch, kind):
+    trial = (tmp_path / "job/trial").resolve()
+    value = handle(trial)
+    path = trial / stream.STREAM_HANDLE_NAME
+    path.unlink()
+    if kind == "symlink":
+        target = tmp_path / "target.json"
+        target.write_text(value.model_dump_json(), encoding="utf-8")
+        path.symlink_to(target)
+    elif kind == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("FIFOs are not supported")
+        os.mkfifo(path)
+        real_os_open = os.open
+
+        def guarded_os_open(file, flags, *args, **kwargs):
+            if file in (path, str(path)):
+                assert flags & os.O_NONBLOCK
+            return real_os_open(file, flags, *args, **kwargs)
+
+        def guard_open(open_fn):
+            def guarded_open(file, *args, **kwargs):
+                assert file not in (path, str(path))
+                return open_fn(file, *args, **kwargs)
+
+            return guarded_open
+
+        monkeypatch.setattr(os, "open", guarded_os_open)
+        monkeypatch.setattr(io, "open", guard_open(io.open))
+        monkeypatch.setattr(builtins, "open", guard_open(builtins.open))
+    elif kind == "oversized":
+        content = value.model_dump_json().encode("utf-8")
+        monkeypatch.setattr(stream, "MAX_STREAM_HANDLE_BYTES", len(content))
+        path.write_bytes(content + b" ")
+    elif kind == "invalid_utf8":
+        content = value.model_dump_json().encode("utf-8")
+        path.write_bytes(content.replace(b"sandbox-123", b"sandbox-\xff"))
+    else:
+        path.mkdir()
+    acquire = Mock(side_effect=AssertionError("Unexpected sandbox access"))
+    monkeypatch.setattr(stream.EnvironmentFactory, "connect_ssh", acquire)
+    manager = StreamManager()
+    app = FastAPI()
+    register_stream_endpoints(app, tmp_path, manager)
+    with TestClient(app, client=("127.0.0.1", 12345)) as client:
+        url = "/api/jobs/job/trials/trial/stream"
+        assert client.post(url).status_code == 400
+        if kind in ("symlink", "directory"):
+            for response in (client.get(url), client.delete(url)):
+                assert response.status_code == 200
+                assert response.json() == {"state": "disconnected", "available": False}
+    assert not manager.connections
+    acquire.assert_not_called()
+
+
+async def test_connect_accepts_handle_at_size_limit(tmp_path, monkeypatch):
+    value = handle(tmp_path)
+    path = tmp_path / stream.STREAM_HANDLE_NAME
+    monkeypatch.setattr(stream, "MAX_STREAM_HANDLE_BYTES", path.stat().st_size)
+    start = AsyncMock()
+    monkeypatch.setattr(StreamConnection, "start", start)
+    manager = StreamManager()
+    await manager.connect(tmp_path)
+    assert manager.connections[tmp_path].handle == value
+    start.assert_awaited_once()
+    await manager.disconnect(tmp_path)
 
 
 def test_remote_clients_and_cross_site_writes_rejected(tmp_path):
