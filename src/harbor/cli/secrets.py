@@ -7,13 +7,15 @@ on the Hub profile page.
 
 import json
 import os
+import stat
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from uuid import UUID
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from typer import Argument, Option, Typer, confirm
 
@@ -33,6 +35,22 @@ secrets_app.add_typer(
 )
 console = Console()
 
+_MAX_SERVICE_ACCOUNT_KEY_BYTES = 1024 * 1024
+
+
+def _reject_nul(value: str | None, field: str) -> None:
+    if value is not None and "\0" in value:
+        console.print(f"[red]Error:[/red] {field} must not contain NUL bytes.")
+        raise SystemExit(1)
+
+
+def _print_exception(exc: Exception, sensitive_values: tuple[str, ...] = ()) -> None:
+    message = str(exc)
+    for sensitive in sensitive_values:
+        if sensitive:
+            message = message.replace(sensitive, "[redacted]")
+    console.print(f"[red]{escape(message)}[/red]")
+
 
 def _resolve_owner_org(org: str) -> dict[str, Any]:
     from harbor.api.client import create_client
@@ -45,7 +63,7 @@ def _resolve_owner_org(org: str) -> dict[str, Any]:
     try:
         owner_org = run_async(resolve()).model_dump(mode="json", by_alias=True)
     except (AuthenticationError, RuntimeError) as exc:
-        console.print(f"[red]{exc}[/red]")
+        _print_exception(exc)
         raise SystemExit(1) from None
     if owner_org is None or not owner_org.get("id"):
         console.print(
@@ -108,25 +126,23 @@ def add_secret(
     from harbor.hosted.api import ENV_VAR_RE
     from harbor.hosted.secrets import SecretReplacementRequired, set_hosted_secret
 
-    if not ENV_VAR_RE.match(env_var):
+    if not ENV_VAR_RE.fullmatch(env_var) or "\n" in env_var or "\r" in env_var:
         console.print(
             "[red]Error:[/red] env var names look like ANTHROPIC_API_KEY "
             "(uppercase letters, digits, underscores)."
         )
         raise SystemExit(1)
 
+    _reject_nul(label, "--label")
     if org is not None and job_id is not None:
         console.print("[red]Error:[/red] --org cannot be combined with --job.")
         raise SystemExit(1)
-
-    owner_org = _resolve_owner_org(org) if org is not None else None
-    owner_org_id = str(owner_org["id"]) if owner_org is not None else None
 
     if from_env:
         value = os.environ.get(env_var)
         if not value:
             console.print(
-                f"[red]Error:[/red] {env_var} is not set in your environment."
+                f"[red]Error:[/red] {escape(env_var)} is not set in your environment."
             )
             raise SystemExit(1)
     else:
@@ -136,6 +152,13 @@ def add_secret(
         if not value:
             console.print("[red]Error:[/red] no value entered.")
             raise SystemExit(1)
+
+    if "\0" in value:
+        console.print("[red]Error:[/red] secret values must not contain NUL bytes.")
+        raise SystemExit(1)
+
+    owner_org = _resolve_owner_org(org) if org is not None else None
+    owner_org_id = str(owner_org["id"]) if owner_org is not None else None
 
     try:
         try:
@@ -149,8 +172,14 @@ def add_secret(
                 )
             )
         except SecretReplacementRequired as replacement:
-            suffix = f" ending in ****{replacement.last4}" if replacement.last4 else ""
-            console.print(f"An active [bold]{env_var}[/bold]{suffix} already exists.")
+            suffix = (
+                f" ending in ****{escape(replacement.last4)}"
+                if replacement.last4
+                else ""
+            )
+            console.print(
+                f"An active [bold]{escape(env_var)}[/bold]{suffix} already exists."
+            )
             if not yes and not confirm(
                 "Supersede it? The existing value will be revoked immediately"
             ):
@@ -167,19 +196,19 @@ def add_secret(
                 )
             )
     except (AuthenticationError, RuntimeError) as exc:
-        console.print(f"[red]{exc}[/red]")
+        _print_exception(exc, (value,))
         raise SystemExit(1) from None
 
     scope_label = (
-        f"job {secret.job_id}"
+        f"job {escape(str(secret.job_id))}"
         if secret.scope == "job"
-        else f"organization {owner_org.get('name') or org}"
+        else f"organization {escape(str(owner_org.get('name') or org))}"
         if owner_org is not None
         else "your personal organization"
     )
     console.print(
-        f"[green]Stored[/green] [bold]{secret.env_var}[/bold] "
-        f"(****{secret.value_last4 or ''}) for {scope_label}."
+        f"[green]Stored[/green] [bold]{escape(secret.env_var)}[/bold] "
+        f"(****{escape(secret.value_last4 or '')}) for {scope_label}."
     )
 
 
@@ -217,7 +246,7 @@ def list_secrets(
             )
         )
     except (AuthenticationError, RuntimeError) as exc:
-        console.print(f"[red]{exc}[/red]")
+        _print_exception(exc)
         raise SystemExit(1) from None
 
     if not secrets:
@@ -233,15 +262,15 @@ def list_secrets(
     table.add_column("Created", style="dim")
 
     for secret in secrets:
-        scope = f"job {secret.job_id}" if secret.scope == "job" else "user"
+        scope = f"job {escape(str(secret.job_id))}" if secret.scope == "job" else "user"
         status_style = "green" if secret.status == "active" else "dim"
         table.add_row(
-            secret.env_var,
+            escape(secret.env_var),
             scope,
-            secret.provider or "",
-            f"****{secret.value_last4 or ''}",
-            f"[{status_style}]{secret.status}[/{status_style}]",
-            (secret.created_at or "")[:19].replace("T", " "),
+            escape(secret.provider or ""),
+            f"****{escape(secret.value_last4 or '')}",
+            f"[{status_style}]{escape(secret.status)}[/{status_style}]",
+            escape((secret.created_at or "")[:19].replace("T", " ")),
         )
 
     console.print(table)
@@ -289,14 +318,40 @@ def delete_secret(
             )
         )
     except (AuthenticationError, RuntimeError) as exc:
-        console.print(f"[red]{exc}[/red]")
+        _print_exception(exc)
         raise SystemExit(1) from None
 
     if affected == 0:
-        console.print(f"No active secret named [bold]{env_var}[/bold] was found.")
+        console.print(
+            f"No active secret named [bold]{escape(env_var)}[/bold] was found."
+        )
         return
     action = "Purged" if purge else "Revoked"
-    console.print(f"[green]{action}[/green] [bold]{env_var}[/bold].")
+    console.print(f"[green]{action}[/green] [bold]{escape(env_var)}[/bold].")
+
+
+def _read_service_account_file(path: Path) -> bytearray:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        file_info = os.fstat(descriptor)
+        if not stat.S_ISREG(file_info.st_mode):
+            raise ValueError("key file must be a regular file")
+        if file_info.st_size > _MAX_SERVICE_ACCOUNT_KEY_BYTES:
+            raise ValueError("key file exceeds the 1 MiB size limit")
+        data = bytearray()
+        while len(data) <= _MAX_SERVICE_ACCOUNT_KEY_BYTES:
+            chunk = os.read(
+                descriptor,
+                min(64 * 1024, _MAX_SERVICE_ACCOUNT_KEY_BYTES + 1 - len(data)),
+            )
+            if not chunk:
+                break
+            data.extend(chunk)
+        if len(data) > _MAX_SERVICE_ACCOUNT_KEY_BYTES:
+            raise ValueError("key file exceeds the 1 MiB size limit")
+        return data
+    finally:
+        os.close(descriptor)
 
 
 def _read_service_account_key(from_file: Path | None) -> str:
@@ -306,17 +361,37 @@ def _read_service_account_key(from_file: Path | None) -> str:
     callers are pointed at the two supported channels instead of a prompt.
     """
     if from_file is not None:
-        if not from_file.exists():
-            console.print(f"[red]Error:[/red] key file not found: {from_file}")
-            raise SystemExit(1)
-        return from_file.read_text()
+        try:
+            return _read_service_account_file(from_file).decode("utf-8")
+        except FileNotFoundError:
+            console.print(
+                f"[red]Error:[/red] key file not found: {escape(str(from_file))}"
+            )
+            raise SystemExit(1) from None
+        except UnicodeDecodeError:
+            console.print(
+                f"[red]Error:[/red] key file must be valid UTF-8: "
+                f"{escape(str(from_file))}"
+            )
+            raise SystemExit(1) from None
+        except ValueError as exc:
+            console.print(
+                f"[red]Error:[/red] {escape(str(exc))}: {escape(str(from_file))}"
+            )
+            raise SystemExit(1) from None
+        except OSError as exc:
+            console.print(
+                f"[red]Error:[/red] could not read key file {escape(str(from_file))}: "
+                f"{escape(exc.strerror or str(exc))}"
+            )
+            raise SystemExit(1) from None
     if sys.stdin.isatty():
         console.print(
             "[red]Error:[/red] pass the service-account key with "
             "--from-file key.json (or pipe it on stdin)."
         )
         raise SystemExit(1)
-    return sys.stdin.read()
+    return cast(str, sys.stdin.read())
 
 
 @registry_app.command("add")
@@ -369,6 +444,7 @@ def add_registry_credential_cmd(
         parse_service_account_json,
     )
 
+    _reject_nul(registry_host, "registry host")
     if not GAR_HOST_RE.match(registry_host):
         console.print(
             "[red]Error:[/red] registry host must be a Google Artifact Registry "
@@ -376,14 +452,17 @@ def add_registry_credential_cmd(
         )
         raise SystemExit(1)
 
+    _reject_nul(name, "--name")
     raw_key = _read_service_account_key(from_file)
+    _reject_nul(raw_key, "service-account JSON")
     try:
         normalized, fingerprint = parse_service_account_json(raw_key)
     except ValueError as exc:
-        console.print(f"[red]Error:[/red] {exc}")
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise SystemExit(1) from None
 
     display_name = name or fingerprint
+    _reject_nul(display_name, "display name")
     if not display_name or len(display_name) > MAX_DISPLAY_NAME_LENGTH:
         console.print(
             f"[red]Error:[/red] --name must be 1-{MAX_DISPLAY_NAME_LENGTH} characters."
@@ -397,12 +476,12 @@ def add_registry_credential_cmd(
             )
         except RegistryCredentialReplacementRequired as replacement:
             identity = (
-                f" (existing identity {replacement.fingerprint})"
+                f" (existing identity {escape(replacement.fingerprint)})"
                 if replacement.fingerprint
                 else ""
             )
             console.print(
-                f"A registry secret named [bold]{display_name}[/bold]"
+                f"A registry secret named [bold]{escape(display_name)}[/bold]"
                 f" already exists{identity}."
             )
             if not yes and not confirm(
@@ -419,18 +498,18 @@ def add_registry_credential_cmd(
                 )
             )
     except (AuthenticationError, RuntimeError) as exc:
-        console.print(f"[red]{exc}[/red]")
+        _print_exception(exc, (raw_key, normalized))
         raise SystemExit(1) from None
 
     console.print(
         f"[green]Stored[/green] registry secret "
-        f"[bold]{credential.display_name}[/bold] for "
-        f"[cyan]{credential.registry_host}[/cyan] "
-        f"(service account {credential.fingerprint})."
+        f"[bold]{escape(credential.display_name)}[/bold] for "
+        f"[cyan]{escape(credential.registry_host)}[/cyan] "
+        f"(service account {escape(str(credential.fingerprint))})."
     )
     console.print(
         "Select it at launch with --registry-secret "
-        f"'{credential.registry_host}={credential.display_name}' if you add "
+        f"'{escape(credential.registry_host)}={escape(credential.display_name)}' if you add "
         "more credentials for this host."
     )
 
@@ -454,7 +533,7 @@ def list_registry_credentials_cmd(
             list_registry_credentials(status="all" if show_all else "active")
         )
     except (AuthenticationError, RuntimeError) as exc:
-        console.print(f"[red]{exc}[/red]")
+        _print_exception(exc)
         raise SystemExit(1) from None
 
     if as_json:
@@ -482,12 +561,12 @@ def list_registry_credentials_cmd(
     for credential in credentials:
         status_style = "green" if credential.status == "active" else "dim"
         table.add_row(
-            credential.registry_host,
-            credential.display_name,
-            credential.fingerprint or "",
-            f"[{status_style}]{credential.status}[/{status_style}]",
-            (credential.created_at or "")[:19].replace("T", " "),
-            credential.id,
+            escape(credential.registry_host),
+            escape(credential.display_name),
+            escape(credential.fingerprint or ""),
+            f"[{status_style}]{escape(credential.status)}[/{status_style}]",
+            escape((credential.created_at or "")[:19].replace("T", " ")),
+            escape(credential.id),
         )
 
     console.print(table)
@@ -521,6 +600,7 @@ def delete_registry_credential_cmd(
         list_registry_credentials,
     )
 
+    _reject_nul(credential, "credential ID or display name")
     try:
         credential_id = str(UUID(credential))
     except ValueError:
@@ -531,33 +611,35 @@ def delete_registry_credential_cmd(
                 list_registry_credentials(status="all" if purge else "active")
             )
         except (AuthenticationError, RuntimeError) as exc:
-            console.print(f"[red]{exc}[/red]")
+            _print_exception(exc)
             raise SystemExit(1) from None
         matches = [c for c in candidates if c.display_name == credential]
         if not matches:
             console.print(
                 f"[red]Error:[/red] no registry secret named "
-                f"[bold]{credential}[/bold] was found."
+                f"[bold]{escape(credential)}[/bold] was found."
             )
             raise SystemExit(1)
         if len(matches) > 1:
             console.print(
                 f"[red]Error:[/red] several credentials are named "
-                f"[bold]{credential}[/bold]; pass an ID instead:"
+                f"[bold]{escape(credential)}[/bold]; pass an ID instead:"
             )
             for match in matches:
-                console.print(f"  {match.id}  {match.registry_host}  [{match.status}]")
+                console.print(
+                    escape(f"  {match.id}  {match.registry_host}  [{match.status}]")
+                )
             raise SystemExit(1)
         credential_id = matches[0].id
 
     try:
         affected = run_async(delete_registry_credential(credential_id, purge=purge))
     except (AuthenticationError, RuntimeError) as exc:
-        console.print(f"[red]{exc}[/red]")
+        _print_exception(exc)
         raise SystemExit(1) from None
 
     if affected == 0:
         console.print("No matching credential was deleted (it may already be revoked).")
         return
     action = "Purged" if purge else "Revoked"
-    console.print(f"[green]{action}[/green] registry secret {credential_id}.")
+    console.print(f"[green]{action}[/green] registry secret {escape(credential_id)}.")
