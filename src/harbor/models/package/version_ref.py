@@ -10,7 +10,7 @@ from typing import override
 import re
 from enum import Enum
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 __all__ = [
     "RefType",
@@ -21,7 +21,8 @@ __all__ = [
 
 # Tag constraints: lowercase alphanumeric + hyphens + dots.
 # Cannot be a pure integer. Cannot start with "sha256:".
-_TAG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9.\-]*$")
+_TAG_PATTERN = re.compile(r"[a-z0-9][a-z0-9.\-]*\Z")
+_DIGEST_PATTERN = re.compile(r"sha256:[0-9a-fA-F]+\Z")
 
 
 class RefType(str, Enum):
@@ -30,6 +31,29 @@ class RefType(str, Enum):
     TAG = "tag"
     REVISION = "revision"
     DIGEST = "digest"
+
+
+def _classify_ref(ref: str) -> RefType:
+    if not ref:
+        raise ValueError("Version reference cannot be empty")
+
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in ref):
+        raise ValueError(
+            f"Version reference cannot contain whitespace or ASCII control characters. Got: {ref!r}"
+        )
+
+    if ref.startswith("sha256:"):
+        if not _DIGEST_PATTERN.fullmatch(ref):
+            raise ValueError(
+                "Digest reference must use 'sha256:' followed by one or more "
+                f"hexadecimal characters. Got: {ref!r}"
+            )
+        return RefType.DIGEST
+
+    if ref.isascii() and ref.isdigit():
+        return RefType.REVISION
+
+    return RefType.TAG
 
 
 class VersionRef(BaseModel):
@@ -46,6 +70,16 @@ class VersionRef(BaseModel):
     type: RefType
     value: str
 
+    @model_validator(mode="after")
+    def validate_type_and_value(self) -> "VersionRef":
+        expected_type = _classify_ref(self.value)
+        if self.type != expected_type:
+            raise ValueError(
+                f"Version reference value {self.value!r} requires type "
+                f"{expected_type.value}, not {self.type.value}"
+            )
+        return self
+
     @classmethod
     def parse(cls, ref: str | None) -> "VersionRef":
         """Parse a version reference string.
@@ -60,16 +94,7 @@ class VersionRef(BaseModel):
         if ref is None or ref == "" or ref == "latest":
             return cls(type=RefType.TAG, value="latest")
 
-        # Pure integer -> revision
-        if ref.isdigit():
-            return cls(type=RefType.REVISION, value=ref)
-
-        # sha256: prefix -> digest
-        if ref.startswith("sha256:"):
-            return cls(type=RefType.DIGEST, value=ref)
-
-        # Everything else -> tag
-        return cls(type=RefType.TAG, value=ref)
+        return cls(type=_classify_ref(ref), value=ref)
 
     @property
     def revision(self) -> int:
@@ -103,7 +128,7 @@ def validate_tag(tag: str) -> str:
     if not tag:
         raise ValueError("Tag name cannot be empty")
 
-    if tag.isdigit():
+    if tag.isascii() and tag.isdigit():
         raise ValueError(
             f"Tag name cannot be a pure integer (would conflict with revision numbers). Got: {tag}"
         )
@@ -113,7 +138,7 @@ def validate_tag(tag: str) -> str:
             f"Tag name cannot start with 'sha256:' (reserved for digest references). Got: {tag}"
         )
 
-    if not _TAG_PATTERN.match(tag):
+    if not _TAG_PATTERN.fullmatch(tag):
         raise ValueError(
             f"Tag name must be lowercase alphanumeric with hyphens and dots only. Got: {tag}"
         )
@@ -123,7 +148,13 @@ def validate_tag(tag: str) -> str:
 
 def normalize_content_hash(raw: str) -> str:
     """Return an unprefixed, lowercase package content digest."""
-    return raw.strip().lower().removeprefix("sha256:")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        raise ValueError("Content hash cannot contain ASCII control characters")
+
+    normalized = raw.strip().lower().removeprefix("sha256:")
+    if not normalized:
+        raise ValueError("Content hash cannot be empty")
+    return normalized
 
 
 def format_content_hash(raw: str) -> str:
