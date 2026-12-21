@@ -4,15 +4,17 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from harbor.models.trajectories.agent import AtifIdentifier
+
 
 class ToolCall(BaseModel):
     """A tool call within a step."""
 
-    tool_call_id: str = Field(
+    tool_call_id: AtifIdentifier = Field(
         default=...,
         description="Unique identifier for this specific tool call",
     )
-    function_name: str = Field(
+    function_name: AtifIdentifier = Field(
         default=...,
         description="The name of the function or tool being invoked",
     )

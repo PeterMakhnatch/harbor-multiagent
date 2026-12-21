@@ -1,3 +1,5 @@
+import os
+import unicodedata
 from pathlib import Path
 
 
@@ -14,7 +16,12 @@ class DatasetPaths:
     README_FILENAME = "README.md"
 
     def __init__(self, dataset_dir: Path | str):
-        self.dataset_dir = Path(dataset_dir).resolve()
+        raw_path = os.fspath(dataset_dir)
+        if not raw_path.strip():
+            raise ValueError("Dataset path must not be blank.")
+        if any(unicodedata.category(char) == "Cc" for char in raw_path):
+            raise ValueError("Dataset path must not contain control characters.")
+        self.dataset_dir = Path(raw_path).resolve()
 
     @property
     def manifest_path(self) -> Path:

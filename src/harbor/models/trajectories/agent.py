@@ -1,22 +1,34 @@
 """Agent configuration model for ATIF trajectories."""
 
-from typing import Any
+from typing import Annotated, Any
+from unicodedata import category
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+
+
+def _validate_identifier(value: str) -> str:
+    if not value.strip() or any(category(char) == "Cc" for char in value):
+        raise ValueError(
+            "Identifier must be non-blank and contain no control characters"
+        )
+    return value
+
+
+AtifIdentifier = Annotated[str, AfterValidator(_validate_identifier)]
 
 
 class Agent(BaseModel):
     """Agent configuration."""
 
-    name: str = Field(
+    name: AtifIdentifier = Field(
         default=...,
         description="The name of the agent system",
     )
-    version: str = Field(
+    version: AtifIdentifier = Field(
         default=...,
         description="The version identifier of the agent system",
     )
-    model_name: str | None = Field(
+    model_name: AtifIdentifier | None = Field(
         default=None,
         description="Default LLM model used for this trajectory",
     )
