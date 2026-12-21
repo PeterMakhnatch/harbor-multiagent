@@ -9,6 +9,7 @@ from harbor.job_plan import JobPlan
 from harbor.models.agent.context import AgentContext
 from harbor.models.job.config import JobConfig
 from harbor.models.job.lock import TaskLock, TrialLock, VerifierLock
+from harbor.models.job.result import JobResult, JobStats
 from harbor.models.trial.config import (
     AgentConfig,
     EnvironmentConfig,
@@ -136,7 +137,7 @@ def _result(**kwargs) -> TrialResult:
     )
 
 
-def _seat(seat: str, under_test: bool, cost: float, **kwargs) -> SeatResult:
+def _seat(seat: str, under_test: bool, cost: float | None, **kwargs) -> SeatResult:
     return SeatResult(
         seat=seat,
         under_test=under_test,
@@ -172,19 +173,101 @@ def test_token_and_cost_totals_sum_every_seat():
 
 def test_cost_is_unknown_when_a_seat_that_ran_a_model_has_none():
     priced = _seat("maya", True, 0.5)
-    unpriced = _seat("raj", False, 0.25)
+    unpriced = _seat("raj", False, None)
     unpriced.agent_info = AgentInfo(
         name="pi", version="1", model_info=ModelInfo(name="m", provider="p")
     )
-    unpriced.agent_result.cost_usd = None
-    oracle = _seat("lee", False, 0.25)
-    oracle.agent_result.cost_usd = None
+    oracle = _seat("lee", False, None)
 
     unknown = _result(seat_results=[priced, unpriced])
     no_model = _result(seat_results=[priced, oracle])
 
     assert unknown.compute_token_cost_totals() == (20, None, 4, None)
     assert no_model.compute_token_cost_totals() == (20, None, 4, 0.5)
+
+
+def _team_trial(name: str, cost: float, support_cost: float | None) -> TrialResult:
+    support = _seat("raj", False, support_cost)
+    support.agent_info = AgentInfo(
+        name="pi", version="1", model_info=ModelInfo(name="m")
+    )
+    result = _result(seat_results=[_seat("maya", True, cost), support])
+    result.trial_name = name
+    return result
+
+
+@pytest.mark.parametrize("partial_first", [False, True])
+def test_job_keeps_known_charges_without_claiming_a_complete_cost(partial_first):
+    trials = [_team_trial("one", 0.5, 0.25), _team_trial("two", 1.0, None)]
+    if partial_first:
+        trials.reverse()
+
+    stats = JobStats.from_trial_results(trials)
+
+    assert stats.cost_usd is None
+    assert stats.partial_cost is not None
+    assert stats.partial_cost.n_unpriced_trials == 1
+    assert stats.partial_cost.known_cost_usd == 1.75
+    assert stats.model_dump(mode="json")["partial_cost"]["known_cost_usd"] == 1.75
+    assert (stats.n_input_tokens, stats.n_output_tokens) == (40, 8)
+
+
+def test_job_retries_restore_the_full_cost_only_after_all_seats_report():
+    priced = _team_trial("one", 0.5, 0.25)
+    missing = _team_trial("two", 1.0, None)
+    another = _team_trial("one", 0.5, None)
+    stats = JobStats.from_trial_results([priced, missing])
+    stats.update_trial(another, priced)
+    job = JobResult(
+        id=uuid4(),
+        started_at=datetime.now(timezone.utc),
+        n_total_trials=2,
+        stats=stats,
+    )
+    stats = JobResult.model_validate_json(job.model_dump_json()).stats
+
+    assert stats.cost_usd is None
+    assert stats.partial_cost is not None
+    assert stats.partial_cost.n_unpriced_trials == 2
+    assert stats.partial_cost.known_cost_usd == 1.5
+
+    stats.update_trial(priced, another)
+    assert stats.cost_usd is None
+    assert stats.partial_cost is not None
+    assert stats.partial_cost.known_cost_usd == 1.75
+
+    stats.update_trial(_team_trial("two", 1.0, 0.0), missing)
+    assert stats.cost_usd == 1.75
+    assert "partial_cost" not in stats.model_dump()
+    assert stats.n_completed_trials == 2
+    assert stats.n_input_tokens == 40
+
+
+def test_retry_removing_the_only_unpriced_team_leaves_no_charge():
+    priced = _team_trial("one", 0.5, 0.25)
+    missing = _team_trial("one", 1.0, None)
+    stats = JobStats.from_trial_results([priced])
+    stats.update_trial(missing, priced)
+
+    assert stats.cost_usd is None
+    assert stats.partial_cost is not None
+    assert stats.partial_cost.known_cost_usd == 1.0
+    stats.remove_trial(missing)
+    assert stats.cost_usd is None
+    assert stats.partial_cost is None
+
+
+def test_removing_an_unpriced_team_does_not_invent_a_price_for_other_trials():
+    missing = _team_trial("two", 1.0, None)
+    ordinary = _result(agent_result=AgentContext(n_input_tokens=3))
+    stats = JobStats.from_trial_results([ordinary, missing])
+
+    stats.remove_trial(missing)
+    assert stats.cost_usd is None
+    assert "partial_cost" not in stats.model_dump()
+    stats.increment(_result(agent_result=AgentContext(cost_usd=0.25)))
+    assert stats.cost_usd == 0.25
+    assert "partial_cost" not in stats.model_dump()
 
 
 def test_seat_exceptions_count_as_recorded_exceptions():
