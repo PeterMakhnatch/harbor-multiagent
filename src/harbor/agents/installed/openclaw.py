@@ -3,6 +3,7 @@
 import copy
 import inspect
 import json
+import os
 import shlex
 from dataclasses import replace
 from pathlib import Path
@@ -38,6 +39,54 @@ from harbor.models.trajectories import (
 from harbor.utils.trajectory_utils import format_trajectory_json
 
 OPENCLAW_AGENT_SETUP_TIMEOUT_SEC = 1200.0
+_JSON_ERRORS = (json.JSONDecodeError, ValueError, RecursionError)
+
+
+def _non_negative_int(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _token_counts(usage: Any):
+    counts = usage if isinstance(usage, dict) else {}
+    return (
+        _non_negative_int(counts.get(key))
+        for key in ("input", "output", "cacheRead", "cacheWrite", "total")
+    )
+
+
+def _usage_extra(cache_write: int, total: int) -> dict[str, int] | None:
+    extra = {"cache_write_tokens": cache_write} if cache_write else {}
+    if total:
+        extra["total_tokens"] = total
+    return extra or None
+
+
+def _tool_arguments(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = json.loads(raw)
+        except _JSON_ERRORS:
+            return {"raw": raw}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _regular_file(path: Path, logs_dir: Path) -> Path | None:
+    try:
+        root = logs_dir.resolve(strict=False)
+        if not logs_dir.is_symlink() and path.parent.resolve().is_relative_to(root):
+            target = path.resolve(strict=True)
+            if target.is_relative_to(root) and target.is_file():
+                return target
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _read_text(path: Path | None) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace") if path else ""
+    except (OSError, UnicodeError):
+        return ""
 
 
 def openclaw_session_jsonl_to_atif_steps(
@@ -45,6 +94,7 @@ def openclaw_session_jsonl_to_atif_steps(
     *,
     instruction: str,
     model_name: str,
+    logs_dir: Path | None = None,
 ) -> list[Step] | None:
     """Map "openclaw.session.jsonl" message lines to ATIF "Step" objects (optional).
 
@@ -54,10 +104,7 @@ def openclaw_session_jsonl_to_atif_steps(
     "Step" construction.
     """
     path = Path(path)
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
+    lines = _read_text(_regular_file(path, logs_dir or path.parent)).splitlines()
 
     def _text_from_content(content: Any) -> str:
         if isinstance(content, str):
@@ -83,22 +130,12 @@ def openclaw_session_jsonl_to_atif_steps(
             if p.get("type") == "text" and isinstance(p.get("text"), str):
                 texts.append(p["text"])
             elif p.get("type") == "toolCall" and isinstance(p.get("name"), str):
-                raw = p.get("arguments", "")
-                if isinstance(raw, str):
-                    try:
-                        args: dict[str, Any] = json.loads(raw) if raw.strip() else {}
-                    except json.JSONDecodeError:
-                        args = {"raw": raw}
-                elif isinstance(raw, dict):
-                    args = raw
-                else:
-                    args = {}
                 cid = p.get("id")
                 tools.append(
                     ToolCall(
                         tool_call_id=str(cid) if cid is not None else "",
                         function_name=p["name"],
-                        arguments=args,
+                        arguments=_tool_arguments(p.get("arguments")),
                     )
                 )
         return "".join(texts), tools
@@ -106,17 +143,14 @@ def openclaw_session_jsonl_to_atif_steps(
     def _usage_metrics(usage: Any) -> Metrics | None:
         if not isinstance(usage, dict):
             return None
-        inp = int(usage.get("input") or 0)
-        out = int(usage.get("output") or 0)
-        cr = int(usage.get("cacheRead") or 0)
-        cw = int(usage.get("cacheWrite") or 0)
-        if not (inp or out or cr):
+        inp, out, cr, cw, total = _token_counts(usage)
+        if not (inp or out or cr or cw or total):
             return None
         return Metrics(
             prompt_tokens=inp + cr or None,
             completion_tokens=out or None,
             cached_tokens=cr or None,
-            extra=({"cache_write_tokens": cw} if cw else None),
+            extra=_usage_extra(cw, total),
         )
 
     rows: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -126,9 +160,9 @@ def openclaw_session_jsonl_to_atif_steps(
             continue
         try:
             rec = json.loads(line)
-        except json.JSONDecodeError:
+        except _JSON_ERRORS:
             continue
-        if rec.get("type") != "message":
+        if not isinstance(rec, dict) or rec.get("type") != "message":
             continue
         inner = rec.get("message")
         if not isinstance(inner, dict):
@@ -240,7 +274,7 @@ def _openclaw_decode_last_json_dict_suffix(raw: str):
             continue
         try:
             obj, consumed = dec.raw_decode(text[start:])
-        except (json.JSONDecodeError, ValueError):
+        except _JSON_ERRORS:
             continue
         if not isinstance(obj, dict):
             continue
@@ -699,15 +733,16 @@ class OpenClaw(BaseInstalledAgent):
         try:
             parsed = json.loads(text)
             return parsed if isinstance(parsed, dict) else None
-        except json.JSONDecodeError:
+        except _JSON_ERRORS:
             pass
         return _openclaw_decode_last_json_dict_suffix(text)
 
+    def _contained_file(self, path: Path) -> Path | None:
+        return _regular_file(path, self.logs_dir)
+
     def _parse_stdout(self) -> dict[str, Any] | None:
         output_path = self.logs_dir / "openclaw.txt"
-        if not output_path.exists():
-            return None
-        return self._load_json_object(output_path.read_text())
+        return self._load_json_object(_read_text(self._contained_file(output_path)))
 
     @staticmethod
     def _provider_env_prefix(provider: str) -> str:
@@ -843,14 +878,9 @@ class OpenClaw(BaseInstalledAgent):
             and isinstance(agent_meta.get("sessionId"), str)
             else None
         ) or "unknown"
-        usage_fm: dict[str, Any] | None = None
-        if isinstance(agent_meta, dict):
-            u2 = agent_meta.get("usage")
-            if isinstance(u2, dict):
-                usage_fm = u2
-        input_tok_fm = int(usage_fm.get("input") or 0) if usage_fm else 0
-        output_tok_fm = int(usage_fm.get("output") or 0) if usage_fm else 0
-        cache_read_fm = int(usage_fm.get("cacheRead") or 0) if usage_fm else 0
+        input_tok_fm, output_tok_fm, cache_read_fm, _, _ = _token_counts(
+            agent_meta.get("usage") if isinstance(agent_meta, dict) else None
+        )
         prompt_fm = input_tok_fm + cache_read_fm
         final_metrics = FinalMetrics(
             total_prompt_tokens=prompt_fm or None,
@@ -919,48 +949,29 @@ class OpenClaw(BaseInstalledAgent):
                 name = c.get("name")
                 if not isinstance(name, str):
                     continue
-                args_raw = c.get("arguments", "")
-                if isinstance(args_raw, str):
-                    try:
-                        args: dict[str, Any] = (
-                            json.loads(args_raw) if args_raw.strip() else {}
-                        )
-                    except json.JSONDecodeError:
-                        args = {"raw": args_raw}
-                elif isinstance(args_raw, dict):
-                    args = args_raw
-                else:
-                    args = {}
                 cid = c.get("id")
                 calls.append(
                     ToolCall(
                         tool_call_id=str(cid) if cid is not None else "",
                         function_name=name,
-                        arguments=args,
+                        arguments=_tool_arguments(c.get("arguments")),
                     )
                 )
             if calls:
                 tool_calls = calls
 
-        usage: dict[str, Any] | None = None
-        if isinstance(agent_meta, dict):
-            u = agent_meta.get("usage")
-            if isinstance(u, dict):
-                usage = u
-
-        input_tok = int(usage.get("input") or 0) if usage else 0
-        output_tok = int(usage.get("output") or 0) if usage else 0
-        cache_read = int(usage.get("cacheRead") or 0) if usage else 0
-        cache_write = int(usage.get("cacheWrite") or 0) if usage else 0
+        input_tok, output_tok, cache_read, cache_write, total = _token_counts(
+            agent_meta.get("usage") if isinstance(agent_meta, dict) else None
+        )
 
         prompt_for_metrics = input_tok + cache_read
         step_metrics: Metrics | None = None
-        if input_tok or output_tok or cache_read:
+        if input_tok or output_tok or cache_read or cache_write or total:
             step_metrics = Metrics(
                 prompt_tokens=prompt_for_metrics or None,
                 completion_tokens=output_tok or None,
                 cached_tokens=cache_read or None,
-                extra=({"cache_write_tokens": cache_write} if cache_write else None),
+                extra=_usage_extra(cache_write, total),
             )
 
         steps: list[Step] = [
@@ -1005,17 +1016,21 @@ class OpenClaw(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        try:
+            if self.logs_dir.is_symlink() or not self.logs_dir.is_dir():
+                return
+            if trajectory_path.is_symlink() or trajectory_path.is_file():
+                trajectory_path.unlink()
+        except OSError as exc:
+            self.logger.debug("Could not remove stale OpenClaw trajectory: %s", exc)
+
         envelope = self._parse_stdout()
         if not envelope:
             return
 
         instruction_path = self.logs_dir / "instruction.txt"
-        instruction = ""
-        try:
-            if instruction_path.exists():
-                instruction = instruction_path.read_text()
-        except OSError:
-            pass
+        instruction = _read_text(self._contained_file(instruction_path))
 
         try:
             trajectory = None
@@ -1023,6 +1038,7 @@ class OpenClaw(BaseInstalledAgent):
                 session_path = self.logs_dir / "openclaw.session.jsonl"
                 session_steps = openclaw_session_jsonl_to_atif_steps(
                     session_path,
+                    logs_dir=self.logs_dir,
                     instruction=instruction,
                     model_name=self.model_name or "",
                 )
@@ -1039,11 +1055,12 @@ class OpenClaw(BaseInstalledAgent):
         if not trajectory:
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            with open(
+                os.open(trajectory_path, flags, 0o644), "w", encoding="utf-8"
+            ) as f:
+                f.write(format_trajectory_json(trajectory.to_json_dict()))
             self.logger.debug(f"Wrote OpenClaw trajectory to {trajectory_path}")
         except OSError as exc:
             self.logger.debug(
