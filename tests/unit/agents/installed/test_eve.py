@@ -812,3 +812,195 @@ def test_convert_events_to_trajectory_preserves_failure_event(temp_dir, failure_
     assert trajectory is not None
     assert trajectory.steps[-1].source == "system"
     assert trajectory.steps[-1].message == f"{failure_type}: boom"
+
+
+@pytest.fixture
+def post_run_eve(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    return Eve(logs_dir=logs, path=_write_eve_project(tmp_path / "project"))
+
+
+def _completed_event(**usage):
+    return {"type": "message.completed", "data": {"message": "Done", "usage": usage}}
+
+
+@pytest.mark.parametrize("kind", ["external_symlink", "directory"])
+def test_post_run_skips_uncontained_or_nonregular_inputs(post_run_eve, tmp_path, kind):
+    logs = post_run_eve.logs_dir
+    for filename, record in (
+        ("eve-result.json", {"message": "outside", "usage": {"inputTokens": 11}}),
+        ("eve-events.ndjson", _completed_event(inputTokens=13)),
+    ):
+        if kind == "external_symlink":
+            target = tmp_path / filename
+            target.write_text(json.dumps(record))
+            (logs / filename).symlink_to(target)
+        else:
+            (logs / filename).mkdir()
+
+    context = AgentContext()
+    post_run_eve.populate_context_post_run(context)
+
+    assert context.is_empty()
+    assert not (logs / "trajectory.json").exists()
+
+
+@pytest.mark.parametrize("has_events", [False, True])
+def test_post_run_unlinks_stale_trajectory_symlink(post_run_eve, tmp_path, has_events):
+    logs = post_run_eve.logs_dir
+    outside = tmp_path / "previous.json"
+    outside.write_text("unchanged")
+    trajectory = logs / "trajectory.json"
+    trajectory.symlink_to(outside)
+    if has_events:
+        _write_events(logs / "records", [_completed_event(inputTokens=7)])
+        (logs / "eve-events.ndjson").symlink_to("records")
+
+    post_run_eve.populate_context_post_run(AgentContext())
+
+    assert outside.read_text() == "unchanged"
+    assert not trajectory.is_symlink()
+    if has_events:
+        metrics = json.loads(trajectory.read_text())["final_metrics"]
+        assert metrics["total_prompt_tokens"] == 7
+    else:
+        assert not trajectory.exists()
+
+
+def test_post_run_recovers_utf8_text_from_result_and_events(post_run_eve):
+    logs = post_run_eve.logs_dir
+    (logs / "eve-result.json").write_bytes(b'{"message":"result\xff"}')
+    (logs / "eve-events.ndjson").write_bytes(
+        b'{"type":"message.completed","data":{"message":"event\xff"}}\n'
+    )
+    context = AgentContext()
+
+    post_run_eve.populate_context_post_run(context)
+
+    assert context.metadata["answer_written"] == "result\ufffd"
+    steps = json.loads((logs / "trajectory.json").read_text())["steps"]
+    assert [step["message"] for step in steps] == ["event\ufffd"]
+
+
+def test_post_run_skips_deep_json_without_losing_other_events(post_run_eve):
+    logs = post_run_eve.logs_dir
+    nested = b'{"nested":' + b"[" * 10_000 + b"]" * 10_000 + b"}"
+    (logs / "eve-result.json").write_bytes(nested)
+    first = json.dumps(_completed_event(inputTokens=3)).encode()
+    last = json.dumps(_completed_event(inputTokens=5)).encode()
+    (logs / "eve-events.ndjson").write_bytes(b"\n".join((first, nested, last)))
+    context = AgentContext(metadata={"answer_written": "prior"})
+
+    post_run_eve.populate_context_post_run(context)
+
+    assert context.metadata == {"answer_written": "prior"}
+    assert context.n_input_tokens == 8
+
+
+@pytest.mark.parametrize(
+    ("tokens", "cost"),
+    [
+        (True, True),
+        (-1, -0.5),
+        ("3", "1"),
+        (2.0, float("nan")),
+        (False, float("inf")),
+        (3.5, 10**400),
+    ],
+)
+def test_post_run_rejects_invalid_result_and_event_usage(post_run_eve, tokens, cost):
+    logs = post_run_eve.logs_dir
+    usage = {
+        "inputTokens": tokens,
+        "outputTokens": tokens,
+        "cachedTokens": tokens,
+        "costUsd": cost,
+    }
+    (logs / "eve-result.json").write_text(json.dumps({"usage": usage}))
+    _write_events(logs / "eve-events.ndjson", [_completed_event(**usage)])
+    context = AgentContext()
+
+    post_run_eve.populate_context_post_run(context)
+
+    assert context.n_input_tokens is None
+    assert context.n_output_tokens is None
+    assert context.n_cache_tokens is None
+    assert context.cost_usd is None
+    trajectory = json.loads((logs / "trajectory.json").read_text())
+    assert "metrics" not in trajectory["steps"][0]
+    assert trajectory["final_metrics"] == {"total_steps": 1}
+
+
+def test_post_run_cost_sum_overflow_keeps_tokens(post_run_eve):
+    logs = post_run_eve.logs_dir
+    event = _completed_event(
+        inputTokens=7, outputTokens=3, cachedTokens=2, costUsd=1e308
+    )
+    _write_events(logs / "eve-events.ndjson", [event, event])
+    context = AgentContext()
+
+    post_run_eve.populate_context_post_run(context)
+
+    assert (
+        context.n_input_tokens,
+        context.n_output_tokens,
+        context.n_cache_tokens,
+    ) == (14, 6, 4)
+    assert context.cost_usd is None
+    trajectory = json.loads((logs / "trajectory.json").read_text())
+    assert trajectory["steps"][0]["metrics"]["cost_usd"] == 1e308
+    assert "total_cost_usd" not in trajectory["final_metrics"]
+
+
+def test_post_run_preserves_metrics_when_trajectory_cannot_be_created(post_run_eve):
+    logs = post_run_eve.logs_dir
+    trajectory = logs / "trajectory.json"
+    trajectory.mkdir()
+    (logs / "eve-result.json").write_text(json.dumps({"usage": {"cachedTokens": 2}}))
+    event = _completed_event(inputTokens=7, outputTokens=3, costUsd=0.25)
+    _write_events(logs / "eve-events.ndjson", [event])
+    context = AgentContext()
+
+    post_run_eve.populate_context_post_run(context)
+
+    assert trajectory.is_dir()
+    assert context.n_input_tokens == 7
+    assert context.n_output_tokens == 3
+    assert context.n_cache_tokens == 2
+    assert context.cost_usd == 0.25
+
+
+def test_trajectory_parent_must_be_inside_logs(post_run_eve, tmp_path, monkeypatch):
+    logs = post_run_eve.logs_dir
+    outside = tmp_path / "trajectory.json"
+    outside.write_text("unchanged")
+    (logs / "archive").symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setattr(post_run_eve, "_TRAJECTORY_FILENAME", "archive/trajectory.json")
+    _write_events(logs / "eve-events.ndjson", [_completed_event(inputTokens=7)])
+    context = AgentContext()
+
+    post_run_eve.populate_context_post_run(context)
+
+    assert outside.read_text() == "unchanged"
+    assert context.n_input_tokens == 7
+
+
+def test_trajectory_creation_preserves_competing_file(post_run_eve, monkeypatch):
+    logs = post_run_eve.logs_dir
+    trajectory = logs / "trajectory.json"
+    trajectory.write_text("previous run")
+    _write_events(logs / "eve-events.ndjson", [_completed_event(inputTokens=7)])
+    real_open = os.open
+
+    def competing_open(path, flags, mode):
+        with trajectory.open("x") as other:
+            other.write("competing file")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(eve_module.os, "open", competing_open)
+    context = AgentContext()
+    post_run_eve.populate_context_post_run(context)
+
+    assert trajectory.read_text() == "competing file"
+    assert context.n_input_tokens == 7
