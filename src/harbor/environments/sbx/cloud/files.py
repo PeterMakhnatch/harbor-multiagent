@@ -5,24 +5,54 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import BinaryIO
+from typing import IO
 from uuid import uuid4
 
 import httpx
 from python_multipart.multipart import MultipartParser, parse_options_header
 
 from ..errors import operation_timeout
+from . import http
 from .client import Clients
 from .http import EndpointClient, rejected_before_admission, retry, transient_read
 
 _CHUNK_BYTES = 64 * 1024
 _CONTROL_BYTES = 64 * 1024
 _HEADER_BYTES = 8 * 1024
+_FILE_BYTES = 8 * 1024**3
+_WIRE_OVERHEAD_BYTES = 3 * (_CONTROL_BYTES + _HEADER_BYTES + 1024)
+
+
+def _validate_remote_path(path: str) -> None:
+    if (
+        not path.startswith("/")
+        or len(path) > 4095
+        or re.search(r"[\\\x00-\x1f\x7f-\x9f\ud800-\udfff]", path)
+        or len(path.encode()) > 4095
+        or any(part in {"", ".", ".."} for part in path.split("/")[1:])
+    ):
+        raise OSError("Invalid sandbox file path")
+
+
+def _upload_info(source: Path) -> os.stat_result:
+    info = source.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("Upload source must be a regular file")
+    if info.st_size > _FILE_BYTES:
+        raise OSError("Upload exceeds the file transfer size limit")
+    return info
+
+
+def _require_identity_encoding(response: httpx.Response) -> None:
+    encoding = response.headers.get("content-encoding", "identity")
+    if encoding.strip().lower() != "identity":
+        raise OSError("File transfer response has an unsupported content encoding")
 
 
 class IncompleteDownload(OSError):
@@ -32,8 +62,12 @@ class IncompleteDownload(OSError):
 async def upload_body(
     source: Path, target: str, boundary: str
 ) -> AsyncGenerator[bytes]:
+    _validate_remote_path(target)
+    if not re.fullmatch(r"[A-Za-z0-9'()+_,./:=?-]{1,70}", boundary):
+        raise OSError("Invalid upload multipart boundary")
+    info = _upload_info(source)
     metadata = json.dumps(
-        {"path": target, "mode": source.stat().st_mode & 0o777},
+        {"path": target, "mode": info.st_mode & 0o777},
         separators=(",", ":"),
     ).encode()
     if len(metadata) > _CONTROL_BYTES:
@@ -48,12 +82,21 @@ async def upload_body(
         "Content-Type: application/octet-stream\r\n\r\n"
     ).encode()
     with source.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise OSError("Upload source changed before reading")
+        size = 0
         while chunk := stream.read(_CHUNK_BYTES):
+            size += len(chunk)
+            if size > _FILE_BYTES:
+                raise OSError("Upload exceeds the file transfer size limit")
             yield chunk
     yield f"\r\n--{boundary}--\r\n".encode()
 
 
 async def upload(clients: Clients, source: Path, target: str) -> None:
+    _validate_remote_path(target)
+    _upload_info(source)
+
     async def attempt(runtime: EndpointClient) -> None:
         boundary = uuid4().hex
         async with aclosing(upload_body(source, target, boundary)) as body:
@@ -64,6 +107,7 @@ async def upload(clients: Clients, source: Path, target: str) -> None:
                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                 timeout=clients.options.rpc_timeout,
             ) as response:
+                _require_identity_encoding(response)
                 raw = bytearray()
                 async for chunk in response.aiter_bytes(_CHUNK_BYTES):
                     raw.extend(chunk)
@@ -73,10 +117,10 @@ async def upload(clients: Clients, source: Path, target: str) -> None:
                         )
                 try:
                     result = json.loads(raw)
-                except (ValueError, UnicodeError) as error:
+                except (ValueError, RecursionError):
                     raise OSError(
                         "Sandbox returned an invalid upload response"
-                    ) from error
+                    ) from None
                 if (
                     not isinstance(result, dict)
                     or type(result.get("filesWritten")) is not int
@@ -95,7 +139,7 @@ async def upload(clients: Clients, source: Path, target: str) -> None:
 class _Download:
     """Validate the one-file protocol while streaming content directly to disk."""
 
-    def __init__(self, output: BinaryIO, source: str) -> None:
+    def __init__(self, output: IO[bytes], source: str) -> None:
         self.output = output
         self.source = source
         self.mode: int | None = None
@@ -107,6 +151,7 @@ class _Download:
         self.headers: dict[bytes, bytes] = {}
         self.header_size = 0
         self.control = bytearray()
+        self.content_size = 0
 
     def part_begin(self) -> None:
         self.headers.clear()
@@ -153,6 +198,9 @@ class _Download:
 
     def part_data(self, data: bytes, start: int, end: int) -> None:
         if self.part == b"content":
+            self.content_size += end - start
+            if self.content_size > _FILE_BYTES:
+                raise OSError("Download exceeds the file transfer size limit")
             self.output.write(data[start:end])
         else:
             self.control.extend(data[start:end])
@@ -165,8 +213,8 @@ class _Download:
             return
         try:
             value = json.loads(self.control.decode("utf-8"))
-        except (ValueError, UnicodeError) as error:
-            raise OSError("Download contains invalid JSON metadata") from error
+        except (ValueError, RecursionError):
+            raise OSError("Download contains invalid JSON metadata") from None
         if not isinstance(value, dict):
             raise OSError("Download metadata must be a JSON object")
         if self.part in {b"error", b"stream-error"}:
@@ -176,14 +224,14 @@ class _Download:
             ):
                 raise OSError("Download contains an invalid error response")
             code = failure["code"]
-            if not re.fullmatch(r"[A-Za-z_]+", code):
+            if code not in http.SERVICE_CODES:
                 code = "unknown"
             raise OSError(f"Sandbox file download failed ({code})")
         if value.get("path") != self.source:
             raise OSError("Unexpected file in download response")
         # An omitted protobuf scalar represents zero, including a file with mode 000.
         mode = value.get("mode", 0)
-        if type(mode) is not int or not 0 <= mode <= 0xFFFFFFFF:
+        if type(mode) is not int or mode < 0 or mode & ~0o7777 not in {0, stat.S_IFREG}:
             raise OSError("Download metadata contains an invalid file mode")
         self.mode = mode
         self.phase = "metadata"
@@ -192,7 +240,8 @@ class _Download:
         self.ended = True
 
 
-async def receive(response: httpx.Response, source: str, target: Path) -> int:
+async def receive(response: httpx.Response, source: str, output: IO[bytes]) -> int:
+    _require_identity_encoding(response)
     media_type, options = parse_options_header(response.headers.get("content-type"))
     boundary = options.get(b"boundary", b"")
     if (
@@ -201,7 +250,9 @@ async def receive(response: httpx.Response, source: str, target: Path) -> int:
         or any(value < 32 or value > 126 for value in boundary)
     ):
         raise OSError("Download response is missing a valid multipart boundary")
-    with target.open("wb") as output:
+    try:
+        output.seek(0)
+        output.truncate()
         decoder = _Download(output, source)
         parser = MultipartParser(
             boundary,
@@ -216,12 +267,16 @@ async def receive(response: httpx.Response, source: str, target: Path) -> int:
                 "on_end": decoder.end,
             },
         )
-        try:
-            async for chunk in response.aiter_bytes(_CHUNK_BYTES):
-                parser.write(chunk)
-            parser.finalize()
-        except ValueError as error:
-            raise OSError("Download contains malformed multipart data") from error
+        size = 0
+        async for chunk in response.aiter_bytes(_CHUNK_BYTES):
+            size += len(chunk)
+            if size > _FILE_BYTES + _WIRE_OVERHEAD_BYTES:
+                raise OSError("Download exceeds the multipart transfer size limit")
+            parser.write(chunk)
+        parser.finalize()
+    except ValueError as error:
+        raise OSError("Download contains malformed multipart data") from error
+    else:
         # finalize() does not reject truncation; require the closing delimiter callback.
         if not decoder.ended or decoder.phase != "complete" or decoder.mode is None:
             raise IncompleteDownload(
@@ -231,9 +286,12 @@ async def receive(response: httpx.Response, source: str, target: Path) -> int:
 
 
 async def download(clients: Clients, source: str, target: Path) -> None:
+    _validate_remote_path(source)
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise OSError("Download target must be a regular file")
     target.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
-        temp = Path(temporary.name)
+    temporary = NamedTemporaryFile(dir=target.parent, delete=False)
+    temp = Path(temporary.name)
     try:
 
         async def attempt(runtime: EndpointClient) -> int:
@@ -243,7 +301,7 @@ async def download(clients: Clients, source: str, target: Path) -> None:
                 params={"paths": source},
                 timeout=clients.options.rpc_timeout,
             ) as response:
-                return await receive(response, source, temp)
+                return await receive(response, source, temporary.file)
 
         async with operation_timeout(clients.options.transfer_timeout, "file transfer"):
             mode = await retry(
@@ -253,12 +311,19 @@ async def download(clients: Clients, source: str, target: Path) -> None:
                     transient_read(error) or isinstance(error, IncompleteDownload)
                 ),
             )
-        temp.chmod(mode & 0o777)
+        temporary.flush()
+        os.fchmod(temporary.fileno(), mode & 0o777)
+        if not os.path.samestat(os.fstat(temporary.fileno()), temp.lstat()):
+            raise OSError("Download staging file changed before publication")
+        temporary.close()
         os.replace(temp, target)
     finally:
         active_error = sys.exception()
         try:
-            temp.unlink(missing_ok=True)
+            try:
+                temporary.close()
+            finally:
+                temp.unlink(missing_ok=True)
         except OSError:
             if active_error is None:
                 raise

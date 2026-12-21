@@ -20,10 +20,20 @@ class InfrastructureTimeout(RuntimeError):
     """An SBX operation expired independently of Harbor's phase deadline."""
 
 
+def validate_timeout(seconds: float | None) -> None:
+    if seconds is None:
+        return
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise TypeError("Invalid SBX timeout")
+    if not 0 <= seconds <= 2**31 - 1:
+        raise ValueError("SBX timeout must be finite and nonnegative (max 2147483647s)")
+
+
 @asynccontextmanager
 async def operation_timeout(
     seconds: float | None, operation: str
 ) -> AsyncIterator[None]:
+    validate_timeout(seconds)
     scope = asyncio.timeout(seconds)
     try:
         async with scope:
