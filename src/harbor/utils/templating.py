@@ -2,6 +2,8 @@
 Utility functions for template rendering with Jinja2 support.
 """
 
+import os
+import stat
 from pathlib import Path
 
 from jinja2 import (
@@ -11,6 +13,40 @@ from jinja2 import (
     meta,
 )
 from jinja2.sandbox import SandboxedEnvironment
+
+MAX_PROMPT_TEMPLATE_BYTES = 1 * 1024 * 1024
+
+
+def read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        # Some systems reject directories or devices before we can fstat them.
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError(f"File {path} is not a regular file") from exc
+        raise
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError(f"File {path} is not a regular file")
+        if file_stat.st_size > max_bytes:
+            raise ValueError(f"File {path} exceeds maximum size of {max_bytes} bytes")
+
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        read_size = max(file_stat.st_size + 1, 64 * 1024)
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, read_size))
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            read_size = 64 * 1024
+        raise ValueError(f"File {path} exceeds maximum size of {max_bytes} bytes")
+    finally:
+        os.close(fd)
 
 
 def create_prompt_environment() -> SandboxedEnvironment:
@@ -30,12 +66,17 @@ def render_prompt_template(template_path: Path, instruction: str) -> str:
 
     Raises:
         FileNotFoundError: If the template file doesn't exist
-        ValueError: If the template doesn't include an "instruction" variable
+        ValueError: If the template file is non-regular, oversized, invalid UTF-8,
+            or doesn't include an "instruction" variable
     """
-    if not template_path.exists():
-        raise FileNotFoundError(f"Template file not found: {template_path}")
-
-    template_content = template_path.read_text()
+    try:
+        template_content = read_bounded_regular_file(
+            template_path, MAX_PROMPT_TEMPLATE_BYTES
+        ).decode("utf-8")
+    except FileNotFoundError as e:
+        raise FileNotFoundError(f"Template file not found: {template_path}") from e
+    except UnicodeDecodeError as e:
+        raise ValueError(f"Prompt template {template_path} is not valid UTF-8") from e
 
     # Check if the template actually uses the instruction variable
     # Use Jinja2's meta module to parse and find all undefined variables
