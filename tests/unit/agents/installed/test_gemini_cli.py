@@ -2,12 +2,15 @@
 
 import base64
 import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from harbor.agents.installed.gemini_cli import GeminiCli
+from harbor.models.agent.context import AgentContext
 
 _OAUTH_MODEL = "google/gemini-3.1-pro-preview"
 
@@ -339,6 +342,258 @@ class TestGeminiCliConvertTrajectory:
 
         trajectory = agent._convert_gemini_to_atif(gemini_trajectory)
         assert trajectory is None
+
+
+@pytest.mark.parametrize("suffix", ["jsonl", "json"])
+def test_session_symlink_outside_logs_is_ignored(tmp_path, suffix):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    target = tmp_path / "session"
+    target.write_text('{"messages":[{"type":"gemini","tokens":{"input":17}}]}')
+    (logs / f"gemini-cli.trajectory.{suffix}").symlink_to(target)
+
+    context = AgentContext()
+    GeminiCli(logs_dir=logs).populate_context_post_run(context)
+
+    assert context.n_input_tokens is None
+    assert not (logs / "trajectory.json").exists()
+
+
+@pytest.mark.parametrize("link_directory", [True, False], ids=["directory", "file"])
+def test_image_symlink_does_not_modify_target(tmp_path, link_directory):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    target = external / "step_1_obs_0_img_0.png"
+    target.write_bytes(b"original")
+    images = logs / "images"
+    if link_directory:
+        images.symlink_to(external, target_is_directory=True)
+    else:
+        images.mkdir()
+        (images / target.name).symlink_to(target)
+
+    result = GeminiCli(logs_dir=logs)._save_image("YWJj", "image/png", 1, 0)
+
+    assert result == (None, None)
+    assert target.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize(("data", "mime"), [(b"YWJj", "image/png"), ("YWJj", [])])
+def test_image_fields_require_strings(tmp_path, data, mime):
+    assert GeminiCli(logs_dir=tmp_path)._save_image(data, mime, 1, 0) == (None, None)
+    assert not (tmp_path / "images" / "step_1_obs_0_img_0.png").exists()
+
+
+def test_trajectory_symlink_is_replaced_not_followed(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    target = tmp_path / "external"
+    target.write_text("original")
+    trajectory = logs / "trajectory.json"
+    trajectory.symlink_to(target)
+    (logs / "gemini-cli.trajectory.json").write_text(
+        '{"messages":[{"type":"user","content":"current"}]}'
+    )
+
+    GeminiCli(logs_dir=logs).populate_context_post_run(AgentContext())
+
+    assert not trajectory.is_symlink()
+    assert json.loads(trajectory.read_text())["steps"][0]["message"] == "current"
+    assert target.read_text() == "original"
+
+
+@pytest.mark.parametrize("session", [None, "broken JSON", "", '{"messages":[]}'])
+def test_stale_trajectory_is_removed_without_usable_session(tmp_path, session):
+    trajectory = tmp_path / "trajectory.json"
+    trajectory.write_text('{"session_id":"stale"}')
+    if session is not None:
+        (tmp_path / "gemini-cli.trajectory.jsonl").write_text(session)
+
+    GeminiCli(logs_dir=tmp_path).populate_context_post_run(AgentContext())
+
+    assert not trajectory.exists()
+
+
+def test_jsonl_updates_and_rewind_feed_context_and_trajectory(tmp_path):
+    agent = GeminiCli(logs_dir=tmp_path)
+    path = tmp_path / "gemini-cli.trajectory.jsonl"
+    records = [
+        {"$set": {"sessionId": "current"}},
+        {"type": "user", "id": "u", "content": "start"},
+        {"type": "message_update", "id": "g", "tokens": {"tool": 2}},
+        {"type": "gemini", "id": "g", "content": "draft", "tokens": {"input": 12}},
+        {"type": "message_update", "id": "g", "tokens": {"cached": 3, "thoughts": 4}},
+        {"type": "gemini", "id": "discard", "tokens": {"input": 999}},
+        {"$rewindTo": "discard"},
+        {"type": "message_update", "id": "g", "content": "answer"},
+        {"type": "gemini", "id": "end", "content": "done", "tokens": {"output": 7}},
+    ]
+    path.write_text("\n".join(map(json.dumps, records)))
+    session = agent._load_gemini_session(path)
+    assert session["sessionId"] == "current"
+    assert [m["id"] for m in session["messages"]] == ["u", "g", "end"]
+    assert session["messages"][1]["tokens"] == {
+        "input": 12,
+        "cached": 3,
+        "thoughts": 4,
+        "tool": 2,
+    }
+
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+
+    atif = json.loads((tmp_path / "trajectory.json").read_text())
+    assert atif["session_id"] == "current"
+    assert [step["message"] for step in atif["steps"]] == ["start", "answer", "done"]
+    totals = atif["final_metrics"]
+    assert totals["total_prompt_tokens"] == context.n_input_tokens == 12
+    assert totals["total_completion_tokens"] == context.n_output_tokens == 13
+    assert totals["total_cached_tokens"] == context.n_cache_tokens == 3
+
+
+def test_session_loader_recovers_valid_records_after_bad_json(tmp_path):
+    agent = GeminiCli(logs_dir=tmp_path)
+    path = tmp_path / "session"
+    assert agent._load_gemini_session(path) is None
+    too_deep = b"[" * (sys.getrecursionlimit() + 1)
+    path.write_bytes(too_deep + b"]" * len(too_deep))
+    assert agent._load_gemini_session(path) is None
+    path.write_bytes(
+        too_deep + b'\nnull\n{"type":[]}\n{"$set":{"sessionId":42}}\n'
+        b'{"type":"user","id":"u","content":"\xff"}'
+    )
+
+    session = agent._load_gemini_session(path)
+
+    assert session["sessionId"] == "unknown"
+    assert [m["content"] for m in session["messages"]] == ["\ufffd"]
+
+
+@pytest.mark.parametrize("payload", ['{"messages":{}}', '{"messages":1}', '["noise"]'])
+def test_no_trajectory_for_invalid_message_collection(tmp_path, payload):
+    agent = GeminiCli(logs_dir=tmp_path)
+    path = tmp_path / "gemini-cli.trajectory.json"
+    path.write_text(payload)
+    assert agent._load_gemini_session(path) is None
+    data = json.loads(payload)
+    if isinstance(data, dict):
+        assert agent._convert_gemini_to_atif(data) is None
+    agent.populate_context_post_run(AgentContext())
+    assert not (tmp_path / "trajectory.json").exists()
+
+
+@pytest.mark.parametrize("bad", [True, -5, 2.5, "7", None, [], {}])
+def test_invalid_counts_do_not_contribute_to_usage(tmp_path, bad):
+    fields = ("input", "output", "tool", "thoughts", "cached")
+    messages = [
+        None,
+        {"type": "gemini", "tokens": "invalid"},
+        {"type": "gemini", "tokens": dict.fromkeys(fields, bad)},
+        {"type": "gemini", "tokens": dict(zip(fields, (11, 2, 3, 4, 5), strict=True))},
+    ]
+    (tmp_path / "gemini-cli.trajectory.json").write_text(
+        json.dumps({"messages": messages})
+    )
+    context = AgentContext()
+    GeminiCli(logs_dir=tmp_path).populate_context_post_run(context)
+
+    atif = json.loads((tmp_path / "trajectory.json").read_text())
+    missing, invalid, valid = atif["steps"]
+    assert "metrics" not in missing
+    counts = invalid["metrics"]
+    assert (
+        counts["prompt_tokens"]
+        == counts["completion_tokens"]
+        == counts["cached_tokens"]
+        == 0
+    )
+    assert counts["extra"] == {"thoughts_tokens": 0, "tool_tokens": 0}
+    totals = atif["final_metrics"]
+    assert totals["total_prompt_tokens"] == context.n_input_tokens == 11
+    assert totals["total_completion_tokens"] == context.n_output_tokens == 9
+    assert totals["total_cached_tokens"] == context.n_cache_tokens == 5
+    assert valid["metrics"]["extra"] == {"thoughts_tokens": 4, "tool_tokens": 3}
+
+
+@pytest.mark.parametrize("session_id", [[], ""])
+def test_malformed_fields_do_not_discard_valid_siblings(tmp_path, session_id):
+    results = [
+        42,
+        {"functionResponse": "invalid"},
+        {"functionResponse": {"response": [], "parts": 123}},
+        {
+            "functionResponse": {
+                "response": {"output": "kept"},
+                "parts": [0, {"inlineData": ["invalid"]}],
+            }
+        },
+        {"functionResponse": {"response": {"output": ["invalid"]}}},
+    ]
+    messages = [
+        {"type": "gemini", "thoughts": 2, "toolCalls": {"invalid": True}},
+        {
+            "type": "gemini",
+            "model": {},
+            "content": [{"text": 3}, {"text": "answer"}],
+            "thoughts": [
+                0,
+                {"description": []},
+                {"subject": {}, "description": "reason"},
+            ],
+            "toolCalls": [
+                3,
+                {"id": [], "name": "invalid"},
+                {"id": "invalid", "name": []},
+                {"id": "first", "name": "read", "result": 7},
+                {"id": "second", "name": "inspect", "args": [1], "result": results},
+            ],
+        },
+    ]
+    atif = GeminiCli(logs_dir=tmp_path)._convert_gemini_to_atif(
+        {"sessionId": session_id, "messages": messages}
+    )
+
+    assert atif.session_id == "unknown"
+    empty, step = atif.steps
+    assert empty.reasoning_content is None and not empty.tool_calls
+    assert step.model_name is None
+    assert step.message.strip() == "answer"
+    assert step.reasoning_content == "reason"
+    assert [(c.tool_call_id, c.arguments) for c in step.tool_calls] == [
+        ("first", {}),
+        ("second", {}),
+    ]
+    assert [(r.source_call_id, r.content) for r in step.observation.results] == [
+        ("first", None),
+        ("second", "kept"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pricing", "tokens", "expected"),
+    [
+        ({"input_cost_per_token": float("nan")}, (1, 0, 0), None),
+        ({"output_cost_per_token": float("inf")}, (1, 0, 0), None),
+        ({"cache_read_input_token_cost": float("-inf")}, (1, 0, 0), None),
+        ({"input_cost_per_token": -1}, (1, 0, 0), None),
+        ({"input_cost_per_token": "invalid"}, (1, 0, 0), None),
+        ({"output_cost_per_token": 1e308}, (0, 2, 0), None),
+        ({"input_cost_per_token": 1.0}, (10**400, 0, 0), None),
+        ({"input_cost_per_token": 0.5, "output_cost_per_token": 2.0}, (4, 1, 2), 4.0),
+        (
+            {"input_cost_per_token": 0.5, "cache_read_input_token_cost": 0.0},
+            (4, 0, 2),
+            1.0,
+        ),
+    ],
+)
+def test_cost_estimates(tmp_path, monkeypatch, pricing, tokens, expected):
+    agent = GeminiCli(logs_dir=tmp_path, model_name="google/gemini-3-pro")
+    litellm = SimpleNamespace(model_cost={"gemini-3-pro": pricing})
+    monkeypatch.setitem(sys.modules, "litellm", litellm)
+    assert agent._compute_cost_from_pricing(*tokens) == expected
 
 
 class TestResolveOAuthCredsPath:

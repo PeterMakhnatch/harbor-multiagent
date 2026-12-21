@@ -1,5 +1,7 @@
 import base64
 import json
+import math
+import os
 import shlex
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -51,6 +53,15 @@ _ImageMediaType = Literal["image/jpeg", "image/png", "image/gif", "image/webp"]
 _ReasoningEffort = Literal["minimal", "low", "medium", "high"]
 _REASONING_EFFORT_CHOICES = frozenset(("minimal", "low", "medium", "high"))
 _FLASH_ONLY_REASONING_EFFORTS = frozenset(("minimal",))
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _nonneg_int(value: object) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _string(value: object) -> str:
+    return value if isinstance(value, str) else ""
 
 
 def _validate_gemini_reasoning_effort(value: Any) -> Any:
@@ -362,6 +373,15 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
             ),
         )
 
+    def _contained_file(self, path: Path) -> Path | None:
+        try:
+            target = path.resolve(strict=True)
+            if target.is_relative_to(self.logs_dir.resolve()) and target.is_file():
+                return target
+        except (OSError, RuntimeError):
+            pass
+        return None
+
     def _save_image(
         self,
         image_data: str,
@@ -382,9 +402,9 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
         Returns:
             Tuple of (relative_path, media_type) for the saved image, or (None, None) on failure
         """
-        # Create images directory if it doesn't exist
+        if not isinstance(image_data, str) or not isinstance(mime_type, str):
+            return None, None
         images_dir = self.logs_dir / "images"
-        images_dir.mkdir(exist_ok=True)
 
         # Determine file extension from mime type
         # Only accept MIME types that ImageSource validates
@@ -408,8 +428,29 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
 
         # Decode and save the image
         try:
+            if images_dir.is_symlink() or not images_dir.resolve().is_relative_to(
+                self.logs_dir.resolve()
+            ):
+                return None, None
+            images_dir.mkdir(exist_ok=True)
+            if image_path.is_symlink() or not image_path.resolve().is_relative_to(
+                images_dir.resolve()
+            ):
+                return None, None
             image_bytes = base64.b64decode(image_data)
-            image_path.write_bytes(image_bytes)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW
+            if os.open in os.supports_dir_fd:
+                directory = os.open(
+                    images_dir, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW
+                )
+                try:
+                    fd = os.open(filename, flags, 0o644, dir_fd=directory)
+                finally:
+                    os.close(directory)
+            else:
+                fd = os.open(image_path, flags, 0o644)
+            with os.fdopen(fd, "wb") as f:
+                f.write(image_bytes)
         except Exception as e:
             self.logger.debug(f"Failed to save image: {e}")
             return None, None
@@ -421,10 +462,10 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
         self, gemini_trajectory: dict[str, Any]
     ) -> Trajectory | None:
         """Convert Gemini CLI trajectory format to ATIF format."""
-        session_id = gemini_trajectory.get("sessionId", "unknown")
+        session_id = _string(gemini_trajectory.get("sessionId")) or "unknown"
         messages = gemini_trajectory.get("messages", [])
 
-        if not messages:
+        if not isinstance(messages, list) or not messages:
             return None
 
         def _extract_text(content: Any) -> str:
@@ -433,7 +474,7 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
                 return content
             if isinstance(content, list):
                 return "\n".join(
-                    part.get("text", "") if isinstance(part, dict) else str(part)
+                    _string(part.get("text")) if isinstance(part, dict) else str(part)
                     for part in content
                 )
             return str(content) if content else ""
@@ -447,8 +488,10 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
         total_cached_tokens = 0
 
         for message in messages:
+            if not isinstance(message, dict):
+                continue
             msg_type = message.get("type")
-            timestamp = message.get("timestamp")
+            timestamp = _string(message.get("timestamp")) or None
 
             # User message
             if msg_type == "user":
@@ -469,15 +512,17 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
                 thoughts = message.get("thoughts", [])
                 tool_calls_data = message.get("toolCalls", [])
                 tokens = message.get("tokens", {})
-                model_name = message.get("model")
+                model_name = _string(message.get("model")) or None
 
                 # Build reasoning content from thoughts
                 reasoning_content: str | None = None
-                if thoughts:
+                if isinstance(thoughts, list) and thoughts:
                     reasoning_parts = []
                     for thought in thoughts:
-                        subject = thought.get("subject", "")
-                        description = thought.get("description", "")
+                        if not isinstance(thought, dict):
+                            continue
+                        subject = _string(thought.get("subject"))
+                        description = _string(thought.get("description"))
                         if subject and description:
                             reasoning_parts.append(f"{subject}: {description}")
                         elif description:
@@ -489,13 +534,19 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
                 tool_calls: list[ToolCall] | None = None
                 observation: Observation | None = None
 
-                if tool_calls_data:
+                if isinstance(tool_calls_data, list) and tool_calls_data:
                     tool_calls = []
                     observation_results: list[ObservationResult] = []
 
                     for tc in tool_calls_data:
+                        if not isinstance(tc, dict):
+                            continue
                         tool_call_id = tc.get("id", "")
                         tool_name = tc.get("name", "")
+                        if not isinstance(tool_call_id, str) or not isinstance(
+                            tool_name, str
+                        ):
+                            continue
                         args = tc.get("args", {})
                         result = tc.get("result", [])
 
@@ -503,7 +554,7 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
                             ToolCall(
                                 tool_call_id=tool_call_id,
                                 function_name=tool_name,
-                                arguments=args,
+                                arguments=args if isinstance(args, dict) else {},
                             )
                         )
 
@@ -512,25 +563,30 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
                         obs_content: str | list[ContentPart] | None = None
                         obs_index = len(observation_results)
 
-                        if result:
+                        if isinstance(result, list) and result:
                             text_output: str | None = None
                             image_parts: list[ContentPart] = []
 
                             for res_item in result:
                                 if isinstance(res_item, dict):
                                     func_resp = res_item.get("functionResponse", {})
+                                    if not isinstance(func_resp, dict):
+                                        continue
                                     response = func_resp.get("response", {})
-                                    output = response.get("output")
-                                    if output:
-                                        text_output = output
+                                    if isinstance(response, dict):
+                                        output = response.get("output")
+                                        if isinstance(output, str) and output:
+                                            text_output = output
 
                                     # Check for image data in parts
                                     parts = func_resp.get("parts", [])
+                                    if not isinstance(parts, list):
+                                        continue
                                     image_index = 0
                                     for part in parts:
                                         if isinstance(part, dict):
-                                            inline_data = part.get("inlineData", {})
-                                            if inline_data:
+                                            inline_data = part.get("inlineData")
+                                            if isinstance(inline_data, dict):
                                                 mime_type = inline_data.get(
                                                     "mimeType", "image/png"
                                                 )
@@ -584,12 +640,12 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
 
                 # Build metrics
                 metrics: Metrics | None = None
-                if tokens:
-                    input_tokens = tokens.get("input", 0)
-                    output_tokens = tokens.get("output", 0)
-                    cached_tokens = tokens.get("cached", 0)
-                    thoughts_tokens = tokens.get("thoughts", 0)
-                    tool_tokens = tokens.get("tool", 0)
+                if isinstance(tokens, dict) and tokens:
+                    input_tokens = _nonneg_int(tokens.get("input"))
+                    output_tokens = _nonneg_int(tokens.get("output"))
+                    cached_tokens = _nonneg_int(tokens.get("cached"))
+                    thoughts_tokens = _nonneg_int(tokens.get("thoughts"))
+                    tool_tokens = _nonneg_int(tokens.get("tool"))
 
                     # Calculate completion tokens (output + thoughts + tool)
                     completion_tokens = output_tokens + thoughts_tokens + tool_tokens
@@ -673,15 +729,18 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
     def _load_gemini_session(self, path: Path) -> dict[str, Any] | None:
         # Gemini CLI v0.40+ writes JSONL; older versions wrote a single JSON
         # blob with a `messages` array. Normalize to the legacy shape.
-        text = path.read_text()
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
         if not text.strip():
             return None
 
         try:
             data = json.loads(text)
-            if isinstance(data, dict) and "messages" in data:
+            if isinstance(data, dict) and isinstance(data.get("messages"), list):
                 return data
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             pass
 
         metadata: dict[str, Any] = {}
@@ -695,7 +754,7 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
                 continue
             try:
                 record = json.loads(stripped)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(record, dict):
                 continue
@@ -714,7 +773,7 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
                     pending_updates.clear()
             elif "$set" in record and isinstance(record["$set"], dict):
                 metadata.update(record["$set"])
-            elif record.get("type") in {"user", "gemini"}:
+            elif record.get("type") in ("user", "gemini"):
                 mid = record.get("id")
                 if isinstance(mid, str) and mid in messages_by_id:
                     message = messages_by_id[mid]
@@ -742,7 +801,7 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
             return None
 
         result: dict[str, Any] = {
-            "sessionId": metadata.get("sessionId", "unknown"),
+            "sessionId": _string(metadata.get("sessionId")) or "unknown",
             "messages": [messages_by_id[mid] for mid in message_ids],
         }
         for k, v in metadata.items():
@@ -770,7 +829,7 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
         pricing: dict[str, Any] | None = None
         for key in (self.model_name, self.model_name.split("/", 1)[-1]):
             entry = litellm.model_cost.get(key)
-            if entry:
+            if isinstance(entry, dict) and entry:
                 pricing = entry
                 break
 
@@ -781,26 +840,36 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
             )
             return None
 
-        input_rate = pricing.get("input_cost_per_token") or 0.0
-        output_rate = pricing.get("output_cost_per_token") or 0.0
-        cache_read_rate = pricing.get("cache_read_input_token_cost") or input_rate
+        try:
+            input_rate = float(pricing.get("input_cost_per_token", 0.0))
+            output_rate = float(pricing.get("output_cost_per_token", 0.0))
+            cache_rate = float(pricing.get("cache_read_input_token_cost", input_rate))
+            rates = (input_rate, output_rate, cache_rate)
+            if not all(math.isfinite(r) and r >= 0 for r in rates):
+                return None
 
-        uncached = max(0, (prompt_tokens or 0) - (cached_tokens or 0))
-        cached = cached_tokens or 0
-        output = completion_tokens or 0
-
-        return uncached * input_rate + cached * cache_read_rate + output * output_rate
+            cached = cached_tokens or 0
+            uncached = max(0, (prompt_tokens or 0) - cached)
+            output = completion_tokens or 0
+            cost = uncached * input_rate + cached * cache_rate + output * output_rate
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return cost if math.isfinite(cost) and cost >= 0 else None
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        gemini_path: Path | None = None
+        atif_path = self.logs_dir / "trajectory.json"
+        try:
+            if atif_path.is_symlink() or atif_path.is_file():
+                atif_path.unlink()
+        except OSError as e:
+            self.logger.debug(f"Could not remove stale Gemini trajectory: {e}")
+            return
         for candidate in ("gemini-cli.trajectory.jsonl", "gemini-cli.trajectory.json"):
-            p = self.logs_dir / candidate
-            if p.exists():
-                gemini_path = p
+            gemini_path = self._contained_file(self.logs_dir / candidate)
+            if gemini_path is not None:
                 break
-
-        if gemini_path is None:
+        else:
             return
 
         gemini_trajectory = self._load_gemini_session(gemini_path)
@@ -811,16 +880,19 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
         n_input_tokens = 0
         n_output_tokens = 0
         n_cache_tokens = 0
-        for message in gemini_trajectory.get("messages", []):
-            if message.get("type") == "gemini":
-                tokens = message.get("tokens") or {}
-                n_input_tokens += tokens.get("input", 0)
-                n_output_tokens += (
-                    tokens.get("output", 0)
-                    + tokens.get("tool", 0)
-                    + tokens.get("thoughts", 0)
+        messages = gemini_trajectory.get("messages")
+        if not isinstance(messages, list):
+            return
+        for message in messages:
+            if not isinstance(message, dict) or message.get("type") != "gemini":
+                continue
+            tokens = message.get("tokens")
+            if isinstance(tokens, dict):
+                n_input_tokens += _nonneg_int(tokens.get("input"))
+                n_output_tokens += sum(
+                    _nonneg_int(tokens.get(k)) for k in ("output", "tool", "thoughts")
                 )
-                n_cache_tokens += tokens.get("cached", 0)
+                n_cache_tokens += _nonneg_int(tokens.get("cached"))
 
         context.n_input_tokens = n_input_tokens
         context.n_output_tokens = n_output_tokens
@@ -833,8 +905,9 @@ class GeminiCli(BaseInstalledAgent, ACPAgentMixin):
             atif_trajectory = self._convert_gemini_to_atif(gemini_trajectory)
 
             if atif_trajectory:
-                atif_path = self.logs_dir / "trajectory.json"
-                with open(atif_path, "w") as f:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW
+                fd = os.open(atif_path, flags, 0o644)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(atif_trajectory.to_json_dict(), f, indent=2)
         except Exception as e:
             self.logger.debug(f"Error converting Gemini trajectory to ATIF: {e}")
