@@ -42,7 +42,7 @@ from harbor.models.trial.config import (
 )
 from harbor.models.trial.result import TrialResult
 from harbor.models.verifier.result import VerifierResult
-from harbor.trial.seats import SeatsTrial
+from harbor.trial.seats import Seat, SeatsTrial
 from harbor.trial.single_step import SingleStepTrial
 from harbor.trial.trial import Trial
 
@@ -1156,6 +1156,58 @@ async def test_any_setup_failure_fails_the_trial_before_play(tmp_path: Path):
     assert raj is not None and raj.exception_type == "AgentSetupTimeoutError"
     assert not any(e[0] == "run" for e in EVENTS)
     assert {e[1] for e in EVENTS if e[0] == "setup"} == {"maya", "raj", "lee"}
+
+
+@pytest.mark.parametrize("primary", [True, False])
+@pytest.mark.parametrize("installed", ["2.4.0", None])
+async def test_completed_setup_keeps_detected_version_when_trial_is_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    primary: bool,
+    installed: str | None,
+):
+    agents = {"maya": "" if primary else "under_test = false", "raj": ""}
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path, agents=agents),
+            {
+                "seat": "maya",
+                "name": "codex",
+                "model_name": "openai/gpt-5.5",
+                "kwargs": {"skip_install": True, "version": "1.0.0"},
+            },
+            _participant("raj", fail="setup"),
+        )
+    )
+    maya = trial.seats[0]
+    assert maya.agent.version() == "1.0.0"
+    monkeypatch.setattr(maya.agent, "configure", AsyncMock())
+    monkeypatch.setattr(
+        maya.agent, "_detect_version", AsyncMock(return_value=installed)
+    )
+    completed = asyncio.Event()
+    setup = trial._setup_seat
+
+    async def notify(seat: Seat) -> None:
+        await setup(seat)
+        if seat is maya:
+            completed.set()
+
+    monkeypatch.setattr(trial, "_setup_seat", notify)
+    async with asyncio.TaskGroup() as group:
+        running = group.create_task(trial.run())
+        await asyncio.wait_for(completed.wait(), timeout=5)
+        running.cancel()
+
+    assert running.cancelled()
+    saved = TrialResult.model_validate_json(trial.paths.result_path.read_text())
+    version = installed or "unknown"
+    assert saved.exception_info is not None
+    assert saved.exception_info.exception_type == "CancelledError"
+    assert _seat_results(saved)["maya"].agent_info.version == version
+    assert saved.agent_info.version == (version if primary else "1.0")
+    assert saved.agent_info.name == ("codex" if primary else "scripted")
+    assert saved.agent_execution is None and not _verified(trial)
 
 
 async def test_seats_are_set_up_once_compose_reports_them_ready(tmp_path: Path):
