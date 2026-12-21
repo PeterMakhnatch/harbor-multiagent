@@ -27,7 +27,7 @@ from weakref import WeakKeyDictionary
 import httpx
 from tenacity import AsyncRetrying, retry_if_exception
 
-from ..errors import operation_timeout, settle
+from ..errors import operation_timeout, raise_cleanup_error, settle
 from ..options import CloudOptions, validate_url
 from .http import (
     USER_AGENT,
@@ -50,6 +50,57 @@ def valid_token(value: object, kind: str) -> str:
     if not isinstance(value, str) or not value or any(c.isspace() for c in value):
         raise ValueError(f"Invalid {kind} token")
     return value
+
+
+def _finite_number(
+    value: object, name: str, *, positive: bool = False, minimum: float = 0
+) -> None:
+    invalid = (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or (value <= 0 if positive else value < minimum)
+    )
+    if invalid:
+        requirement = "a positive" if positive else f"a finite number >= {minimum:g}"
+        suffix = " finite number" if positive else ""
+        raise ValueError(f"Cloud {name} must be {requirement}{suffix}")
+
+
+def _validate_options(options: CloudOptions) -> None:
+    if not isinstance(options.endpoint, str):
+        raise ValueError("Cloud endpoint must be an HTTPS URL")
+    validate_url(options.endpoint)
+    if options.policy_endpoint is not None:
+        if not isinstance(options.policy_endpoint, str):
+            raise ValueError("Cloud policy_endpoint must be an HTTPS URL")
+        try:
+            validate_url(options.policy_endpoint)
+        except ValueError as error:
+            raise ValueError(f"Invalid Cloud policy_endpoint: {error}") from None
+    if (
+        not isinstance(options.token_env, str)
+        or not options.token_env
+        or any(c.isspace() for c in options.token_env)
+        or any(c in options.token_env for c in "=\0")
+    ):
+        raise ValueError("Cloud token_env must be a valid environment variable name")
+    for name in ("rpc_timeout", "cleanup_timeout", "transfer_timeout"):
+        _finite_number(getattr(options, name), name, positive=True)
+    for name in ("command_timeout", "management_timeout"):
+        value = getattr(options, name)
+        if value is not None:
+            _finite_number(value, name, positive=True)
+    for name in ("credential_refresh_margin", "management_request_interval_sec"):
+        _finite_number(getattr(options, name), name)
+    _finite_number(options.poll_interval, "poll_interval", minimum=2)
+    attempts = options.reconnect_attempts
+    if (
+        isinstance(attempts, bool)
+        or not isinstance(attempts, int)
+        or not 0 <= attempts <= 10
+    ):
+        raise ValueError("Cloud reconnect_attempts must be an integer from 0 to 10")
 
 
 class PersonalAccessToken:
@@ -241,7 +292,15 @@ class Connection:
                 await self.client.aclose()
 
         if self.closing is None:
-            self.closing = asyncio.create_task(close_connection())
+
+            async def close_with_retry() -> None:
+                try:
+                    await close_connection()
+                except BaseException:
+                    self.closing = None
+                    raise
+
+            self.closing = asyncio.create_task(close_with_retry())
         await settle(self.closing)
 
 
@@ -249,10 +308,12 @@ class Clients:
     def __init__(
         self, options: CloudOptions, diagnostics: Diagnostics | None = None
     ) -> None:
+        _validate_options(options)
         self.options = options
         self.diagnostics = diagnostics or Diagnostics()
         self.auth = Credential(options)
         self.stack = AsyncExitStack()
+        self._http_clients: list[httpx.AsyncClient] = []
         self.endpoint: SandboxEndpoint | None = None
         self._connection: Connection | None = None
         self._connections: set[Connection] = set()
@@ -276,14 +337,25 @@ class Clients:
     async def open(self) -> None:
         try:
             await self._open()
-        except BaseException:
-            await self.close()
+        except BaseException as error:
+            try:
+                await self.close()
+            except BaseException as cleanup:
+                raise_cleanup_error(
+                    "Sandbox client setup and cleanup failed", error, cleanup
+                )
             raise
 
+    async def _enter_http(self, http: httpx.AsyncClient) -> httpx.AsyncClient:
+        self._http_clients.append(http)
+        await http.__aenter__()
+        return http
+
     async def _open(self) -> None:
+        await asyncio.to_thread(self.auth.headers)
         address = validate_url(self.options.endpoint)
         self._management_gate = management_gate(address)
-        policy_http = await self.stack.enter_async_context(
+        policy_http = await self._enter_http(
             httpx.AsyncClient(
                 timeout=self.options.rpc_timeout, headers={"User-Agent": USER_AGENT}
             )
@@ -291,7 +363,7 @@ class Clients:
         self.policy = NetworkPolicyClient(
             self.options, policy_http, headers=self._authorization
         )
-        management_http = await self.stack.enter_async_context(
+        management_http = await self._enter_http(
             httpx.AsyncClient(
                 timeout=self.options.management_rpc_timeout,
                 headers={"User-Agent": USER_AGENT},
@@ -582,12 +654,19 @@ class Clients:
                     await connection.close(self._cleanup_remaining())
                 except Exception as error:
                     failures.append(error)
-                finally:
+                else:
                     self._connections.discard(connection)
             try:
                 await self.stack.aclose()
             except Exception as error:
                 failures.append(error)
+            for http in reversed(tuple(self._http_clients)):
+                try:
+                    await http.aclose()
+                except Exception as error:
+                    failures.append(error)
+                else:
+                    self._http_clients.remove(http)
             self._connection = None
             self.endpoint = None
         if failures:
@@ -605,7 +684,17 @@ class Clients:
                 self.cleanup_deadline = (
                     asyncio.get_running_loop().time() + self.options.cleanup_timeout
                 )
-            await settle(asyncio.create_task(close_clients()))
+            worker = asyncio.create_task(close_clients())
+            try:
+                await settle(worker)
+            except BaseException:
+                if (
+                    worker.done()
+                    and not worker.cancelled()
+                    and worker.exception() is not None
+                ):
+                    self.cleanup_deadline = None
+                raise
 
     def _cleanup_remaining(self) -> float:
         if self.cleanup_deadline is None:
