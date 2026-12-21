@@ -138,8 +138,28 @@ def api_base_url(base_url: str | None = None) -> str:
             "HARBOR_SUPABASE_URL points to a non-production Harbor environment; "
             "set HARBOR_API_BASE_URL to that environment's API URL."
         )
-    url = (url or DEFAULT_BASE_URL).rstrip("/")
-    parsed = urlsplit(url)
+    url = url or DEFAULT_BASE_URL
+    if any(
+        character.isspace() or ord(character) < 32 or ord(character) == 127
+        for character in url
+    ):
+        raise AuthenticationError(
+            "The Harbor API base URL must not contain whitespace or control characters"
+        )
+    url = url.rstrip("/")
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise AuthenticationError("The Harbor API base URL is invalid") from exc
+    if not parsed.hostname:
+        raise AuthenticationError("The Harbor API base URL must include a hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise AuthenticationError("The Harbor API base URL must not contain userinfo")
+    if "?" in url or "#" in url:
+        raise AuthenticationError(
+            "The Harbor API base URL must not contain a query or fragment"
+        )
     if parsed.scheme != "https" and not (
         parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
     ):
@@ -156,6 +176,12 @@ def create_client(
     access_token: str | None = None,
     require_auth: bool = False,
 ) -> AsyncHarborAPIClient:
+    if access_token is not None and any(
+        ord(character) < 32 or ord(character) == 127 for character in access_token
+    ):
+        raise AuthenticationError(
+            "The Harbor API access token must not contain control characters"
+        )
     url = api_base_url(base_url)
 
     def token() -> str | None:
