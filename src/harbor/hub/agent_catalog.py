@@ -14,6 +14,20 @@ class HarborHubAgentCatalogError(RuntimeError):
     """The deployed agent discovery resources could not be loaded."""
 
 
+def _validated_unique_names(names: Any) -> list[str]:
+    if not isinstance(names, list):
+        raise ValueError("Harbor Hub agent names must be a list")
+    unique_names = []
+    seen = set()
+    for name in names:
+        if not isinstance(name, str) or not name:
+            raise ValueError("Harbor Hub agent names must be non-empty strings")
+        if name not in seen:
+            seen.add(name)
+            unique_names.append(name)
+    return unique_names
+
+
 async def fetch_harbor_hub_agent_catalog(
     agent_names: list[str] | None = None, *, include_options: bool = True
 ) -> dict[str, dict[str, Any] | None]:
@@ -23,7 +37,7 @@ async def fetch_harbor_hub_agent_catalog(
     """
     try:
         async with create_client() as client:
-            names = (await client.agents.list()).agents
+            names = _validated_unique_names((await client.agents.list()).agents)
             selected = set(agent_names if agent_names is not None else names)
             entries = {}
             for name in names:
@@ -34,6 +48,10 @@ async def fetch_harbor_hub_agent_catalog(
                     except HarborAPIError as exc:
                         if exc.status_code != 404:
                             raise
+                    if schema is not None and not isinstance(schema, dict):
+                        raise ValueError(
+                            f"Harbor Hub options for agent {name!r} must be a dict"
+                        )
                 entries[name] = schema
         return entries
     except (HarborAPIError, AuthenticationError, httpx.HTTPError, ValueError) as exc:

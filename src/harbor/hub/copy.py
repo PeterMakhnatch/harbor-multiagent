@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
+from unicodedata import category
 
 from pydantic import BaseModel, ConfigDict, Field
 from harbor_client.errors import ApiError
@@ -39,38 +40,38 @@ class CopyJobResult(BaseModel):
     already_existed: bool = False
     # True when overwrite=True replaced a previous copy with a re-capture.
     overwritten: bool = False
-    n_trials: int = 0
-    n_trials_skipped: int = 0
-    n_objects: int = 0
+    n_trials: int = Field(default=0, strict=True, ge=0)
+    n_trials_skipped: int = Field(default=0, strict=True, ge=0)
+    n_objects: int = Field(default=0, strict=True, ge=0)
     # Copied across ALL rounds of this invocation; objects that already
     # existed server-side (a previous invocation's work) are not counted.
-    n_copied: int = 0
+    n_copied: int = Field(default=0, strict=True, ge=0)
     # From the final round only — the state the copy ended in.
-    n_failed: int = 0
-    n_remaining: int = 0
+    n_failed: int = Field(default=0, strict=True, ge=0)
+    n_remaining: int = Field(default=0, strict=True, ge=0)
     complete: bool = False
-    failures: list[CopyFailure] = []
+    failures: list[CopyFailure] = Field(default_factory=list)
     n_rounds: int = 0
     # Raw JSON of the final round's response (for --json output).
-    raw: dict[str, Any] = {}
+    raw: dict[str, Any] = Field(default_factory=dict)
 
 
 async def _post_round(
     function_name: str, body: dict[str, Any], *, noun: str
 ) -> dict[str, Any]:
-    client = create_client(require_auth=True)
     optional: dict[str, Any] = {"new_name": body["name"]} if "name" in body else {}
     if body.get("overwrite"):
         optional["overwrite"] = True
     try:
-        response = await client.transfers.copy(
-            kind="job" if function_name == "job-copy" else "trial",
-            source_id=body["job_id"]
-            if function_name == "job-copy"
-            else body["trial_id"],
-            max_passes=1,
-            **optional,
-        )
+        async with create_client(require_auth=True) as client:
+            response = await client.transfers.copy(
+                kind="job" if function_name == "job-copy" else "trial",
+                source_id=body["job_id"]
+                if function_name == "job-copy"
+                else body["trial_id"],
+                max_passes=1,
+                **optional,
+            )
     except ApiError as exc:
         if exc.status_code == 404:
             raise RuntimeError(f"{noun} not found (or not visible to you).") from exc
@@ -101,6 +102,15 @@ async def _copy_resource(
     with ``n_failed``/``n_remaining`` set when the copy needs another run
     (persistent per-object failures, or the round cap).
     """
+    resource_id = body["job_id"] if function_name == "job-copy" else body["trial_id"]
+    if (
+        not isinstance(resource_id, str)
+        or not resource_id
+        or any(category(character) == "Cc" for character in resource_id)
+    ):
+        raise ValueError(
+            f"{noun} ID must be a non-empty string without Unicode control characters."
+        )
     require_api_credential()  # the API verifies the credential on the first request
 
     if name is not None:
@@ -116,6 +126,7 @@ async def _copy_resource(
         payload = await _post_round(function_name, round_body, noun=noun)
         round_result = CopyJobResult.model_validate({**payload, "raw": payload})
         round_result.n_rounds = round_num
+        n_copied_this_round = round_result.n_copied
         if result is None:
             result = round_result
         else:
@@ -131,7 +142,7 @@ async def _copy_resource(
             break
         # A round that copied nothing new cannot converge by retrying —
         # the leftovers are persistent failures. Stop and report.
-        if payload.get("n_copied", 0) == 0:
+        if n_copied_this_round <= 0:
             break
     if result is None:  # pragma: no cover - loop always runs once
         raise RuntimeError(f"{noun} copy made no requests.")
