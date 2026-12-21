@@ -2,6 +2,8 @@
 
 import asyncio
 import shutil
+import stat
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Protocol, override
@@ -32,37 +34,81 @@ class Storage(Protocol):
 
 def artifact_paths(directory: Path) -> Iterator[Path]:
     """Include files and empty directories; exclude temporary and external paths."""
+    if directory.is_symlink():
+        return
     directory = directory.resolve()
     for path in sorted(directory.rglob("*")):
-        if path.resolve().is_relative_to(directory) and (
-            path.is_dir() or (path.is_file() and not path.name.endswith(".tmp"))
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(mode) and (
+            not stat.S_ISREG(mode) or path.name.endswith(".tmp")
         ):
+            continue
+        if path.resolve().is_relative_to(directory):
             yield path
 
 
+def _contained_path(root: Path, path: Path) -> Path:
+    if not path.is_relative_to(root):
+        raise ValueError("Artifact paths must stay inside the storage directory.")
+    current = root
+    if current.is_symlink():
+        raise ValueError("Artifact paths must not contain symlinks.")
+    for part in path.relative_to(root).parts:
+        if part == "..":
+            if current == root:
+                raise ValueError(
+                    "Artifact paths must stay inside the storage directory."
+                )
+            current = current.parent
+        else:
+            current /= part
+            if current.is_symlink():
+                raise ValueError("Artifact paths must not contain symlinks.")
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError("Artifact paths must stay inside the storage directory.")
+    return resolved
+
+
 def _copy(source: Path, destination: Path) -> None:
+    mode = source.lstat().st_mode
+    if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+        raise ValueError("Artifact sources must be regular files or directories.")
+    if destination.is_symlink():
+        raise ValueError("Artifact destinations must not be symlinks.")
     source, destination = source.resolve(), destination.resolve()
     if source == destination:
-        if not source.exists():
-            raise FileNotFoundError(source)
         return
-    if source.is_dir():
+    if stat.S_ISDIR(mode):
         if destination.is_relative_to(source):
             raise ValueError("Cannot copy a directory into itself.")
         destination.mkdir(parents=True, exist_ok=True)
         for path in artifact_paths(source):
-            target = destination / path.relative_to(source)
-            if not target.resolve().is_relative_to(destination):
-                raise ValueError("Artifact paths must stay inside the destination.")
+            target = _contained_path(
+                destination, destination / path.relative_to(source)
+            )
             if path.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
             else:
                 _copy(path, target)
     else:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(destination.name + ".tmp")
-        shutil.copyfile(source, temporary)
-        temporary.replace(destination)
+        with tempfile.NamedTemporaryFile(
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as file:
+            temporary = Path(file.name)
+        try:
+            shutil.copyfile(source, temporary)
+            temporary.replace(destination)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
 
 
 class LocalStorage(Storage):
@@ -70,10 +116,9 @@ class LocalStorage(Storage):
         self.root = root.expanduser().resolve()
 
     def _path(self, key: str) -> Path:
-        path = (self.root / key).resolve()
-        if not path.is_relative_to(self.root):
-            raise ValueError("Artifact paths must stay inside the storage directory.")
-        return path
+        if "\x00" in key:
+            raise ValueError("Artifact paths must not contain NUL bytes.")
+        return _contained_path(self.root, self.root / key)
 
     @staticmethod
     def _key(uri: str) -> str:
@@ -90,14 +135,7 @@ class LocalStorage(Storage):
     @override
     def local_path(self, uri: str) -> Path:
         """Return the stored path for direct serving, without following links."""
-        key = self._key(uri)
-        original = self.root / key
-        # _path resolves links; inspect the original components as well so even
-        # symlinks pointing inside the root are rejected for direct serving.
-        for component in reversed((original, *original.parents)):
-            if component.is_relative_to(self.root) and component.is_symlink():
-                raise ValueError("Download paths must not contain symlinks.")
-        return self._path(key)
+        return self._path(self._key(uri))
 
     @override
     async def upload(self, source: Path, key: str) -> str:
@@ -107,5 +145,5 @@ class LocalStorage(Storage):
 
     @override
     async def download(self, uri: str, destination: Path) -> None:
-        source = self._path(self._key(uri))
+        source = self.local_path(uri)
         await asyncio.to_thread(_copy, source, destination)

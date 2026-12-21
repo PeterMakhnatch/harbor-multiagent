@@ -11,10 +11,12 @@ from typing import override
 from urllib.parse import quote, unquote, urlsplit
 
 from starlette.responses import FileResponse, Response
-from starlette.types import Scope, Receive, Send
+from starlette.types import Receive, Scope, Send
 
 from harbor.server.models import APIError
 from harbor.server.storage import Storage
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def local_file(storage: Storage, uri: str) -> tuple[Path, os.stat_result] | None:
@@ -23,7 +25,7 @@ def local_file(storage: Storage, uri: str) -> tuple[Path, os.stat_result] | None
         return None
     if any(component.is_symlink() for component in reversed((path, *path.parents))):
         raise ValueError("Download paths must not contain symlinks.")
-    metadata = path.stat()
+    metadata = path.lstat()
     if not stat.S_ISREG(metadata.st_mode):
         raise ValueError("Download a file URI; directory URIs are not files.")
     return path, metadata
@@ -68,16 +70,16 @@ class DownloadResponse(FileResponse):
 
 
 def filename_for(uri: str, name: str | None = None) -> str:
-    return (
-        re.sub(r"[\x00-\x1f\x7f]", "_", Path(name or unquote(urlsplit(uri).path)).name)
-        or "artifact"
-    )
+    path = name if name is not None else unquote(urlsplit(uri).path)
+    filename = path.replace("\\", "/").rsplit("/", 1)[-1]
+    filename = _CONTROL_CHARS.sub("", filename)
+    return "artifact" if filename in ("", ".", "..") else filename
 
 
 async def response(storage: Storage, uri: str, *, method: str = "GET") -> Response:
     temporary = None
     try:
-        if uri.endswith("/"):
+        if uri.endswith("/") or urlsplit(uri).path.endswith("/"):
             raise APIError(
                 "BadRequest", "Download a file URI; directory URIs are not files."
             )
@@ -99,6 +101,8 @@ async def response(storage: Storage, uri: str, *, method: str = "GET") -> Respon
             media_type = (
                 info.media_type or mimetypes.guess_type(filename)[0] or media_type
             )
+            if _CONTROL_CHARS.search(media_type):
+                raise ValueError("Invalid storage media type.")
         if method == "HEAD":
             if info is None:
                 raise APIError(
@@ -106,7 +110,13 @@ async def response(storage: Storage, uri: str, *, method: str = "GET") -> Respon
                     "Storage cannot provide file metadata for HEAD.",
                     501,
                 )
-            encoded = quote(filename)
+            if (
+                not isinstance(info.size, int)
+                or isinstance(info.size, bool)
+                or info.size < 0
+            ):
+                raise ValueError("Invalid storage size.")
+            encoded = quote(filename, safe="")
             disposition = (
                 f"attachment; filename*=utf-8''{encoded}"
                 if encoded != filename
@@ -125,22 +135,20 @@ async def response(storage: Storage, uri: str, *, method: str = "GET") -> Respon
         task = asyncio.create_task(storage.download(uri, path))
         try:
             await asyncio.shield(task)
-        except asyncio.CancelledError as cancelled:
+        except asyncio.CancelledError:
             # Drain the shielded write even on repeated cancellation, then
             # propagate the original cancellation before cleaning up its target.
             while not task.done():
                 try:
-                    await asyncio.shield(task)
+                    await asyncio.wait((task,))
                 except asyncio.CancelledError:
                     continue
-                except Exception:
-                    break
             if not task.cancelled():
                 task.exception()
-            raise cancelled
-        if path.is_symlink() or not path.is_file():
+            raise
+        metadata = await asyncio.to_thread(path.lstat)
+        if not stat.S_ISREG(metadata.st_mode):
             raise FileNotFoundError(uri)
-        metadata = await asyncio.to_thread(path.stat)
         return DownloadResponse(path, temporary, filename, media_type, metadata)
     except FileNotFoundError:
         if temporary is not None:
