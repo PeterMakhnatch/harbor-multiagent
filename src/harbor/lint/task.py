@@ -17,6 +17,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
 
 from harbor.lint.compose import lint_compose, lint_image
+from harbor.lint.config import ConfigTooLargeError, read_lint_toml
 from harbor.lint.models import COMPOSE_RULES, LintFinding, LintRule, sort_findings
 from harbor.models.task.artifacts import (
     convention_source_for_os,
@@ -715,13 +716,21 @@ def lint_task(
         )
     else:
         try:
-            raw = tomllib.loads(paths.config_path.read_text())
-        except tomllib.TOMLDecodeError:
+            raw = read_lint_toml(paths.config_path)
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError):
             findings.append(
                 LintFinding(
                     rule=LintRule.INVALID_TASK_CONFIG,
                     path=str(paths.config_path),
                     message="Malformed TOML; correct task.toml syntax.",
+                )
+            )
+        except ConfigTooLargeError:
+            findings.append(
+                LintFinding(
+                    rule=LintRule.INVALID_TASK_CONFIG,
+                    path=str(paths.config_path),
+                    message="Task configuration exceeds the size limit; reduce task.toml size.",
                 )
             )
         else:
