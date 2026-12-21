@@ -1,5 +1,7 @@
 from typing import override
 import json
+import os
+import stat
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -20,6 +22,21 @@ from harbor.utils.logger import logger
 _GIT_URL_SCHEMES = ("https://", "http://", "ssh://", "git://")
 _DEFAULT_TASKS_SUBDIR = "tasks"
 _REGISTRY_FILENAME = "registry.json"
+_MAX_REGISTRY_BYTES = 32 * 1024 * 1024
+_MAX_REGISTRY_SPECS = 10_000
+_SAFE_GIT_CONFIG_ARGS = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.symlinks=false",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "protocol.ext.allow=never",
+)
+_GIT = ("git", *_SAFE_GIT_CONFIG_ARGS)
 
 
 class ResolvedRepo(BaseModel):
@@ -32,13 +49,50 @@ class ResolvedRepo(BaseModel):
     subdir: str | None = None
 
 
+def _validate_text(value: str) -> None:
+    if not value or any(
+        c in "?#\\%" or c.isspace() or not c.isprintable() for c in value
+    ):
+        raise ValueError("Invalid repository coordinate.")
+
+
+def _validate_segments(value: str, forbidden: str = "@") -> str:
+    _validate_text(value)
+    if any(c in value for c in forbidden) or any(
+        part in ("", ".", "..") or part.startswith("-") for part in value.split("/")
+    ):
+        raise ValueError("Invalid repository coordinate.")
+    return value
+
+
+def _validate_path(value: str) -> str:
+    return _validate_segments(value, "@*[]:")
+
+
+def _validate_coordinates(
+    host: str, org: str, name: str, ref: str | None, subdir: str | None = None
+) -> None:
+    for coordinate in (host, org, name.removesuffix(".git")):
+        _validate_segments(coordinate, "@/")
+    if ref is not None:
+        _validate_segments(ref)
+        if ".." in ref or any(c in ref for c in "*[:^~"):
+            raise ValueError("Invalid Git ref.")
+    if subdir is not None:
+        _validate_path(subdir)
+
+
 def _split_ref(source: str) -> tuple[str, str | None]:
     """Split a trailing ``@ref`` off a source string."""
     at = source.rfind("@")
     if at <= 0:
         return source, None
     candidate = source[at + 1 :]
-    if not candidate or "/" in candidate or ":" in candidate:
+    if source.startswith("git@"):
+        path_start = source.find(":")
+    else:
+        path_start = source.find("/", source.find("://") + 3 if "://" in source else 0)
+    if path_start < 0 or at <= path_start:
         return source, None
     return source[:at], candidate
 
@@ -56,12 +110,18 @@ def _parse_tree(parts: list[str]) -> tuple[list[str], str | None, str | None]:
 
 
 def _resolve_url(full_url: str, ref: str | None) -> ResolvedRepo:
+    _validate_text(full_url)
     parsed = urlsplit(full_url)
+    if parsed.username is not None:
+        raise ValueError("Repository URL cannot contain userinfo.")
+    _ = parsed.port
     host = parsed.hostname or ""
     netloc = parsed.netloc
     scheme = parsed.scheme
 
-    parts = [segment for segment in parsed.path.split("/") if segment]
+    path = parsed.path.removeprefix("/").removesuffix("/")
+    _validate_segments(path)
+    parts = path.split("/")
     repo_parts, tree_ref, subdir = _parse_tree(parts)
 
     if ref is not None and tree_ref is not None:
@@ -69,7 +129,7 @@ def _resolve_url(full_url: str, ref: str | None) -> ResolvedRepo:
             f"Conflicting refs in --repo source '{full_url}': '@{ref}' and "
             f"'/tree/{tree_ref}/' cannot both be specified."
         )
-    final_ref = ref or tree_ref
+    final_ref = ref if ref is not None else tree_ref
 
     if len(repo_parts) < 2:
         raise ValueError(
@@ -78,6 +138,7 @@ def _resolve_url(full_url: str, ref: str | None) -> ResolvedRepo:
         )
 
     git_url = f"{scheme}://{netloc}/" + "/".join(repo_parts)
+    _validate_segments(repo_parts[-1].removesuffix(".git"))
 
     org_name_parts = repo_parts
     if host == "huggingface.co" and org_name_parts and org_name_parts[0] == "datasets":
@@ -87,6 +148,7 @@ def _resolve_url(full_url: str, ref: str | None) -> ResolvedRepo:
     org = org_name_parts[0]
     name = org_name_parts[1].removesuffix(".git")
 
+    _validate_coordinates(host, org, org_name_parts[1], final_ref, subdir)
     return ResolvedRepo(
         host=host,
         org=org,
@@ -100,13 +162,18 @@ def _resolve_url(full_url: str, ref: str | None) -> ResolvedRepo:
 
 def _resolve_scp(base: str, ref: str | None) -> ResolvedRepo:
     """Resolve an SCP-style git URL such as git@github.com:org/name.git."""
+    _validate_text(base)
     after_at = base.split("@", 1)[1]
     host, _, path = after_at.partition(":")
-    parts = [segment for segment in path.split("/") if segment]
+    path = path.removesuffix("/")
+    _validate_segments(path, "@:")
+    parts = path.split("/")
     if len(parts) < 2:
         raise ValueError(f"Could not parse org/name from --repo source '{base}'.")
+    _validate_segments(parts[-1].removesuffix(".git"))
     org = parts[0]
     name = parts[1].removesuffix(".git")
+    _validate_coordinates(host, org, parts[1], ref)
     return ResolvedRepo(
         host=host,
         org=org,
@@ -125,9 +192,9 @@ def resolve_repo_source(source: str) -> ResolvedRepo:
     URLs, and an optional trailing @<branch|tag|sha>. Local filesystem
     paths are rejected.
     """
-    source = source.strip()
     if not source:
         raise ValueError("--repo source cannot be empty.")
+    _validate_text(source)
 
     if source.startswith((".", "/", "~")):
         raise ValueError(
@@ -147,14 +214,15 @@ def resolve_repo_source(source: str) -> ResolvedRepo:
     if "." in first_segment:
         return _resolve_url("https://" + base, ref)
 
-    parts = [segment for segment in base.split("/") if segment]
+    parts = base.removesuffix("/").split("/")
     if len(parts) != 2:
         raise ValueError(
-            f"Could not parse '{source}' as a --repo source. Expected "
+            "Could not parse --repo source. Expected "
             "'org/name', a host URL, or a full git URL."
         )
     org, name = parts
     name = name.removesuffix(".git")
+    _validate_coordinates("github.com", org, parts[1], ref)
     return ResolvedRepo(
         host="github.com",
         org=org,
@@ -173,6 +241,16 @@ class GitRepoRegistryClient(BaseRegistryClient):
         registry_path: Path | None = None,
     ):
         super().__init__()
+        if repo.git_url.startswith(_GIT_URL_SCHEMES):
+            _resolve_url(repo.git_url, None)
+        elif repo.git_url.startswith("git@"):
+            _resolve_scp(repo.git_url, None)
+        else:
+            raise ValueError("Invalid repository URL.")
+        _validate_coordinates(repo.host, repo.org, repo.name, repo.ref, repo.subdir)
+        sha = repo.resolved_sha
+        if sha is not None and not _is_resolved_git_commit_id(sha):
+            raise ValueError("Invalid resolved Git commit ID.")
         self._repo = repo
         self._path = path
         self._registry_path = registry_path
@@ -183,6 +261,8 @@ class GitRepoRegistryClient(BaseRegistryClient):
                 "Subdirectory specified twice: '--path' and the '/tree/<ref>/"
                 "<subdir>' URL segment conflict."
             )
+        self._registry_rel_path()
+        self._effective_subdir()
 
     async def _get_resolved_sha(self) -> str:
         if self._resolved_sha is not None:
@@ -190,7 +270,7 @@ class GitRepoRegistryClient(BaseRegistryClient):
 
         ref = self._repo.ref or "HEAD"
         output = await self._task_client._run_git_stdout(
-            "git", "ls-remote", self._repo.git_url, ref
+            *_GIT, "ls-remote", "--", self._repo.git_url, ref
         )
         if not output:
             raise ValueError(
@@ -198,7 +278,10 @@ class GitRepoRegistryClient(BaseRegistryClient):
                 f"{self._repo.git_url} via git ls-remote."
             )
 
-        self._resolved_sha = select_ls_remote_sha(output, ref)
+        sha = select_ls_remote_sha(output, ref)
+        if len(sha) != 40 or not _is_resolved_git_commit_id(sha):
+            raise ValueError("Invalid commit ID returned by git ls-remote.")
+        self._resolved_sha = sha
         return self._resolved_sha
 
     @asynccontextmanager
@@ -213,57 +296,46 @@ class GitRepoRegistryClient(BaseRegistryClient):
         import tempfile
 
         git = self._task_client
+        if not _is_resolved_git_commit_id(sha):
+            raise ValueError("Invalid Git commit ID.")
         with tempfile.TemporaryDirectory() as temp_dir:
             repo_dir = Path(temp_dir)
             await git._run_git(
-                "git",
+                *_GIT,
                 "clone",
                 "--filter=blob:none",
                 "--depth",
                 "1",
                 "--no-checkout",
+                "--",
                 self._repo.git_url,
                 repo_dir,
             )
             await git._run_git(
-                "git", "fetch", "--depth", "1", "origin", sha, cwd=repo_dir
+                *_GIT, "fetch", "--depth", "1", "origin", "--", sha, cwd=repo_dir
             )
             yield repo_dir
 
     @asynccontextmanager
     async def _sparse_checkout(self, sparse_paths: list[str], sha: str):
-        import tempfile
-
+        patterns = "\n".join("/" + _validate_path(path) for path in sparse_paths)
         git = self._task_client
-        with tempfile.TemporaryDirectory() as temp_dir:
-            repo_dir = Path(temp_dir)
+        async with self._tree_only_clone(sha) as repo_dir:
             await git._run_git(
-                "git",
-                "clone",
-                "--filter=blob:none",
-                "--depth",
-                "1",
-                "--no-checkout",
-                self._repo.git_url,
-                repo_dir,
-            )
-            await git._run_git(
-                "git",
+                *_GIT,
                 "sparse-checkout",
                 "set",
                 "--no-cone",
                 "--stdin",
                 cwd=repo_dir,
-                input="\n".join(sparse_paths).encode("utf-8"),
+                input=patterns.encode("utf-8"),
             )
-            await git._run_git(
-                "git", "fetch", "--depth", "1", "origin", sha, cwd=repo_dir
-            )
-            await git._run_git("git", "checkout", sha, cwd=repo_dir)
+            await git._run_git(*_GIT, "checkout", "--detach", sha, "--", cwd=repo_dir)
             yield repo_dir
 
     def _registry_rel_path(self) -> str:
         if self._registry_path is not None:
+            _validate_path(self._registry_path.as_posix())
             if self._registry_path.suffix == ".json":
                 return self._registry_path.as_posix()
             return (self._registry_path / _REGISTRY_FILENAME).as_posix()
@@ -271,16 +343,53 @@ class GitRepoRegistryClient(BaseRegistryClient):
 
     def _effective_subdir(self) -> str:
         if self._path is not None:
-            return self._path.as_posix()
+            subdir = self._path.as_posix()
+            return subdir if subdir == "." else _validate_path(subdir)
         if self._repo.subdir is not None:
-            return self._repo.subdir
+            return _validate_path(self._repo.subdir)
         return _DEFAULT_TASKS_SUBDIR
 
-    def _load_registry_specs(self, registry_file: Path) -> list[DatasetSpec]:
-        return [
-            DatasetSpec.model_validate(row)
-            for row in json.loads(registry_file.read_text())
-        ]
+    def _load_registry_specs(
+        self, registry_file: Path, *, root: Path | None = None
+    ) -> list[DatasetSpec]:
+        parent_fd: int | None = None
+        filename: str | Path = registry_file
+        try:
+            if root is not None:
+                relative = registry_file.relative_to(root)
+                _validate_path(relative.as_posix())
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                parent_fd = os.open(root, flags)
+                for part in relative.parts[:-1]:
+                    next_fd = os.open(part, flags, dir_fd=parent_fd)
+                    os.close(parent_fd)
+                    parent_fd = next_fd
+                filename = relative.name
+            before = os.lstat(filename, dir_fd=parent_fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_size > _MAX_REGISTRY_BYTES:
+                raise ValueError(f"Unsafe registry file: {registry_file}")
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(filename, flags, dir_fd=parent_fd), "rb") as file:
+                current = os.fstat(file.fileno())
+                if (
+                    not stat.S_ISREG(current.st_mode)
+                    or current.st_size > _MAX_REGISTRY_BYTES
+                    or not os.path.samestat(before, current)
+                ):
+                    raise ValueError(f"Unsafe registry file: {registry_file}")
+                data = file.read(current.st_size + 1)
+                if len(data) != current.st_size:
+                    raise ValueError("Registry file changed during read.")
+        finally:
+            if parent_fd is not None:
+                os.close(parent_fd)
+        try:
+            rows = json.loads(data.decode("utf-8"))
+        except RecursionError as exc:
+            raise ValueError("Registry JSON is nested too deeply.") from exc
+        if not isinstance(rows, list) or len(rows) > _MAX_REGISTRY_SPECS:
+            raise ValueError("Registry must be a bounded JSON list.")
+        return [DatasetSpec.model_validate(row) for row in rows]
 
     def _spec_to_metadata(self, spec: DatasetSpec, sha: str) -> DatasetMetadata:
         task_ids = [
@@ -307,11 +416,12 @@ class GitRepoRegistryClient(BaseRegistryClient):
 
         async with self._sparse_checkout([registry_rel], sha) as repo_dir:
             registry_file = repo_dir / registry_rel
-            if not registry_file.exists():
+            try:
+                specs = self._load_registry_specs(registry_file, root=repo_dir)
+            except FileNotFoundError as exc:
                 raise ValueError(
                     f"{registry_rel} not found in {self._repo.git_url} at {sha}."
-                )
-            specs = self._load_registry_specs(registry_file)
+                ) from exc
 
         matching = [spec for spec in specs if spec.name == name]
         if not matching:
@@ -348,11 +458,12 @@ class GitRepoRegistryClient(BaseRegistryClient):
             # root always exists, so this check only applies to real subdirs.
             if not is_root:
                 subdir_entry = await git._run_git_stdout(
-                    "git",
+                    *_GIT,
                     "ls-tree",
                     "-d",
                     "--name-only",
                     sha,
+                    "--",
                     subdir_posix,
                     cwd=repo_dir,
                 )
@@ -362,8 +473,9 @@ class GitRepoRegistryClient(BaseRegistryClient):
                         f"at {sha}. Pass --path to point at the tasks directory."
                     )
 
+            registry = _REGISTRY_FILENAME
             registry_entry = await git._run_git_stdout(
-                "git", "ls-tree", "--name-only", sha, _REGISTRY_FILENAME, cwd=repo_dir
+                *_GIT, "ls-tree", "--name-only", sha, "--", registry, cwd=repo_dir
             )
             if registry_entry:
                 logger.warning(
@@ -374,9 +486,9 @@ class GitRepoRegistryClient(BaseRegistryClient):
             # Read the git tree directly (no blobs downloaded) and pick out
             # top-level task directories that contain a task.toml. Scope to the
             # subdir unless tasks are at the repo root, in which case list all.
-            ls_tree_args = ["git", "ls-tree", "-r", "--name-only", sha]
+            ls_tree_args = [*_GIT, "ls-tree", "-r", "--name-only", sha]
             if not is_root:
-                ls_tree_args.append(f"{subdir_posix}/")
+                ls_tree_args.extend(("--", f"{subdir_posix}/"))
             tree_output = await git._run_git_stdout(*ls_tree_args, cwd=repo_dir)
 
         prefix = "" if is_root else f"{subdir_posix}/"
@@ -386,7 +498,14 @@ class GitRepoRegistryClient(BaseRegistryClient):
                 continue
             rel = line[len(prefix) :]
             if rel.count("/") == 1 and rel.endswith("/task.toml"):
-                task_name_set.add(rel.split("/", 1)[0])
+                task_name = rel.split("/", 1)[0]
+                if (
+                    task_name in ("", ".", "..")
+                    or task_name.startswith("-")
+                    or any(c in task_name for c in "\\\0")
+                ):
+                    raise ValueError(f"Invalid task name: {task_name!r}")
+                task_name_set.add(task_name)
         task_names = sorted(task_name_set)
 
         if not task_names:
@@ -433,8 +552,11 @@ class GitRepoRegistryClient(BaseRegistryClient):
 
         async with self._sparse_checkout([registry_rel], sha) as repo_dir:
             registry_file = repo_dir / registry_rel
-            if registry_file.exists():
-                specs = self._load_registry_specs(registry_file)
+            try:
+                specs = self._load_registry_specs(registry_file, root=repo_dir)
+            except FileNotFoundError:
+                pass
+            else:
                 return [
                     DatasetSummary(
                         name=spec.name,
