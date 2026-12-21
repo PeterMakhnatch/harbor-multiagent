@@ -1,6 +1,7 @@
 """HTTP MCP header resolution and credential isolation for Claude Code and Codex."""
 
 from contextvars import ContextVar
+from traceback import format_exception
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -8,6 +9,7 @@ import pytest
 
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.agents.installed.codex import Codex
+from harbor.agents.mcp_headers import resolve_mcp_header_env
 from harbor.bridges.acp import ACPBridge
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.models.agent.context import AgentContext
@@ -96,6 +98,109 @@ def test_missing_header_variable_names_server_and_header(temp_dir, monkeypatch):
         ValueError, match="MCP server 'secured' header 'Authorization'.*MCP_TOKEN"
     ):
         _ = agent.mcp_header_env
+
+
+def test_header_resolution_accepts_http_token_punctuation_and_headerless_servers():
+    name = (
+        "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    )
+    headerless = _server().model_copy(update={"name": "empty", "headers": {}})
+    result = resolve_mcp_header_env(
+        [headerless, _server(**{name: "café example"})], lambda _: None
+    )
+
+    assert result.refs == {"secured": {name: next(iter(result.env))}}
+    assert result.env == {result.refs["secured"][name]: "café example"}
+    assert not result.secrets
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        "X Header",
+        "X:Header",
+        "X/Header",
+        "X\\Header",
+        "X=Header",
+        "é",
+        "X\x00Header",
+        "X\tHeader",
+        "X\r\nHeader",
+        "X\x7fHeader",
+        "X\x9fHeader",
+    ],
+)
+def test_header_resolution_rejects_invalid_http_header_names(name):
+    server = _server().model_copy(update={"headers": {name: "value"}})
+    with pytest.raises(ValueError, match="Invalid MCP HTTP header name"):
+        resolve_mcp_header_env([server], lambda _: None)
+
+
+def test_header_resolution_rejects_controls_in_server_names_even_without_headers():
+    for code in (*range(0x20), *range(0x7F, 0xA0)):
+        name = f"server{chr(code)}name"
+        for headers in ({}, {"X-Static": "fixed"}):
+            server = _server().model_copy(update={"name": name, "headers": headers})
+            with pytest.raises(ValueError, match="Invalid MCP server name"):
+                resolve_mcp_header_env([server], lambda _: None)
+
+
+def test_header_resolution_rejects_controls_without_echoing_resolved_values():
+    for code in (*range(0x20), *range(0x7F, 0xA0)):
+        value = f"private-token{chr(code)}suffix"
+        with pytest.raises(ValueError, match="must not contain") as error:
+            resolve_mcp_header_env([_server()], lambda _: value)
+
+        assert "private-token" not in str(error.value)
+        assert "private-token" not in "".join(format_exception(error.value))
+
+
+@pytest.mark.parametrize("where", ["resolver", "get_env"])
+def test_header_resolution_hides_secrets_from_partial_resolution_errors(
+    monkeypatch, where
+):
+    secret = "private-token"
+    calls = []
+
+    def get_env(name):
+        calls.append(name)
+        if name == "MCP_TOKEN":
+            return secret
+        raise ValueError(f"Lookup failed after resolving {secret}")
+
+    def fail_resolver(value, lookup):
+        resolved = lookup("MCP_TOKEN")
+        raise ValueError(f"Resolution failed after resolving {resolved}")
+
+    if where == "resolver":
+        monkeypatch.setattr(
+            "harbor.agents.mcp_headers.resolve_embedded_env_vars", fail_resolver
+        )
+    with pytest.raises(ValueError, match="Failed to resolve header value") as error:
+        resolve_mcp_header_env(
+            [_server(Authorization="Bearer ${MCP_TOKEN}:${SECOND_TOKEN}")], get_env
+        )
+
+    assert calls == (
+        ["MCP_TOKEN"] if where == "resolver" else ["MCP_TOKEN", "SECOND_TOKEN"]
+    )
+    assert secret not in str(error.value)
+    assert secret not in "".join(format_exception(error.value))
+
+
+def test_header_resolution_names_missing_variable_after_partial_resolution():
+    secret = "private-token"
+    environment = {"MCP_TOKEN": secret}
+    with pytest.raises(
+        ValueError, match="MCP server 'secured' header 'Authorization'.*SECOND_TOKEN"
+    ) as error:
+        resolve_mcp_header_env(
+            [_server(Authorization="Bearer ${MCP_TOKEN}:${SECOND_TOKEN}")],
+            environment.get,
+        )
+
+    assert secret not in "".join(format_exception(error.value))
 
 
 @pytest.mark.parametrize("agent_cls", AGENTS)
