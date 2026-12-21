@@ -1,6 +1,8 @@
 import json
 import os
 import shlex
+import sys
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any, override
@@ -38,6 +40,28 @@ from harbor.models.trajectories import (
     Trajectory,
 )
 from harbor.utils.trajectory_utils import format_trajectory_json
+
+
+_MAX_SUBAGENT_DEPTH = 32
+_MAX_SUBAGENT_NODES = 10_000
+
+
+def _nonneg_int(value: object) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _string(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _call_args(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (ValueError, RecursionError):
+            parsed = None
+        return parsed if isinstance(parsed, dict) else {"raw": value}
+    return value if isinstance(value, dict) else {}
 
 
 class QwenCodeOptions(InstalledAgentOptions):
@@ -180,13 +204,30 @@ class QwenCode(BaseInstalledAgent):
             ),
         )
 
+    def _contained_path(self, path: Path, check: Callable[[Path], bool]) -> Path | None:
+        try:
+            logs_root, target = self.logs_dir.resolve(), path.resolve()
+            if target.is_relative_to(logs_root) and check(target):
+                return self.logs_dir / target.relative_to(logs_root)
+        except (OSError, RuntimeError):
+            pass
+        return None
+
+    def _contained_file(self, path: Path) -> Path | None:
+        return self._contained_path(path, Path.is_file)
+
+    def _contained_dir(self, path: Path) -> Path | None:
+        return self._contained_path(path, Path.is_dir)
+
     def _find_session_jsonl(self) -> Path | None:
-        sessions_dir = self.logs_dir / "qwen-sessions"
-        if not sessions_dir.is_dir():
+        sessions_dir = self._contained_dir(self.logs_dir / "qwen-sessions")
+        if sessions_dir is None:
             return None
-        chat_files = list(sessions_dir.glob("**/chats/*.jsonl"))
-        if not chat_files:
-            return None
+        chat_files = (
+            target
+            for path in sessions_dir.glob("**/chats/*.jsonl")
+            if (target := self._contained_file(path)) is not None
+        )
 
         def latest_event_key(path: Path) -> tuple[str, float]:
             events = self._parse_jsonl_file(path)
@@ -198,15 +239,19 @@ class QwenCode(BaseInstalledAgent):
                 ),
                 default="",
             )
-            return latest_timestamp, path.stat().st_mtime
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                mtime = -1.0
+            return latest_timestamp, mtime
 
-        return max(chat_files, key=latest_event_key)
+        return max(chat_files, key=latest_event_key, default=None)
 
     @staticmethod
     def _parse_jsonl_file(path: Path) -> list[dict[str, Any]]:
         try:
             lines = path.read_text().splitlines()
-        except OSError:
+        except (OSError, UnicodeError):
             return []
 
         events: list[dict[str, Any]] = []
@@ -216,7 +261,7 @@ class QwenCode(BaseInstalledAgent):
                 continue
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 continue
             if isinstance(event, dict):
                 events.append(event)
@@ -234,11 +279,11 @@ class QwenCode(BaseInstalledAgent):
         model_name = self.model_name
 
         for event in events:
-            if sid := event.get("sessionId"):
+            if sid := _string(event.get("sessionId")):
                 session_id = sid
-            if ver := event.get("version"):
+            if ver := _string(event.get("version")):
                 agent_version = ver
-            if m := event.get("model"):
+            if m := _string(event.get("model")):
                 model_name = m
 
         steps: list[Step] = []
@@ -249,14 +294,16 @@ class QwenCode(BaseInstalledAgent):
 
         for event in events:
             event_type = event.get("type")
-            timestamp = event.get("timestamp")
+            timestamp = ts if isinstance(ts := event.get("timestamp"), str) else None
             message = event.get("message")
             if not isinstance(message, dict):
                 continue
+            if not isinstance(raw_parts := message.get("parts"), list):
+                continue
+            parts = (p for p in raw_parts if isinstance(p, dict))
 
             if event_type == "user":
-                parts = message.get("parts", [])
-                text = "\n".join(p.get("text", "") for p in parts if p.get("text"))
+                text = "\n".join(t for p in parts if (t := _string(p.get("text"))))
                 if not text:
                     continue
                 steps.append(
@@ -270,14 +317,11 @@ class QwenCode(BaseInstalledAgent):
                 step_id += 1
 
             elif event_type == "assistant":
-                parts = message.get("parts", [])
                 text_parts: list[str] = []
                 reasoning_parts: list[str] = []
                 tool_calls: list[ToolCall] = []
 
                 for part in parts:
-                    if not isinstance(part, dict):
-                        continue
                     text = part.get("text")
                     if isinstance(text, str) and text:
                         if part.get("thought") is True:
@@ -287,17 +331,19 @@ class QwenCode(BaseInstalledAgent):
                     fc = part.get("functionCall")
                     if isinstance(fc, dict):
                         tc = ToolCall(
-                            tool_call_id=fc.get("id") or "",
-                            function_name=fc.get("name") or "",
-                            arguments=fc.get("args") or {},
+                            tool_call_id=_string(fc.get("id")),
+                            function_name=_string(fc.get("name")),
+                            arguments=_call_args(fc.get("args")),
                         )
                         tool_calls.append(tc)
 
-                usage = event.get("usageMetadata") or {}
-                prompt_tok = usage.get("promptTokenCount", 0) or 0
-                completion_tok = usage.get("candidatesTokenCount", 0) or 0
-                cached_tok = usage.get("cachedContentTokenCount", 0) or 0
-                thoughts_tok = usage.get("thoughtsTokenCount", 0) or 0
+                usage = event.get("usageMetadata")
+                if not isinstance(usage, dict):
+                    usage = {}
+                prompt_tok = _nonneg_int(usage.get("promptTokenCount"))
+                completion_tok = _nonneg_int(usage.get("candidatesTokenCount"))
+                cached_tok = _nonneg_int(usage.get("cachedContentTokenCount"))
+                thoughts_tok = _nonneg_int(usage.get("thoughtsTokenCount"))
 
                 total_input += prompt_tok
                 total_output += completion_tok
@@ -332,13 +378,15 @@ class QwenCode(BaseInstalledAgent):
                 step_id += 1
 
             elif event_type == "tool_result":
-                parts = message.get("parts", [])
                 for part in parts:
                     fr = part.get("functionResponse")
-                    if not fr:
+                    if not isinstance(fr, dict) or not isinstance(fr.get("id"), str):
                         continue
-                    call_id = fr.get("id") or ""
-                    output = (fr.get("response") or {}).get("output", "")
+                    call_id = fr["id"]
+                    response = fr.get("response")
+                    output = (
+                        response.get("output", "") if isinstance(response, dict) else ""
+                    )
 
                     # Attach observation to the previous assistant step
                     for step in reversed(steps):
@@ -443,12 +491,14 @@ class QwenCode(BaseInstalledAgent):
             return
 
         metadata: dict[str, Any] = {}
-        metadata_path = transcript_path.with_suffix(".meta.json")
+        metadata_path = self._contained_file(transcript_path.with_suffix(".meta.json"))
         try:
-            loaded_metadata = json.loads(metadata_path.read_text())
+            loaded_metadata = (
+                json.loads(metadata_path.read_text()) if metadata_path else None
+            )
             if isinstance(loaded_metadata, dict):
                 metadata = loaded_metadata
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):
             pass
 
         agent_id = metadata.get("agentId")
@@ -496,14 +546,16 @@ class QwenCode(BaseInstalledAgent):
     def _load_subagent_trajectories(self, session_path: Path) -> list[Trajectory]:
         session_id = session_path.stem
         project_dir = session_path.parent.parent
-        subagents_dir = project_dir / "subagents" / session_id
-        if not subagents_dir.is_dir():
+        subagents_dir = self._contained_dir(project_dir / "subagents" / session_id)
+        if subagents_dir is None:
             return []
 
         trajectories: dict[str, Trajectory] = {}
         parent_ids: dict[str, str | None] = {}
 
-        for transcript_path in sorted(subagents_dir.glob("agent-*.jsonl")):
+        for path in sorted(subagents_dir.glob("agent-*.jsonl")):
+            if (transcript_path := self._contained_file(path)) is None:
+                continue
             # Skip failures per file: one malformed transcript must not
             # discard its valid siblings.
             try:
@@ -518,18 +570,21 @@ class QwenCode(BaseInstalledAgent):
 
         built: dict[str, Trajectory] = {}
         building: set[str] = set()
+        children_by_parent: dict[str | None, list[str]] = {}
+        for child_id, parent_id in parent_ids.items():
+            children_by_parent.setdefault(parent_id, []).append(child_id)
 
-        def build_tree(agent_id: str) -> Trajectory | None:
+        def build_tree(agent_id: str, depth: int = 1) -> Trajectory | None:
             if agent_id in built:
                 return built[agent_id]
-            if agent_id in building:
+            if depth > _MAX_SUBAGENT_DEPTH or agent_id in building:
                 return None
             building.add(agent_id)
 
             children = [
                 child
-                for child_id, parent_id in parent_ids.items()
-                if parent_id == agent_id and (child := build_tree(child_id)) is not None
+                for child_id in children_by_parent.get(agent_id, ())
+                if (child := build_tree(child_id, depth + 1)) is not None
             ]
             trajectory = trajectories[agent_id]
             self._attach_subagent_refs(trajectory, children)
@@ -572,19 +627,28 @@ class QwenCode(BaseInstalledAgent):
         """Total prompt/completion/cached tokens and cost over a subagent tree."""
         prompt = completion = cached = 0
         cost = 0.0
-        for subagent in subagents:
+        stack = [iter(subagents)]
+        visited: set[int] = set()
+        while stack and len(visited) < _MAX_SUBAGENT_NODES:
+            subagent = next(stack[-1], None)
+            if subagent is None:
+                stack.pop()
+                continue
+            if id(subagent) in visited:
+                continue
+            visited.add(id(subagent))
+            if subagent.subagent_trajectories:
+                stack.append(iter(subagent.subagent_trajectories))
             fm = subagent.final_metrics
             if fm is not None:
-                prompt += fm.total_prompt_tokens or 0
-                completion += fm.total_completion_tokens or 0
-                cached += fm.total_cached_tokens or 0
-                cost += fm.total_cost_usd or 0.0
-
-            nested = QwenCode._sum_subagent_usage(subagent.subagent_trajectories or [])
-            prompt += nested[0]
-            completion += nested[1]
-            cached += nested[2]
-            cost += nested[3]
+                prompt += _nonneg_int(fm.total_prompt_tokens)
+                completion += _nonneg_int(fm.total_completion_tokens)
+                cached += _nonneg_int(fm.total_cached_tokens)
+                value = fm.total_cost_usd
+                if (
+                    type(value) is float or type(value) is int
+                ) and 0 <= value <= sys.float_info.max - cost:
+                    cost += value
         return prompt, completion, cached, cost
 
     @staticmethod
@@ -614,6 +678,14 @@ class QwenCode(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        try:
+            if trajectory_path.is_symlink() or trajectory_path.is_file():
+                trajectory_path.unlink()
+        except OSError as exc:
+            self.logger.debug(
+                f"Failed to remove stale trajectory {trajectory_path}: {exc}"
+            )
         session_path = self._find_session_jsonl()
         if session_path is None:
             return
@@ -638,11 +710,11 @@ class QwenCode(BaseInstalledAgent):
         except Exception:
             self.logger.debug("Failed to embed Qwen Code subagent trajectories")
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(trajectory_path, flags, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(format_trajectory_json(trajectory.to_json_dict()))
         except OSError as exc:
             self.logger.debug(
                 f"Failed to write trajectory file {trajectory_path}: {exc}"
