@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from typing import Annotated, Any, Coroutine
+from unicodedata import category
 
 from rich.console import Console
 from rich.markup import escape
@@ -13,7 +14,7 @@ from typer import Argument, Option, Typer
 
 from harbor.cli.utils import fmt_timestamp, package_error_message, run_async
 from harbor.models.package.reference import PackageReference
-from harbor.models.package.version_ref import format_content_hash, validate_tag
+from harbor.models.package.version_ref import RefType, format_content_hash, validate_tag
 from harbor_client.types import (
     AvailableDatasetTaskDependency,
     DatasetVersionFile,
@@ -44,12 +45,43 @@ def _run_version[R](coro: Coroutine[Any, Any, R]) -> R:
         raise SystemExit(1) from None
 
 
+def _has_control(value: str) -> bool:
+    return any(category(character) == "Cc" for character in value)
+
+
 def _parse_reference(value: str) -> PackageReference:
     try:
-        return PackageReference.parse(value)
+        if _has_control(value):
+            raise ValueError("Package reference cannot contain control characters")
+        ref = PackageReference.parse(value)
+        if "@" in value and not ref.ref:
+            raise ValueError("Version reference cannot be empty")
+        parsed_ref = ref.parsed_ref
+        if parsed_ref.type == RefType.TAG:
+            validate_tag(parsed_ref.value)
+        elif parsed_ref.type == RefType.REVISION and not parsed_ref.value.isascii():
+            raise ValueError("Revision reference must contain ASCII digits only")
+        elif parsed_ref.type == RefType.DIGEST:
+            digest = parsed_ref.value.removeprefix("sha256:")
+            if not 1 <= len(digest) <= 64 or any(
+                character not in "0123456789abcdefABCDEF" for character in digest
+            ):
+                raise ValueError(
+                    "Digest reference must contain 1 to 64 hexadecimal characters"
+                )
+        return ref
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {escape(package_error_message(exc))}")
         raise SystemExit(1) from None
+
+
+def _validate_page_token(value: str | None) -> None:
+    if value is not None and (not value.strip() or _has_control(value)):
+        console.print(
+            "[red]Error:[/red] --page-token must be non-blank and contain no "
+            "control characters."
+        )
+        raise SystemExit(1)
 
 
 def _status(yanked_at: str | None) -> str:
@@ -85,6 +117,7 @@ def list_cmd(
     ] = False,
 ) -> None:
     """List versions of a task or dataset package."""
+    _validate_page_token(page_token)
     ref = _parse_reference(package_name)
     if "@" in package_name:
         console.print("[red]Error:[/red] list expects a package without a version ref.")
@@ -94,21 +127,21 @@ def list_cmd(
     from harbor.api.client import SENTINEL
 
     async def _list_versions() -> tuple[RegistryPackage, RegistryPackageVersionPage]:
-        client = create_client()
-        package = await client.packages.get(
-            organization_name=ref.org, name=ref.short_name
-        )
-        pager = client.packages.list_versions(
-            organization_name=ref.org,
-            name=ref.short_name,
-            include_yanked="true" if include_yanked else "false",
-            page_size=str(limit),
-            cursor=page_token if page_token is not None else SENTINEL,
-        )
-        await anext(pager.iter_pages())
-        return package, RegistryPackageVersionPage.model_validate(
-            pager.last_response.body
-        )
+        async with create_client() as client:
+            package = await client.packages.get(
+                organization_name=ref.org, name=ref.short_name
+            )
+            pager = client.packages.list_versions(
+                organization_name=ref.org,
+                name=ref.short_name,
+                include_yanked="true" if include_yanked else "false",
+                page_size=str(limit),
+                cursor=page_token if page_token is not None else SENTINEL,
+            )
+            await anext(pager.iter_pages())
+            return package, RegistryPackageVersionPage.model_validate(
+                pager.last_response.body
+            )
 
     package, response = _run_version(_list_versions())
     if as_json:
@@ -135,7 +168,7 @@ def list_cmd(
         )
         return
 
-    table = Table(title=f"{ref.name} versions", show_lines=False)
+    table = Table(title=f"{escape(ref.name)} versions", show_lines=False)
     table.add_column("Rev", justify="right", style="cyan")
     table.add_column("Tags", style="magenta")
     table.add_column("SHA256")
@@ -145,16 +178,16 @@ def list_cmd(
         status = _status(version.yanked_at)
         table.add_row(
             str(version.revision),
-            ", ".join(version.tags) or "—",
-            _short_digest(version.content_hash),
-            fmt_timestamp(version.published_at),
+            escape(", ".join(version.tags)) or "—",
+            escape(_short_digest(version.content_hash)),
+            escape(fmt_timestamp(version.published_at)),
             f"[red]{status}[/red]" if status == "yanked" else status,
         )
     console.print(table)
     if not response.items:
         console.print("[yellow]No matching versions.[/yellow]")
     if response.next_cursor:
-        console.print(f"Continue with --page-token {response.next_cursor}")
+        console.print(f"Continue with --page-token {escape(response.next_cursor)}")
 
 
 @versions_app.command("show")
@@ -178,26 +211,26 @@ def show_cmd(
     from harbor.api.client import create_client
 
     async def _show() -> None:
-        client = create_client()
-        get_version = (
-            client.packages.get_version_manifest
-            if files or tasks
-            else client.packages.get_version
-        )
-        version = await get_version(
-            organization_name=ref.org, name=ref.short_name, ref=ref.ref
-        )
-        if tasks and not isinstance(version, DatasetVersionManifest):
-            raise ValueError("--tasks is only valid for dataset versions")
-        tags = sorted(
-            [
-                tag.tag
-                async for tag in client.packages.list_tags(
-                    organization_name=ref.org, name=ref.short_name
-                )
-                if tag.revision == version.revision
-            ]
-        )
+        async with create_client() as client:
+            get_version = (
+                client.packages.get_version_manifest
+                if files or tasks
+                else client.packages.get_version
+            )
+            version = await get_version(
+                organization_name=ref.org, name=ref.short_name, ref=ref.ref
+            )
+            if tasks and not isinstance(version, DatasetVersionManifest):
+                raise ValueError("--tasks is only valid for dataset versions")
+            tags = sorted(
+                [
+                    tag.tag
+                    async for tag in client.packages.list_tags(
+                        organization_name=ref.org, name=ref.short_name
+                    )
+                    if tag.revision == version.revision
+                ]
+            )
         exclude = set()
         if not files:
             exclude.add("files")
@@ -226,7 +259,7 @@ def _render_version(
     version: PackageVersionDetail | PackageVersionManifest,
     tags: list[str],
 ) -> None:
-    table = Table(title=f"{ref.name}@{ref.ref}", show_header=False)
+    table = Table(title=escape(f"{ref.name}@{ref.ref}"), show_header=False)
     table.add_column("Field", style="cyan")
     table.add_column("Value")
     fields = [
@@ -242,7 +275,7 @@ def _render_version(
         ("Description", version.description or "—"),
     ]
     for label, value in fields:
-        table.add_row(label, str(value))
+        table.add_row(label, escape(str(value)))
     console.print(table)
 
 
@@ -254,8 +287,8 @@ def _render_files(files: Sequence[RegistryVersionFile | DatasetVersionFile]) -> 
     for file in files:
         size_bytes = file.size_bytes
         table.add_row(
-            file.path,
-            _short_digest(file.content_hash),
+            escape(file.path),
+            escape(_short_digest(file.content_hash)),
             str(size_bytes) if size_bytes is not None else "—",
         )
     console.print(table)
@@ -269,14 +302,14 @@ def _render_tasks(
     table.add_column("SHA256")
     for task in tasks:
         if isinstance(task, UnavailableDatasetTaskDependency):
-            table.add_row(f"Unavailable task ({task.task_version_id})", "—")
+            table.add_row(escape(f"Unavailable task ({task.task_version_id})"), "—")
         else:
             name = (
                 f"{task.organization_name}/{task.task_name}"
                 if task.organization_name and task.task_name
                 else task.task_version_id
             )
-            table.add_row(name, _short_digest(task.content_hash))
+            table.add_row(escape(name), escape(_short_digest(task.content_hash)))
     console.print(table)
 
 
@@ -293,6 +326,8 @@ def tag_cmd(
     """Assign or move a mutable tag."""
     ref = _parse_reference(package_ref)
     try:
+        if _has_control(tag):
+            raise ValueError("Tag name cannot contain control characters")
         validate_tag(tag)
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {escape(package_error_message(exc))}")
@@ -301,32 +336,37 @@ def tag_cmd(
     from harbor.api.client import create_client
 
     async def _tag() -> TagPackageVersionResponse:
-        client = create_client()
-        version = await client.packages.get_version(
-            organization_name=ref.org, name=ref.short_name, ref=ref.ref
-        )
-        if version.yanked_at:
-            raise ValueError("Cannot tag a yanked version; unyank it first")
-        tags = [
-            item
-            async for item in client.packages.list_tags(
-                organization_name=ref.org, name=ref.short_name
+        async with create_client() as client:
+            version = await client.packages.get_version(
+                organization_name=ref.org, name=ref.short_name, ref=ref.ref
             )
-        ]
-        current = next((item for item in tags if item.tag == tag), None)
-        if current is not None and current.revision != version.revision and not force:
-            raise ValueError(
-                f"Tag '{tag}' currently points to revision {current.revision}; "
-                "use --force to move it"
+            if version.yanked_at:
+                raise ValueError("Cannot tag a yanked version; unyank it first")
+            tags = [
+                item
+                async for item in client.packages.list_tags(
+                    organization_name=ref.org, name=ref.short_name
+                )
+            ]
+            current = next((item for item in tags if item.tag == tag), None)
+            if (
+                current is not None
+                and current.revision != version.revision
+                and not force
+            ):
+                raise ValueError(
+                    f"Tag '{tag}' currently points to revision {current.revision}; "
+                    "use --force to move it"
+                )
+            return await client.packages.tag_version(
+                organization_name=ref.org,
+                name=ref.short_name,
+                revision=version.revision,
+                tag=tag,
             )
-        return await client.packages.tag_version(
-            organization_name=ref.org,
-            name=ref.short_name,
-            revision=version.revision,
-            tag=tag,
-        )
 
     result = _run_version(_tag())
     console.print(
-        f"Tagged [cyan]{ref.name}@{result.revision}[/cyan] as [magenta]{tag}[/magenta]."
+        f"Tagged [cyan]{escape(ref.name)}@{result.revision}[/cyan] as "
+        f"[magenta]{escape(tag)}[/magenta]."
     )
