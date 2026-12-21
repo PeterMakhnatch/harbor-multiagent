@@ -1109,6 +1109,130 @@ async def test_a_verifier_error_after_a_seat_error_is_the_trials_error(
     ]
 
 
+@pytest.mark.parametrize("fault", ["parse", "usage"])
+async def test_collect_failure_keeps_sibling_logs_and_skips_grading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya"),
+            _participant("raj"),
+            _participant("lee"),
+        )
+    )
+    maya, raj, _ = trial.seats
+    entered = asyncio.Event()
+    parsed = asyncio.Event()
+
+    async def download(**kwargs: Any) -> None:
+        entered.set()
+        await parsed.wait()
+        note("collected", "raj")
+
+    def broken(*args: Any) -> None:
+        parsed.set()
+        raise ValueError("truncated seat trace")
+
+    async def after_sibling(**kwargs: Any) -> None:
+        await entered.wait()
+
+    maya.agent.run = AsyncMock()
+    maya.environment.download_dir = AsyncMock(side_effect=after_sibling)
+    raj.environment.download_dir = AsyncMock(side_effect=download)
+    if fault == "parse":
+        maya.agent.populate_context_post_run = MagicMock(side_effect=broken)
+    else:
+        maya.agent.populate_context_post_run = MagicMock()
+
+        def usage(path: Path) -> None:
+            if path == maya.agent.logs_dir / "trajectory.json":
+                broken()
+
+        monkeypatch.setattr(
+            "harbor.trial.seats.load_model_usage_from_trajectory", usage
+        )
+    trial._collect_artifacts = AsyncMock()
+    async with asyncio.timeout(10):
+        result = await trial.run()
+
+    assert result.exception_info is not None
+    assert result.exception_info.exception_type == "ValueError"
+    assert _seat_results(result)["maya"].exception_info.exception_type == "ValueError"
+    assert _seat_results(result)["raj"].agent_result.cost_usd == 0.5
+    assert ("collected", "raj") in EVENTS
+    assert ("stop",) in EVENTS
+    assert not _verified(trial)
+    assert trial._are_agent_logs_downloaded
+    maya.environment.download_dir.assert_awaited_once()
+    raj.environment.download_dir.assert_awaited_once()
+    trial._collect_artifacts.assert_awaited_once_with(stop_main_before_sidecars=False)
+
+
+async def test_cancel_during_play_survives_post_run_failure(tmp_path: Path):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya", hold=True),
+            _participant("raj"),
+            _participant("lee", hold=True),
+        )
+    )
+    maya = trial.seats[0]
+    maya.agent.populate_context_post_run = MagicMock(
+        side_effect=ValueError("partial logs")
+    )
+    task = asyncio.create_task(trial.run())
+    async with asyncio.timeout(10):
+        await seen("ended", "raj")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    written = TrialResult.model_validate_json(trial.paths.result_path.read_text())
+    assert written.exception_info is not None
+    assert written.exception_info.exception_type == "CancelledError"
+    assert _seat_results(written)["maya"].exception_info.exception_type == "ValueError"
+    assert _seat_results(written)["raj"].agent_result.cost_usd == 0.5
+    assert not _verified(trial)
+    assert ("stop",) in EVENTS
+
+
+async def test_collection_keeps_prior_seat_error_and_uses_roster_order(tmp_path: Path):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya", fail="exit"),
+            _participant("raj", fail="crash"),
+            _participant("lee"),
+        )
+    )
+    maya, raj, _ = trial.seats
+    failed = asyncio.Event()
+
+    async def wait_for_raj(**kwargs: Any) -> None:
+        await failed.wait()
+
+    def fail_first(context: AgentContext) -> None:
+        failed.set()
+        raise TypeError("raj could not parse")
+
+    maya.environment.download_dir = AsyncMock(side_effect=wait_for_raj)
+    maya.agent.populate_context_post_run = MagicMock(
+        side_effect=ValueError("maya could not parse")
+    )
+    raj.agent.populate_context_post_run = MagicMock(side_effect=fail_first)
+    async with asyncio.timeout(10):
+        result = await trial.run()
+
+    assert result.exception_info is not None
+    assert result.exception_info.exception_message == "maya could not parse"
+    seats = _seat_results(result)
+    assert seats["maya"].exception_info.exception_type == "NonZeroAgentExitCodeError"
+    assert seats["raj"].exception_info.exception_type == "RuntimeError"
+    assert not _verified(trial)
+
+
 async def test_a_failed_log_download_warns_and_continues(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch
 ):
