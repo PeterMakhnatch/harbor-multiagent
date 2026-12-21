@@ -604,6 +604,7 @@ class Trial(ABC):
         phase: LogPhase,
         environment: BaseEnvironment,
         step_name: str | None = None,
+        seat_name: str | None = None,
     ) -> contextlib.AbstractContextManager[None]:
         """Stream a phase's stdout/stderr chunks to the registered callbacks.
 
@@ -621,6 +622,7 @@ class Trial(ABC):
                 stream=stream,
                 text=text,
                 step_name=step_name,
+                seat_name=seat_name,
             )
             for callback in callbacks:
                 await callback(entry)

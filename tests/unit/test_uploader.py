@@ -216,6 +216,9 @@ class TestCreateTrialArchive:
     def test_includes_full_trial_dir(self, tmp_path: Path) -> None:
         trial_result = _make_trial_result()
         trial_dir = _write_trial_dir(tmp_path, trial_result)
+        seat_trajectory = trial_dir / "seats/maya/agent/trajectory.json"
+        seat_trajectory.parent.mkdir(parents=True)
+        seat_trajectory.write_text("{}")
 
         archive_bytes = _create_trial_archive(trial_dir)
 
@@ -228,6 +231,7 @@ class TestCreateTrialArchive:
         assert "lock.json" in names
         assert "result.json" in names
         assert "agent/trajectory.json" in names
+        assert "seats/maya/agent/trajectory.json" in names
         assert "verifier/reward.txt" in names
         assert "artifacts/output.log" in names
         assert "trial.log" in names
@@ -723,6 +727,35 @@ class TestUploadJob:
         assert len(files) == 1
         assert files[0].source == job_dir / trial.trial_name / "agent/trajectory.json"
         assert files[0].optional
+
+    @pytest.mark.asyncio
+    async def test_uploads_seat_trajectories_in_sorted_order(
+        self, tmp_path: Path, mock_uploader: Uploader
+    ) -> None:
+        trial = _make_trial_result()
+        trial_dir = _write_trial_dir(tmp_path, trial)
+        for seat in ("zoe", "amy"):
+            trajectory = trial_dir / f"seats/{seat}/agent/trajectory.json"
+            trajectory.parent.mkdir(parents=True)
+            trajectory.write_text("{}")
+        (trial_dir / "seats/empty/agent").mkdir(parents=True)
+
+        result = await mock_uploader.upload_single_trial(
+            trial_result=trial,
+            trial_dir=trial_dir,
+            trial_lock=_read_trial_lock_for_upload(trial_dir),
+            job_id=uuid4(),
+        )
+
+        assert result.error is None
+        files = mock_uploader._upload_artifacts.await_args.kwargs["files"]
+        trajectories = [file for file in files if file.role == "trajectory"]
+        assert [file.path for file in trajectories] == [
+            "trajectory.json",
+            "seats/amy/agent/trajectory.json",
+            "seats/zoe/agent/trajectory.json",
+        ]
+        assert all(file.optional for file in trajectories)
 
     @pytest.mark.asyncio
     async def test_each_trial_reservation_includes_its_model_usage(

@@ -4,9 +4,10 @@ from uuid import uuid4
 
 import pytest
 
+from harbor.models.agent.context import AgentContext
 from harbor.models.job.result import JobResult, JobStats
 from harbor.models.trial.config import TaskConfig, TrialConfig
-from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
+from harbor.models.trial.result import AgentInfo, ExceptionInfo, SeatResult, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
 
@@ -209,3 +210,54 @@ def test_job_result_migrates_legacy_status_into_stats() -> None:
     assert result.stats.n_pending_trials == 1
     assert result.stats.n_cancelled_trials == 0
     assert result.stats.n_retries == 1
+
+
+def _seat(seat: str, agent: str = "seat-agent") -> SeatResult:
+    return SeatResult(
+        seat=seat, under_test=True, agent_info=AgentInfo(name=agent, version="1")
+    )
+
+
+@pytest.mark.unit
+def test_job_stats_seat_evals_dedupe_and_remove() -> None:
+    result = _trial_result(
+        "seated", exception_type="RuntimeError", rewards={"reward": 1}
+    )
+    result.seat_results = [_seat("a", "agent-a"), _seat("b", "agent-b")]
+    stats = JobStats.from_trial_results([result])
+    assert stats.n_completed_trials == stats.n_errored_trials == 1
+    assert {key: (s.n_trials, s.n_errors) for key, s in stats.evals.items()} == {
+        "agent-a__adhoc": (1, 1),
+        "agent-b__adhoc": (1, 1),
+    }
+    assert all(
+        (s.reward_stats["reward"], s.exception_stats)
+        == ({1: ["seated"]}, {"RuntimeError": ["seated"]})
+        for s in stats.evals.values()
+    )
+    stats.remove_trial(result)
+    assert stats.n_completed_trials == stats.n_errored_trials == 0
+    assert all(
+        (s.n_trials, s.n_errors, s.reward_stats["reward"][1], s.exception_stats)
+        == (0, 0, [], {"RuntimeError": []})
+        for s in stats.evals.values()
+    )
+    result.seat_results = [_seat("c"), _seat("d")]
+    stats = JobStats.from_trial_results([result])
+    assert len(stats.evals) == 1
+    assert stats.evals["seat-agent__adhoc"].n_trials == 1
+
+
+@pytest.mark.unit
+def test_job_stats_preserves_unknown_cost_across_retry() -> None:
+    unpriced = _trial_result("cost")
+    stats = JobStats.from_trial_results([unpriced])
+    assert stats.cost_usd is None
+    priced = unpriced.model_copy(deep=True)
+    priced.agent_result = AgentContext(n_input_tokens=4, cost_usd=2.5)
+    stats.update_trial(priced, previous_result=unpriced)
+    assert stats.cost_usd == 2.5
+    unpriced_again = priced.model_copy(deep=True)
+    unpriced_again.agent_result = AgentContext()
+    stats.update_trial(unpriced_again, previous_result=priced)
+    assert stats.cost_usd is None
