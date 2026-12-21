@@ -9,9 +9,11 @@ from harbor.mappers.terminal_bench import (
     DockerComposeProcessor,
     TerminalBenchMapper,
     TerminalBenchTaskConfig,
+    _validate_source_tree,
     copy_test_script_with_reward_logging,
 )
 from harbor.models.difficulty import Difficulty
+from harbor.models.task.paths import TaskPaths
 
 
 class TestTerminalBenchTaskConfig:
@@ -459,3 +461,242 @@ class TestTerminalBenchMapper:
             assert "memory_mb = 8192" in task_toml
             assert "storage_mb = 20480" in task_toml
             assert "gpus = 1" in task_toml
+
+
+def _write_task(source: Path) -> None:
+    source.mkdir(parents=True)
+    (source / "task.yaml").write_text("instruction: Test\n")
+    (source / "Dockerfile").write_text("FROM scratch\n")
+    (source / "run-tests.sh").write_text("#!/bin/sh\nexit 0\n")
+    _write_compose(source)
+
+
+def _write_compose(
+    source: Path, main_context: str = ".", secondary_context: str | None = None
+) -> None:
+    services = {"client": {"build": {"context": main_context}}}
+    if secondary_context is not None:
+        services["worker"] = {"build": {"context": secondary_context}}
+    (source / "docker-compose.yaml").write_text(yaml.safe_dump({"services": services}))
+
+
+class TestTerminalBenchMapperSafety:
+    @pytest.fixture
+    def source(self, tmp_path):
+        source = tmp_path / "source"
+        _write_task(source)
+        return source
+
+    @pytest.mark.parametrize("main", [True, False])
+    @pytest.mark.parametrize(
+        "context",
+        [
+            "",
+            "bad\x00context",
+            "../outside",
+            "local/../local",
+            r"..\outside",
+            "<absolute>",
+            "C:local",
+            "C:/local",
+            r"C:\local",
+            r"\local",
+        ],
+    )
+    def test_compose_rejects_invalid_contexts(self, source, tmp_path, main, context):
+        local = source / "local"
+        local.mkdir()
+        (tmp_path / "outside").mkdir()
+        if context == "<absolute>":
+            context = str(local.resolve())
+        if main:
+            _write_compose(source, context, "local")
+        else:
+            _write_compose(source, ".", context)
+        paths = TaskPaths(tmp_path / "mapped")
+        paths.environment_dir.mkdir(parents=True)
+
+        with pytest.raises(ValueError):
+            TerminalBenchMapper()._process_docker_compose(source, paths, source.name)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Requires symbolic links")
+    @pytest.mark.parametrize("main", [True, False])
+    @pytest.mark.parametrize("absolute", [True, False])
+    def test_compose_rejects_escaping_context_link(
+        self, source, tmp_path, main, absolute
+    ):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (source / "linked").symlink_to(
+            outside if absolute else "../outside", target_is_directory=True
+        )
+        if main:
+            _write_compose(source, "linked", ".")
+        else:
+            _write_compose(source, ".", "linked")
+        paths = TaskPaths(tmp_path / "mapped")
+        paths.environment_dir.mkdir(parents=True)
+
+        with pytest.raises(ValueError):
+            TerminalBenchMapper()._process_docker_compose(source, paths, source.name)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Requires symbolic links")
+    @pytest.mark.parametrize(
+        "kind",
+        ["absolute-escape", "relative-escape", "dangling", "link-cycle", "dir-cycle"],
+    )
+    def test_rejects_unsafe_source_links(self, source, tmp_path, kind):
+        outside = tmp_path / "outside.txt"
+        outside.write_text("fixture")
+        nested = source / "nested"
+        nested.mkdir()
+        link = nested / "link"
+        targets = {
+            "absolute-escape": outside,
+            "relative-escape": "../../outside.txt",
+            "dangling": "missing",
+            "link-cycle": "link",
+            "dir-cycle": "..",
+        }
+        link.symlink_to(targets[kind], target_is_directory=kind == "dir-cycle")
+
+        target = tmp_path / "mapped"
+        with pytest.raises(ValueError):
+            TerminalBenchMapper()._map_task(source, target)
+        assert not target.exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Requires symbolic links")
+    @pytest.mark.parametrize("directory", [True, False])
+    def test_accepts_in_tree_link(self, source, tmp_path, directory):
+        tests = source / "tests"
+        original = tests / "original"
+        original.mkdir(parents=True)
+        (original / "data.txt").write_text("fixture")
+        (tests / "linked").symlink_to(
+            "original" if directory else "original/data.txt",
+            target_is_directory=directory,
+        )
+        target = tmp_path / "mapped"
+
+        TerminalBenchMapper()._map_task(source, target)
+
+        copied = target / "tests" / "linked"
+        assert (copied / "data.txt" if directory else copied).read_text() == "fixture"
+
+    @pytest.mark.parametrize("main_context", [".", "primary"])
+    def test_build_and_test_copy_hygiene(self, source, tmp_path, main_context):
+        primary = source / main_context
+        secondary = source / "secondary"
+        tests = source / "tests"
+        remaining = source / "other"
+        for tree in (primary, secondary, tests, remaining):
+            tree.mkdir(exist_ok=True)
+            for relative in (
+                ".git/metadata",
+                "__pycache__/cache",
+                "nested/.git/metadata",
+                "nested/__pycache__/cache",
+                "nested/cache.pyc",
+                "cache.pyc",
+                ".dockerignore",
+                "nested/data.txt",
+            ):
+                file = tree / relative
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(relative)
+        if main_context != ".":
+            (source / "Dockerfile").unlink()
+        (primary / "Dockerfile").write_text("FROM scratch\nCOPY tests /tests\n")
+        (secondary / "Dockerfile").write_text("FROM scratch\n")
+        _write_compose(source, main_context, "secondary")
+
+        target = tmp_path / "mapped"
+        TerminalBenchMapper()._map_task(source, target)
+
+        env = target / "environment"
+        for tree in (
+            env,
+            env / "secondary",
+            env / "tests",
+            target / "tests",
+            env / "other",
+        ):
+            assert (tree / ".dockerignore").read_text() == ".dockerignore"
+            assert (tree / "nested/data.txt").read_text() == "nested/data.txt"
+        for path in target.rglob("*"):
+            assert path.name not in {".git", "__pycache__"}
+            assert path.suffix != ".pyc"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Requires symbolic links")
+    @pytest.mark.parametrize("name", [".git", "__pycache__"])
+    def test_ignored_directory_is_not_validated(self, source, tmp_path, name):
+        ignored = source / name
+        ignored.mkdir()
+        (ignored / "dangling").symlink_to("missing")
+
+        target = tmp_path / "mapped"
+        TerminalBenchMapper()._map_task(source, target)
+
+        assert not (target / "environment" / name).exists()
+        assert (target / "instruction.md").read_text() == "Test\n"
+
+    def test_depth_limit(self, tmp_path):
+        source = tmp_path / "source"
+        source.mkdir()
+        deepest = source
+        for _ in range(64):
+            deepest /= "d"
+            deepest.mkdir()
+        _validate_source_tree(source)
+
+        (deepest / "too-deep").mkdir()
+        with pytest.raises(ValueError):
+            _validate_source_tree(source)
+
+    def test_entry_limit(self, tmp_path):
+        source = tmp_path / "source"
+        source.mkdir()
+        for i in range(3):
+            (source / str(i)).write_text("fixture")
+        _validate_source_tree(source, max_entries=3)
+
+        (source / "extra").write_text("fixture")
+        with pytest.raises(ValueError):
+            _validate_source_tree(source, max_entries=3)
+
+    @pytest.mark.parametrize("preexisting", [False, True])
+    def test_failed_mapping_cleanup(self, source, tmp_path, preexisting):
+        (source / "run-tests.sh").unlink()
+        target = tmp_path / "mapped"
+        if preexisting:
+            target.mkdir()
+            (target / "sentinel").write_text("keep me")
+            with pytest.raises(FileExistsError):
+                TerminalBenchMapper()._map_task(source, target)
+            assert (target / "sentinel").read_text() == "keep me"
+        else:
+            with pytest.raises(FileNotFoundError, match="run-tests.sh"):
+                TerminalBenchMapper()._map_task(source, target)
+            assert not target.exists()
+
+    def test_map_sorts_successes_and_failures(self, tmp_path, monkeypatch):
+        sources = tmp_path / "sources"
+        names = ["z-valid", "y-fail", "a-valid", "b-fail"]
+        for name in names:
+            task = sources / name
+            _write_task(task)
+            if name.endswith("-fail"):
+                (task / "run-tests.sh").unlink()
+
+        original_iterdir = Path.iterdir
+
+        def unsorted_iterdir(path):
+            if path == sources:
+                return iter(path / name for name in names)
+            return original_iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", unsorted_iterdir)
+        result = TerminalBenchMapper().map(sources, tmp_path / "mapped")
+
+        assert [path.name for path in result.mapped] == ["a-valid", "z-valid"]
+        assert [name for name, _ in result.failed] == ["b-fail", "y-fail"]
