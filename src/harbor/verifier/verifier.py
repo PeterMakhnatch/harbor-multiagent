@@ -67,59 +67,51 @@ class Verifier(BaseVerifier):
         self._skip_tests_upload = skip_tests_upload
 
     def _parse_reward_text(self) -> dict[str, float | int]:
-        if self.trial_paths.reward_text_path.stat().st_size == 0:
-            raise RewardFileEmptyError(
-                f"Reward file is empty at {self.trial_paths.reward_text_path}"
-            )
-
+        path = self.trial_paths.reward_text_path
         try:
-            value = float(self.trial_paths.reward_text_path.read_text())
+            text = path.read_text()
+            if not text.strip():
+                raise RewardFileEmptyError(f"Reward file is empty at {path}")
+            value = float(text)
         except (ValueError, TypeError) as e:
             raise VerifierOutputParseError(
-                f"Failed to parse rewards from text file {
-                    self.trial_paths.reward_text_path
-                }"
+                f"Failed to parse rewards from text file {path}"
             ) from e
         if not math.isfinite(value):
             raise VerifierOutputParseError(
-                f"Non-finite reward {value!r} in text file {
-                    self.trial_paths.reward_text_path
-                }"
+                f"Non-finite reward {value!r} in text file {path}"
             )
         return {"reward": value}
 
     def _parse_reward_json(self) -> dict[str, float | int]:
-        if self.trial_paths.reward_json_path.stat().st_size == 0:
-            raise RewardFileEmptyError(
-                f"Reward file is empty at {self.trial_paths.reward_json_path}"
-            )
-
+        path = self.trial_paths.reward_json_path
         try:
-            rewards = json.loads(self.trial_paths.reward_json_path.read_text())
+            text = path.read_text()
+            if not text.strip():
+                raise RewardFileEmptyError(f"Reward file is empty at {path}")
+            rewards = json.loads(text)
         except (ValueError, TypeError) as e:
             raise VerifierOutputParseError(
-                f"Failed to parse rewards from JSON file {
-                    self.trial_paths.reward_json_path
-                }"
+                f"Failed to parse rewards from JSON file {path}"
             ) from e
-
-        # Reject non-numeric and non-finite reward values. json.loads parses
-        # NaN/Infinity tokens *and* numeric overflows like 1e309 into non-finite
-        # floats, and string values like "NaN" would otherwise be coerced to
-        # float("nan") later by pydantic, so require real finite numbers here.
-        values = rewards.values() if isinstance(rewards, dict) else [rewards]
-        for value in values:
-            if not isinstance(value, (int, float)):
+        if not isinstance(rewards, dict):
+            raise VerifierOutputParseError(
+                f"Expected a JSON object mapping metric names to rewards at {path}"
+            )
+        if not rewards:
+            raise RewardFileEmptyError(f"Reward file has no rewards at {path}")
+        for key, value in rewards.items():
+            if not isinstance(key, str) or not key.strip():
                 raise VerifierOutputParseError(
-                    f"Non-numeric reward {value!r} in JSON file {
-                        self.trial_paths.reward_json_path
-                    }"
+                    f"Invalid reward key {key!r} in JSON file {path}"
+                )
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise VerifierOutputParseError(
+                    f"Non-numeric reward {value!r} for key {key!r} in JSON file {path}"
                 )
             if isinstance(value, float) and not math.isfinite(value):
                 raise VerifierOutputParseError(
-                    f"Non-finite reward {value!r} in JSON file {
-                        self.trial_paths.reward_json_path
-                    }"
+                    f"Non-finite reward {value!r} for key {key!r} in JSON file {path}"
                 )
         return rewards
 
