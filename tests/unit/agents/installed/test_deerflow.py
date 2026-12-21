@@ -1,6 +1,7 @@
 """Unit tests for the DeerFlow installed agent."""
 
 import json
+import os
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
@@ -427,6 +428,20 @@ class TestDeerFlowUserConfig:
             "read_only": False,
         } in cfg["sandbox"]["mounts"]
 
+    def test_user_config_decodes_invalid_utf8_with_replacement(self, tmp_path) -> None:
+        path = tmp_path / "user_config.yaml"
+        path.write_bytes(b'config_version: 15\ncustom: "bad \xff byte"\n')
+        agent = DeerFlow(
+            logs_dir=tmp_path,
+            model_name="openrouter/example/test-model",
+            config=str(path),
+            workdir="/testbed",
+        )
+
+        cfg = yaml.safe_load(agent._render_config_yaml())
+
+        assert cfg["custom"] == "bad \ufffd byte"
+
     def test_inline_json_config_is_converted_to_yaml(self, tmp_path) -> None:
         inline_config: dict[str, Any] = {
             "config_version": 15,
@@ -661,8 +676,10 @@ class TestDeerFlowConfigUpload:
 class TestDeerFlowRun:
     @staticmethod
     def _agent(tmp_path) -> DeerFlow:
+        logs_dir = tmp_path / "logs"
+        logs_dir.mkdir()
         agent = DeerFlow(
-            logs_dir=tmp_path,
+            logs_dir=logs_dir,
             model_name="openrouter/example/test-model",
         )
         agent._runtime_context = _RuntimeContext(
@@ -672,12 +689,38 @@ class TestDeerFlowRun:
         )
         return agent
 
+    @staticmethod
+    def _summary_environment(payload: bytes, size: int | None = None) -> AsyncMock:
+        environment = AsyncMock()
+        environment.exec.return_value = ExecResult(
+            return_code=0,
+            stdout=str(len(payload) if size is None else size),
+            stderr="",
+        )
+
+        async def download_summary(_remote, local) -> None:
+            Path(local).write_bytes(payload)
+
+        environment.download_file.side_effect = download_summary
+        return environment
+
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("preexisting", [False, True])
     async def test_run_command_keeps_stderr_and_selects_harbor_model(
-        self, tmp_path
+        self, tmp_path, preexisting
     ) -> None:
         agent = self._agent(tmp_path)
         environment = AsyncMock()
+        instruction_path = agent.logs_dir / "instruction.txt"
+        if preexisting:
+            instruction_path.write_text("Old instruction")
+        uploaded = []
+
+        async def capture_instruction(source_path, target_path) -> None:
+            uploaded.append((Path(source_path).read_text(), target_path))
+
+        environment.upload_file.side_effect = capture_instruction
+        environment.exec.return_value = ExecResult(return_code=1, stdout="", stderr="")
         environment.download_file.side_effect = FileNotFoundError
         exec_as_agent = AsyncMock()
         agent.exec_as_agent = cast(Any, exec_as_agent)
@@ -700,6 +743,35 @@ class TestDeerFlowRun:
             == "/logs/agent/deerflow_summary.json"
         )
         assert context.metadata["deerflow_workdir"] == "/testbed"
+        assert "Fix the task" in instruction_path.read_text()
+        assert "Old instruction" not in instruction_path.read_text()
+        assert uploaded == [
+            (
+                instruction_path.read_text(),
+                "/installed-agent/deerflow-project/instruction.txt",
+            )
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("link", ["escaping", "contained", "dangling"])
+    async def test_instruction_rejects_symlinks(self, tmp_path, link) -> None:
+        agent = self._agent(tmp_path)
+        target = (agent.logs_dir if link == "contained" else tmp_path) / "target.txt"
+        if link != "dangling":
+            target.write_text("Original")
+        instruction_path = agent.logs_dir / "instruction.txt"
+        instruction_path.symlink_to(target)
+        environment = AsyncMock()
+
+        with pytest.raises(OSError):
+            await agent.run("New instruction", environment, AgentContext())
+
+        environment.upload_file.assert_not_awaited()
+        assert instruction_path.is_symlink()
+        if link == "dangling":
+            assert not target.exists()
+        else:
+            assert target.read_text() == "Original"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -730,9 +802,11 @@ class TestDeerFlowRun:
             await agent.exec_as_agent(environment, command="python deerflow_runner.py")
 
     @pytest.mark.asyncio
-    async def test_valid_run_summary_populates_context(self, tmp_path) -> None:
+    @pytest.mark.parametrize("invalid_utf8", [False, True])
+    async def test_valid_run_summary_populates_context(
+        self, tmp_path, invalid_utf8
+    ) -> None:
         agent = self._agent(tmp_path)
-        environment = AsyncMock()
         payload = json.dumps(
             {
                 "schema_version": 1,
@@ -744,23 +818,18 @@ class TestDeerFlowRun:
                 },
                 "error": None,
             }
-        )
-        environment.exec.return_value = ExecResult(
-            return_code=0,
-            stdout=str(len(payload.encode())),
-            stderr="",
-        )
-
-        async def download_summary(_remote, local) -> None:
-            Path(local).write_text(payload)
-
-        environment.download_file.side_effect = download_summary
-        context = AgentContext()
+        ).encode()
+        if invalid_utf8:
+            payload = payload.replace(b"completed", b"compl\xffted")
+        environment = self._summary_environment(payload)
+        context = AgentContext(n_cache_tokens=5)
 
         await agent._apply_run_summary(environment, context)
 
         assert context.n_input_tokens == 11
         assert context.n_output_tokens == 7
+        assert context.n_cache_tokens == 5
+        assert (agent.logs_dir / "deerflow_summary.json").read_bytes() == payload
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -769,44 +838,22 @@ class TestDeerFlowRun:
             "not json",
             json.dumps([]),
             json.dumps({"schema_version": 2, "usage": {}}),
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "usage": {"input_tokens": True, "output_tokens": 2},
-                }
-            ),
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "usage": {"input_tokens": -1, "output_tokens": 2},
-                }
-            ),
-            "x" * 65_537,
+            json.dumps({"schema_version": 1, "usage": []}),
+            "[" * 2_000 + "0" + "]" * 2_000,
         ],
         ids=[
             "malformed",
             "not-object",
             "wrong-schema",
-            "bool-token-count",
-            "negative-token-count",
-            "oversized",
+            "invalid-usage",
+            "deeply-nested",
         ],
     )
     async def test_invalid_run_summary_is_ignored(
         self, tmp_path, payload, caplog
     ) -> None:
         agent = self._agent(tmp_path)
-        environment = AsyncMock()
-        environment.exec.return_value = ExecResult(
-            return_code=0,
-            stdout=str(len(payload.encode())),
-            stderr="",
-        )
-
-        async def download_summary(_remote, local) -> None:
-            Path(local).write_text(payload)
-
-        environment.download_file.side_effect = download_summary
+        environment = self._summary_environment(payload.encode())
         context = AgentContext(n_input_tokens=3, n_output_tokens=4)
 
         with caplog.at_level("DEBUG"):
@@ -816,8 +863,143 @@ class TestDeerFlowRun:
         assert context.n_output_tokens == 4
         assert "DeerFlow run summary" in caplog.text
 
-        if len(payload.encode()) > 65_536:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["input_tokens", "output_tokens"])
+    @pytest.mark.parametrize("invalid", [True, -1, 1.5, "12", None])
+    async def test_invalid_count_does_not_discard_valid_count(
+        self, tmp_path, field, invalid
+    ) -> None:
+        agent = self._agent(tmp_path)
+        usage = {"input_tokens": 0, "output_tokens": 0}
+        usage[field] = invalid
+        payload = json.dumps({"schema_version": 1, "usage": usage}).encode()
+        environment = self._summary_environment(payload)
+        context = AgentContext(n_input_tokens=3, n_output_tokens=4)
+
+        await agent._apply_run_summary(environment, context)
+
+        assert context.n_input_tokens == (3 if field == "input_tokens" else 0)
+        assert context.n_output_tokens == (4 if field == "output_tokens" else 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("size", "actual_size"),
+        [(65_536, 65_536), (65_536, 65_537), (65_537, 65_537)],
+        ids=["inclusive-limit", "grew-after-stat", "remote-oversized"],
+    )
+    async def test_summary_size_limit(self, tmp_path, size, actual_size) -> None:
+        agent = self._agent(tmp_path)
+        payload = b'{"schema_version":1,"usage":{"input_tokens":11,"output_tokens":7}}'
+        payload = payload.ljust(actual_size, b" ")
+        environment = self._summary_environment(payload, size)
+        context = AgentContext(n_input_tokens=3, n_output_tokens=4)
+
+        await agent._apply_run_summary(environment, context)
+
+        if size > 65_536:
             environment.download_file.assert_not_awaited()
+        else:
+            environment.download_file.assert_awaited_once()
+        if actual_size > 65_536:
+            assert (context.n_input_tokens, context.n_output_tokens) == (3, 4)
+        else:
+            assert (context.n_input_tokens, context.n_output_tokens) == (11, 7)
+            assert (agent.logs_dir / "deerflow_summary.json").read_bytes() == payload
+
+    @pytest.mark.asyncio
+    async def test_failed_summary_download_does_not_use_old_summary(
+        self, tmp_path
+    ) -> None:
+        agent = self._agent(tmp_path)
+        payload = b'{"schema_version":1,"usage":{"input_tokens":11,"output_tokens":7}}'
+        local = agent.logs_dir / "deerflow_summary.json"
+        local.write_bytes(payload)
+        environment = self._summary_environment(payload)
+        environment.download_file.side_effect = OSError("Download failed")
+        context = AgentContext(n_input_tokens=3, n_output_tokens=4)
+
+        await agent._apply_run_summary(environment, context)
+
+        assert (context.n_input_tokens, context.n_output_tokens) == (3, 4)
+        assert local.read_bytes() == payload
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "kind", ["escaping", "contained", "dangling", "directory", "fifo"]
+    )
+    async def test_summary_rejects_nonregular_log_entry(self, tmp_path, kind) -> None:
+        agent = self._agent(tmp_path)
+        local = agent.logs_dir / "deerflow_summary.json"
+        target = (agent.logs_dir if kind == "contained" else tmp_path) / "target.json"
+        if kind == "directory":
+            local.mkdir()
+        elif kind == "fifo":
+            if not hasattr(os, "mkfifo"):
+                pytest.skip("FIFO creation is unavailable")
+            os.mkfifo(local)
+        else:
+            if kind != "dangling":
+                target.write_bytes(b"Original")
+            local.symlink_to(target)
+        environment = self._summary_environment(b"{}")
+        environment.download_file.side_effect = OSError("Unexpected transfer")
+        context = AgentContext(n_input_tokens=3, n_output_tokens=4)
+
+        await agent._apply_run_summary(environment, context)
+
+        environment.download_file.assert_not_awaited()
+        assert (context.n_input_tokens, context.n_output_tokens) == (3, 4)
+        if kind in {"escaping", "contained", "dangling"}:
+            assert local.is_symlink()
+            if kind == "dangling":
+                assert not target.exists()
+            else:
+                assert target.read_bytes() == b"Original"
+
+    @pytest.mark.asyncio
+    async def test_summary_rechecks_log_entry_after_download(self, tmp_path) -> None:
+        agent = self._agent(tmp_path)
+        local = agent.logs_dir / "deerflow_summary.json"
+        target = tmp_path / "target.json"
+        target.write_bytes(b"Original")
+        payload = b'{"schema_version":1,"usage":{"input_tokens":11,"output_tokens":7}}'
+        environment = self._summary_environment(payload)
+
+        async def download_summary(_remote, destination) -> None:
+            local.symlink_to(target)
+            Path(destination).write_bytes(payload)
+
+        environment.download_file.side_effect = download_summary
+        context = AgentContext(n_input_tokens=3, n_output_tokens=4)
+
+        await agent._apply_run_summary(environment, context)
+
+        assert local.is_symlink()
+        assert target.read_bytes() == b"Original"
+        assert (context.n_input_tokens, context.n_output_tokens) == (3, 4)
+
+    @pytest.mark.asyncio
+    async def test_downloaded_summary_symlink_is_rejected(self, tmp_path) -> None:
+        agent = self._agent(tmp_path)
+        target = tmp_path / "target.json"
+        payload = b'{"schema_version":1,"usage":{"input_tokens":11,"output_tokens":7}}'
+        target.write_bytes(payload)
+        environment = self._summary_environment(payload)
+
+        async def download_summary(_remote, destination) -> None:
+            Path(destination).symlink_to(target)
+
+        environment.download_file.side_effect = download_summary
+        context = AgentContext(n_input_tokens=3, n_output_tokens=4)
+
+        await agent._apply_run_summary(environment, context)
+
+        environment.download_file.assert_awaited_once()
+        local = agent.logs_dir / "deerflow_summary.json"
+        assert not local.exists()
+        assert not local.is_symlink()
+        assert target.read_bytes() == payload
+        assert (context.n_input_tokens, context.n_output_tokens) == (3, 4)
 
 
 class TestDeerFlowConfigContract:

@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shlex
+import stat
 import tempfile
+import uuid
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -575,7 +580,9 @@ class DeerFlow(BaseInstalledAgent):
         config: dict[str, Any]
         config_source = self.config_source
         if isinstance(config_source, Path):
-            loaded = yaml.safe_load(config_source.read_text())
+            loaded = yaml.safe_load(
+                config_source.read_text(encoding="utf-8", errors="replace")
+            )
             if not isinstance(loaded, dict):
                 raise ValueError(
                     f"DeerFlow config file must be a YAML mapping: {config_source}"
@@ -739,10 +746,14 @@ class DeerFlow(BaseInstalledAgent):
         context: AgentContext,
     ) -> None:
         runtime = self._require_runtime_context()
-        instruction_path = self.logs_dir / "instruction.txt"
-        instruction_path.write_text(self._steered_instruction(instruction))
+        instruction_bytes = self._steered_instruction(instruction).encode("utf-8")
         remote_instruction = (self._REMOTE_PROJECT_DIR / "instruction.txt").as_posix()
-        await environment.upload_file(instruction_path, remote_instruction)
+        with tempfile.TemporaryDirectory(prefix="harbor-deerflow-") as temp_dir:
+            instruction_path = Path(temp_dir) / "instruction.txt"
+            with _log_directory(self.logs_dir) as root_fd:
+                instruction_path.write_bytes(instruction_bytes)
+                _publish_log_leaf(root_fd, instruction_path.name, instruction_bytes)
+            await environment.upload_file(instruction_path, remote_instruction)
 
         out_path = (EnvironmentPaths.agent_dir / self._OUTPUT_FILENAME).as_posix()
         summary_path = (EnvironmentPaths.agent_dir / self._SUMMARY_FILENAME).as_posix()
@@ -803,39 +814,47 @@ class DeerFlow(BaseInstalledAgent):
         treated as untrusted input and must match the runner protocol exactly.
         """
         remote = (EnvironmentPaths.agent_dir / self._SUMMARY_FILENAME).as_posix()
-        local = self.logs_dir / self._SUMMARY_FILENAME
         try:
-            size_result = await environment.exec(
-                command=f"wc -c < {shlex.quote(remote)}",
-                user=None,
-            )
-            if size_result.return_code != 0:
-                logger.debug("Could not stat DeerFlow run summary %s", remote)
-                return
-            size = int((size_result.stdout or "").strip())
-            if size < 0:
-                raise ValueError("negative file size")
-            if size > _MAX_SUMMARY_BYTES:
-                logger.debug(
-                    "DeerFlow run summary %s exceeds %d bytes; skipping",
-                    remote,
-                    _MAX_SUMMARY_BYTES,
+            with _log_directory(self.logs_dir) as root_fd:
+                _check_log_leaf(root_fd, self._SUMMARY_FILENAME, _MAX_SUMMARY_BYTES)
+                quoted = shlex.quote(remote)
+                try:
+                    size_result = await environment.exec(
+                        command=(
+                            f"[ ! -L {quoted} ] && [ -f {quoted} ] && "
+                            f"stat -c %s -- {quoted}"
+                        ),
+                        user=None,
+                    )
+                except Exception as exc:  # noqa: BLE001 - provider is best-effort
+                    logger.debug(
+                        "Could not stat DeerFlow run summary %s: %s", remote, exc
+                    )
+                    return
+                if size_result.return_code != 0:
+                    logger.debug("Could not stat DeerFlow run summary %s", remote)
+                    return
+                size = int((size_result.stdout or "").strip())
+                if not 0 <= size <= _MAX_SUMMARY_BYTES:
+                    logger.debug("DeerFlow run summary %s has invalid size", remote)
+                    return
+                with tempfile.TemporaryDirectory(prefix="harbor-deerflow-") as temp_dir:
+                    staged = Path(temp_dir) / self._SUMMARY_FILENAME
+                    try:
+                        await environment.download_file(remote, staged)
+                    except Exception as exc:  # noqa: BLE001 - provider is best-effort
+                        logger.debug(
+                            "Could not download DeerFlow run summary %s: %s",
+                            remote,
+                            exc,
+                        )
+                        return
+                    payload = _read_summary(staged)
+                _publish_log_leaf(
+                    root_fd, self._SUMMARY_FILENAME, payload, _MAX_SUMMARY_BYTES
                 )
-                return
-
-            await environment.download_file(remote, local)
-            # Defend against a file growing between the remote size check and
-            # download. The remote check is what avoids transferring an already
-            # oversized file; this local check closes the race.
-            if local.stat().st_size > _MAX_SUMMARY_BYTES:
-                logger.debug(
-                    "DeerFlow run summary %s exceeds %d bytes; skipping",
-                    remote,
-                    _MAX_SUMMARY_BYTES,
-                )
-                return
-            summary = json.loads(local.read_text())
-        except Exception as exc:  # noqa: BLE001 - sidecar is best-effort
+            summary = json.loads(payload.decode("utf-8", errors="replace"))
+        except (OSError, ValueError, RecursionError) as exc:
             logger.debug("Could not read DeerFlow run summary %s: %s", remote, exc)
             return
 
@@ -852,11 +871,69 @@ class DeerFlow(BaseInstalledAgent):
             return
         input_tokens = usage.get("input_tokens")
         output_tokens = usage.get("output_tokens")
-        if not _is_token_count(input_tokens) or not _is_token_count(output_tokens):
-            logger.debug("DeerFlow run summary %s has invalid token counts", remote)
-            return
-        context.n_input_tokens = input_tokens
-        context.n_output_tokens = output_tokens
+        if _is_token_count(input_tokens):
+            context.n_input_tokens = input_tokens
+        else:
+            logger.debug("DeerFlow run summary %s has invalid input tokens", remote)
+        if _is_token_count(output_tokens):
+            context.n_output_tokens = output_tokens
+        else:
+            logger.debug("DeerFlow run summary %s has invalid output tokens", remote)
+
+
+@contextmanager
+def _log_directory(path: Path) -> Iterator[int]:
+    root_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield root_fd
+    finally:
+        os.close(root_fd)
+
+
+def _check_regular(info: os.stat_result, max_bytes: int | None = None) -> None:
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("DeerFlow log entry is not a regular file")
+    if max_bytes is not None and info.st_size > max_bytes:
+        raise OSError("DeerFlow log entry exceeds size limit")
+
+
+def _check_log_leaf(root_fd: int, filename: str, max_bytes: int | None = None) -> None:
+    try:
+        info = os.stat(filename, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    _check_regular(info, max_bytes)
+
+
+def _read_summary(path: Path) -> bytes:
+    _check_regular(path.lstat(), _MAX_SUMMARY_BYTES)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        _check_regular(os.fstat(stream.fileno()), _MAX_SUMMARY_BYTES)
+        payload = stream.read(_MAX_SUMMARY_BYTES + 1)
+    if len(payload) > _MAX_SUMMARY_BYTES:
+        raise OSError("DeerFlow run summary exceeds size limit")
+    return payload
+
+
+def _publish_log_leaf(
+    root_fd: int, filename: str, payload: bytes, max_bytes: int | None = None
+) -> None:
+    temporary = f".deerflow-{uuid.uuid4().hex}"
+    fd = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=root_fd,
+    )
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+        _check_log_leaf(root_fd, filename, max_bytes)
+        os.replace(temporary, filename, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=root_fd)
 
 
 def _coerce_bool(value: Any, default: bool) -> bool:
