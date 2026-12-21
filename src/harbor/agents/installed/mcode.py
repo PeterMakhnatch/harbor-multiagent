@@ -1,5 +1,6 @@
 import json
 import shlex
+from pathlib import Path
 from typing import Annotated, Any, Literal, override
 
 from pydantic import Field
@@ -21,6 +22,10 @@ from harbor.models.model_api_format import ModelApiFormat
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
 from harbor.models.trial.paths import EnvironmentPaths
+
+
+def _token_count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
 
 
 class MCodeOptions(InstalledAgentOptions):
@@ -353,20 +358,36 @@ END { if (!patched) exit 1 }
             f"printf '%s\\n' {shlex.quote(warning)} >&2; }}; }}"
         )
 
+    def _contained_file(self, path: Path) -> Path | None:
+        try:
+            root = self.logs_dir.resolve(strict=False)
+            resolved = path.resolve(strict=True)
+            if resolved.is_relative_to(root) and resolved.is_file():
+                return resolved
+        except (OSError, RuntimeError):
+            return None
+        return None
+
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        output_path = self.logs_dir / self._OUTPUT_FILENAME
-        if not output_path.exists():
+        output_path = self._contained_file(self.logs_dir / self._OUTPUT_FILENAME)
+        if output_path is None:
+            return
+        try:
+            lines = output_path.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()
+        except (OSError, UnicodeError):
             return
 
         input_tokens = 0
         output_tokens = 0
         cache_tokens = 0
         saw_usage = False
-        for line in output_path.read_text().splitlines():
+        for line in lines:
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 continue
             if not isinstance(event, dict) or event.get("type") != "message":
                 continue
@@ -377,13 +398,15 @@ END { if (!patched) exit 1 }
             if not isinstance(usage, dict):
                 continue
 
+            uncached = _token_count(usage.get("inputTokens"))
+            cached = _token_count(usage.get("cacheReadTokens"))
+            completion = _token_count(usage.get("outputTokens"))
+            if uncached is None and cached is None and completion is None:
+                continue
             saw_usage = True
-            uncached = usage.get("inputTokens")
-            cached = usage.get("cacheReadTokens")
-            completion = usage.get("outputTokens")
-            input_tokens += uncached if isinstance(uncached, int) else 0
-            cache_tokens += cached if isinstance(cached, int) else 0
-            output_tokens += completion if isinstance(completion, int) else 0
+            input_tokens += uncached or 0
+            cache_tokens += cached or 0
+            output_tokens += completion or 0
 
         if not saw_usage:
             return
