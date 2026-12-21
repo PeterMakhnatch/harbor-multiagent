@@ -1,7 +1,9 @@
 import json
 import re
 import shlex
+from contextlib import suppress
 from datetime import datetime, timezone
+from sys import float_info
 from typing import Annotated, Any, Literal, override
 
 from pydantic import (
@@ -10,6 +12,7 @@ from pydantic import (
     ConfigDict,
     Field,
     RootModel,
+    StrictInt,
     TypeAdapter,
     ValidationError,
 )
@@ -37,6 +40,25 @@ from harbor.utils.trajectory_utils import format_trajectory_json
 
 _ReasoningEffort = Literal["low", "medium", "high", "xhigh", "max"]
 _REASONING_EFFORT_CHOICES = frozenset(("low", "medium", "high", "xhigh", "max"))
+_NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
+_Usd = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)]
+
+
+def _valid_usd(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0 <= value <= float_info.max
+    )
+
+
+def _format_timestamp_ms(timestamp_ms: int | None) -> str | None:
+    if timestamp_ms is None:
+        return None
+    try:
+        return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _validate_cursor_reasoning_effort(value: Any) -> Any:
@@ -84,7 +106,7 @@ class CursorAssistantMessage(BaseModel):
     message: CursorMessage
     session_id: str
     model_call_id: str | None = None
-    timestamp_ms: int | None = None
+    timestamp_ms: StrictInt | None = None
 
 
 class CursorThinkingBlock(BaseModel):
@@ -92,7 +114,7 @@ class CursorThinkingBlock(BaseModel):
     subtype: Literal["delta", "completed"]
     text: str | None = None
     session_id: str
-    timestamp_ms: int
+    timestamp_ms: StrictInt
 
 
 class CursorToolCall(BaseModel):
@@ -102,16 +124,16 @@ class CursorToolCall(BaseModel):
     tool_call: dict[str, Any]
     session_id: str
     model_call_id: str
-    timestamp_ms: int
+    timestamp_ms: StrictInt
 
 
 class CursorUsage(BaseModel):
-    inputTokens: int
-    outputTokens: int
-    cacheReadTokens: int
-    cacheWriteTokens: int
-    totalCost: float | None = None
-    cost: float | None = None
+    inputTokens: _NonNegativeInt
+    outputTokens: _NonNegativeInt
+    cacheReadTokens: _NonNegativeInt
+    cacheWriteTokens: _NonNegativeInt
+    totalCost: _Usd | None = None
+    cost: _Usd | None = None
 
     def reported_cost_usd(self) -> float | None:
         """Return authoritative USD cost when the CLI includes it on usage."""
@@ -131,13 +153,13 @@ class CursorTokenPricing(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    input: float = Field(ge=0, description="USD per 1M input tokens")
-    output: float = Field(ge=0, description="USD per 1M output tokens")
-    cache_read: float | None = Field(
-        default=None, ge=0, description="USD per 1M cache-read tokens"
+    input: _Usd = Field(description="USD per 1M input tokens")
+    output: _Usd = Field(description="USD per 1M output tokens")
+    cache_read: _Usd | None = Field(
+        default=None, description="USD per 1M cache-read tokens"
     )
-    cache_write: float | None = Field(
-        default=None, ge=0, description="USD per 1M cache-write tokens"
+    cache_write: _Usd | None = Field(
+        default=None, description="USD per 1M cache-write tokens"
     )
 
     def per_million_rates(self) -> dict[str, float]:
@@ -165,8 +187,8 @@ CursorPricingOverride = CursorTokenPricing | CursorModelPricingMap
 class CursorResult(BaseModel):
     type: Literal["result"]
     subtype: str
-    duration_ms: int
-    duration_api_ms: int
+    duration_ms: _NonNegativeInt
+    duration_api_ms: _NonNegativeInt
     is_error: bool
     result: str
     usage: CursorUsage | None = None
@@ -179,7 +201,7 @@ class CursorInteractionQuery(BaseModel):
     subtype: str | None = None
     query_type: str | None = None
     session_id: str
-    timestamp_ms: int | None = None
+    timestamp_ms: StrictInt | None = None
     query: dict[str, Any] | None = None
     response: dict[str, Any] | None = None
 
@@ -395,19 +417,25 @@ class CursorCli(BaseInstalledAgent):
 
     def _parse_stdout(self) -> list[dict[str, Any]]:
         """Read and parse JSON lines from the cursor-cli stdout file."""
-        output_path = self.logs_dir / self._OUTPUT_FILENAME
-        if not output_path.exists():
-            return []
-
         events: list[dict[str, Any]] = []
-        for line in output_path.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+        try:
+            root = self.logs_dir.resolve()
+            output_path = (root / self._OUTPUT_FILENAME).resolve(strict=True)
+            if not output_path.is_relative_to(root) or not output_path.is_file():
+                return []
+            with output_path.open(encoding="utf-8", errors="replace") as stdout:
+                for line in stdout:
+                    try:
+                        parsed = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(parsed, dict):
+                        events.append(parsed)
+        except (
+            OSError,
+            RuntimeError,
+        ):  # Path.resolve raises RuntimeError on 3.12 symlink loops.
+            return []
         return events
 
     def _build_agent_step(
@@ -417,17 +445,10 @@ class CursorCli(BaseInstalledAgent):
         thinking: list[CursorThinkingBlock],
     ) -> Step:
         """Build an agent Step from an assistant message and accumulated thinking blocks."""
-        timestamp = (
-            datetime.fromtimestamp(
-                event.timestamp_ms / 1000, tz=timezone.utc
-            ).isoformat()
-            if event.timestamp_ms is not None
-            else None
-        )
         reasoning_content = self._drain_thinking(thinking)
         return Step(
             step_id=step_id,
-            timestamp=timestamp,
+            timestamp=_format_timestamp_ms(event.timestamp_ms),
             source="agent",
             model_name=self.model_name,
             message="".join(content.text for content in event.message.content).strip(),
@@ -486,10 +507,9 @@ class CursorCli(BaseInstalledAgent):
 
             reported_cost = event.usage.reported_cost_usd()
             if reported_cost is not None:
-                final_metrics.total_cost_usd = (
-                    final_metrics.total_cost_usd or 0.0
-                ) + reported_cost
-                extra["cost_source"] = "cursor_cli"
+                extra["reported_cost_usd"] = (
+                    extra.get("reported_cost_usd", 0.0) + reported_cost
+                )
         final_metrics.extra = extra
 
     @classmethod
@@ -623,8 +643,12 @@ class CursorCli(BaseInstalledAgent):
             )
             return None
 
-        input_rate = pricing.get("input_cost_per_token") or 0.0
-        output_rate = pricing.get("output_cost_per_token") or 0.0
+        input_rate = pricing.get("input_cost_per_token")
+        if input_rate is None:
+            input_rate = 0.0
+        output_rate = pricing.get("output_cost_per_token")
+        if output_rate is None:
+            output_rate = 0.0
         cache_read_rate = pricing.get("cache_read_input_token_cost", input_rate)
         if cache_read_rate is None:
             cache_read_rate = input_rate
@@ -632,15 +656,13 @@ class CursorCli(BaseInstalledAgent):
         if cache_write_rate is None:
             cache_write_rate = input_rate
 
-        return (
-            {
-                "input": input_rate,
-                "output": output_rate,
-                "cache_read": cache_read_rate,
-                "cache_write": cache_write_rate,
-            },
-            "litellm",
-        )
+        rates = {
+            "input": input_rate,
+            "output": output_rate,
+            "cache_read": cache_read_rate,
+            "cache_write": cache_write_rate,
+        }
+        return (rates, "litellm") if all(map(_valid_usd, rates.values())) else None
 
     def _compute_cost_from_usage_totals(
         self, usage_totals: dict[str, int]
@@ -654,27 +676,28 @@ class CursorCli(BaseInstalledAgent):
         if resolved is None:
             return None
         rates, source = resolved
-        return self._cost_from_token_rates(usage_totals, rates), source
+        try:
+            return self._cost_from_token_rates(usage_totals, rates), source
+        except OverflowError:
+            return None
 
     def _finalize_cost_metrics(self, final_metrics: FinalMetrics) -> None:
-        """Fill total_cost_usd from token usage when the CLI did not report cost."""
-        if final_metrics.total_cost_usd is not None:
-            return
-
+        """Use reported cost when available and estimate it otherwise."""
         extra = final_metrics.extra or {}
         usage_totals = extra.get("usage_totals")
         if not isinstance(usage_totals, dict):
             return
 
-        estimated = self._compute_cost_from_usage_totals(usage_totals)
-        if estimated is None:
-            return
-
-        cost, source = estimated
-        final_metrics.total_cost_usd = cost
-        extra = dict(extra)
-        extra["cost_source"] = source
-        final_metrics.extra = extra
+        cost = extra.pop("reported_cost_usd", None)
+        source = "cursor_cli"
+        if cost is None:
+            estimated = self._compute_cost_from_usage_totals(usage_totals)
+            if estimated is None:
+                return
+            cost, source = estimated
+        if _valid_usd(cost):
+            final_metrics.total_cost_usd = cost
+            extra["cost_source"] = source
 
     @staticmethod
     def _normalize_tool_result_content(result: Any) -> str | None:
@@ -696,6 +719,7 @@ class CursorCli(BaseInstalledAgent):
             return
         if step.tool_calls is None:
             step.tool_calls = []
+        if step.observation is None:
             step.observation = Observation(results=[])
         for tool_name, tool_call in event.tool_call.items():
             if not isinstance(tool_call, dict):
@@ -710,7 +734,7 @@ class CursorCli(BaseInstalledAgent):
                     arguments=args,
                 )
             )
-            step.observation.results.append(  # ty: ignore[unresolved-attribute]
+            step.observation.results.append(
                 ObservationResult(
                     source_call_id=event.call_id,
                     content=CursorCli._normalize_tool_result_content(
@@ -719,7 +743,7 @@ class CursorCli(BaseInstalledAgent):
                 )
             )
 
-    def _convert_events_to_trajectory(self, events: list[dict[str, Any]]) -> Trajectory:
+    def _convert_events_to_trajectory(self, events: list[Any]) -> Trajectory:
         """Convert cursor-cli events to an ATIF trajectory."""
         session_id: str | None = None
         final_metrics = FinalMetrics()
@@ -730,6 +754,8 @@ class CursorCli(BaseInstalledAgent):
         thinking: list[CursorThinkingBlock] = []
 
         for event_dict in events:
+            if not isinstance(event_dict, dict):
+                continue
             try:
                 event = Event.validate_python(event_dict)
             except ValidationError as exc:
@@ -771,9 +797,7 @@ class CursorCli(BaseInstalledAgent):
                         # implicit agent step for its API turn (one step per turn).
                         step = Step(
                             step_id=step_id,
-                            timestamp=datetime.fromtimestamp(
-                                event.timestamp_ms / 1000, tz=timezone.utc
-                            ).isoformat(),
+                            timestamp=_format_timestamp_ms(event.timestamp_ms),
                             source="agent",
                             model_name=self.model_name,
                             message="",
@@ -836,6 +860,9 @@ class CursorCli(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        trajectory_path = self.logs_dir / "trajectory.json"
+        with suppress(OSError):
+            trajectory_path.unlink(missing_ok=True)
         events = self._parse_stdout()
         if not events:
             return
@@ -846,11 +873,9 @@ class CursorCli(BaseInstalledAgent):
             self.logger.exception("Failed to convert cursor-cli events to trajectory")
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            with trajectory_path.open("x", encoding="utf-8") as f:
+                f.write(format_trajectory_json(trajectory.to_json_dict()))
             self.logger.debug(f"Wrote cursor-cli trajectory to {trajectory_path}")
         except OSError as exc:
             self.logger.debug(
@@ -860,9 +885,9 @@ class CursorCli(BaseInstalledAgent):
         if trajectory.final_metrics:
             fm = trajectory.final_metrics
             context.cost_usd = fm.total_cost_usd
-            context.n_input_tokens = fm.total_prompt_tokens or 0
-            context.n_output_tokens = fm.total_completion_tokens or 0
-            context.n_cache_tokens = fm.total_cached_tokens or 0
+            context.n_input_tokens = fm.total_prompt_tokens
+            context.n_output_tokens = fm.total_completion_tokens
+            context.n_cache_tokens = fm.total_cached_tokens
 
     def _build_register_mcp_servers_command(self) -> str | None:
         """Return a shell command that writes MCP config to ~/.cursor/mcp.json."""
