@@ -1,6 +1,15 @@
+from typing import Any, cast
+
 import pytest
 
-from harbor.agents.installed.strands_trajectory import convert_strands_to_atif
+from harbor.agents.installed.strands_trajectory import (
+    _matching_agent_step,
+    _step_usage,
+    _tool_calls,
+    _tool_results,
+    convert_strands_to_atif,
+)
+from harbor.models.trajectories import Metrics, Step, ToolCall
 
 
 @pytest.mark.parametrize(
@@ -113,7 +122,7 @@ def test_anthropic_message_usage_includes_separate_cache_tokens():
 def test_usage_fallback_excludes_preexisting_factory_context():
     trajectory = convert_strands_to_atif(
         instruction="Complete the task.",
-        result={"usage": {}},
+        result={"usage": {"inputTokens": True, "outputTokens": -1, "totalTokens": 10}},
         events=[
             {
                 "kind": "message",
@@ -247,6 +256,8 @@ def test_reasoning_and_mixed_tool_result_content_are_preserved():
                 "message": {
                     "role": "assistant",
                     "content": [
+                        {"reasoningContent": {"reasoningText": None}},
+                        {"reasoningContent": {"reasoningText": "not an object"}},
                         {
                             "reasoningContent": {
                                 "reasoningText": {"text": "Inspect the repository."}
@@ -303,6 +314,7 @@ def test_malformed_messages_and_tool_definitions_are_ignored():
         instruction="Complete the task.",
         result={
             "usage": {},
+            "observed_model": {"model_id": 42},
             "tools": [
                 None,
                 {"name": 17},
@@ -310,6 +322,8 @@ def test_malformed_messages_and_tool_definitions_are_ignored():
             ],
         },
         events=[
+            cast(Any, None),
+            cast(Any, []),
             {
                 "kind": "message",
                 "message": {
@@ -332,6 +346,7 @@ def test_malformed_messages_and_tool_definitions_are_ignored():
     )
 
     assert [step.message for step in trajectory.steps] == ["No usage available."]
+    assert trajectory.agent.model_name is None
     assert trajectory.steps[0].metrics is None
     assert trajectory.agent.tool_definitions == [
         {
@@ -403,3 +418,117 @@ def test_terminal_output_is_preserved_when_no_message_events_exist():
         ("user", "Complete the task."),
         ("agent", "Done."),
     ]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, {}),
+        ('{"limit": 1}', {"limit": 1}),
+        ("plain text", {"value": "plain text"}),
+        ("[2]", {"value": "[2]"}),
+        ([2], {"value": [2]}),
+        (False, {"value": False}),
+        (0, {"value": 0}),
+    ],
+)
+def test_tool_call_preserves_non_object_arguments(value, expected):
+    (call,) = _tool_calls([{"toolUse": {"input": value}}])
+    assert call.arguments == expected
+
+
+@pytest.mark.parametrize("call_id", [None, "", 12])
+@pytest.mark.parametrize("content", [None, "text", {"text": "not a list"}])
+def test_malformed_tool_results_do_not_supply_an_id_or_content(call_id, content):
+    (result,) = _tool_results(
+        [{"toolResult": {"toolUseId": call_id, "content": content}}]
+    )
+    assert result.source_call_id is None
+    assert result.content is None
+
+
+def test_empty_id_cannot_identify_an_agent_step():
+    step = Step(
+        step_id=1,
+        source="agent",
+        message="Calling a tool",
+        tool_calls=[ToolCall(tool_call_id="", function_name="shell", arguments={})],
+    )
+    assert _matching_agent_step([step], "") is None
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        (
+            {
+                "inputTokens": True,
+                "outputTokens": False,
+                "cacheReadInputTokens": -1,
+                "cacheWriteInputTokens": "2",
+                "totalTokens": 4,
+            },
+            None,
+        ),
+        (
+            {
+                "inputTokens": 5,
+                "outputTokens": -1,
+                "cacheReadInputTokens": 2,
+                "cacheWriteInputTokens": True,
+                "totalTokens": False,
+            },
+            (7, None, 2, None),
+        ),
+        ({"inputTokens": 0, "outputTokens": 0.5}, (0, None, 0, None)),
+        ({"cacheWriteInputTokens": 0}, (0, None, 0, {"cache_write_input_tokens": 0})),
+    ],
+)
+def test_step_and_final_metrics_accept_only_nonnegative_token_counts(usage, expected):
+    trajectory = convert_strands_to_atif(
+        instruction="Task",
+        result={"usage": usage},
+        events=[
+            {
+                "kind": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"text": "Done"}],
+                    "metadata": {"usage": usage},
+                },
+            }
+        ],
+        agent_name="strands",
+        agent_version="test",
+        session_id=None,
+    )
+    step = trajectory.steps[0].metrics
+    final = trajectory.final_metrics
+    assert final is not None
+    if expected is None:
+        assert step is None
+    else:
+        assert step is not None
+        assert (
+            step.prompt_tokens,
+            step.completion_tokens,
+            step.cached_tokens,
+            step.extra,
+        ) == expected
+    assert (
+        final.total_prompt_tokens,
+        final.total_completion_tokens,
+        final.total_cached_tokens,
+        final.extra,
+    ) == (expected or (None, None, None, None))
+
+
+@pytest.mark.parametrize("value", [True, False, -1, "3"])
+def test_step_usage_ignores_invalid_cache_write_extras(value):
+    step = Step(
+        step_id=1,
+        source="agent",
+        message="Done",
+        metrics=Metrics(prompt_tokens=7, extra={"cache_write_input_tokens": value}),
+    )
+    assert _step_usage([step], set()) == (7, None, None, None)

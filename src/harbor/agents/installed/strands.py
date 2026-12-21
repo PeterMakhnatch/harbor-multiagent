@@ -567,14 +567,22 @@ class Strands(BaseInstalledAgent):
         finally:
             await self._ensure_result_artifact(environment)
 
-    @staticmethod
-    def _read_result(path: Path) -> StrandsResult:
+    def _read_log(self, path: Path) -> str:
         try:
-            result = json.loads(path.read_text())
+            resolved = path.resolve(strict=True)
+            if self.logs_dir.resolve() in resolved.parents and resolved.is_file():
+                return resolved.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
+            pass
+        return ""
+
+    def _read_result(self, path: Path) -> StrandsResult:
+        try:
+            result = json.loads(self._read_log(path))
             if not isinstance(result, dict):
                 raise ValueError("Strands result must be a JSON object")
             return cast(StrandsResult, result)
-        except (OSError, json.JSONDecodeError, ValueError):
+        except ValueError:
             return {
                 "output": "",
                 "usage": {},
@@ -584,14 +592,9 @@ class Strands(BaseInstalledAgent):
                 },
             }
 
-    @staticmethod
-    def _read_events(path: Path) -> list[StrandsEvent]:
-        try:
-            lines = path.read_text().splitlines()
-        except OSError:
-            return []
+    def _read_events(self, path: Path) -> list[StrandsEvent]:
         events: list[StrandsEvent] = []
-        for line in lines:
+        for line in self._read_log(path).splitlines():
             if not line.strip():
                 continue
             try:
@@ -607,7 +610,7 @@ class Strands(BaseInstalledAgent):
         result = self._read_result(self.logs_dir / self._RESULT_FILENAME)
         events = self._read_events(self.logs_dir / self._EVENTS_FILENAME)
         instruction_path = self.logs_dir / self._INSTRUCTION_PATH.name
-        instruction = instruction_path.read_text() if instruction_path.exists() else ""
+        instruction = self._read_log(instruction_path)
 
         context.metadata = {
             "output": result.get("output") or "",
@@ -628,6 +631,10 @@ class Strands(BaseInstalledAgent):
             context.n_input_tokens = trajectory.final_metrics.total_prompt_tokens
             context.n_cache_tokens = trajectory.final_metrics.total_cached_tokens
             context.n_output_tokens = trajectory.final_metrics.total_completion_tokens
-        (self.logs_dir / self._TRAJECTORY_FILENAME).write_text(
-            format_trajectory_json(trajectory.to_json_dict()) + "\n"
-        )
+        path = self.logs_dir / self._TRAJECTORY_FILENAME
+        try:
+            path.unlink(missing_ok=True)
+            with path.open("x", encoding="utf-8") as artifact:
+                artifact.write(format_trajectory_json(trajectory.to_json_dict()) + "\n")
+        except OSError:
+            self.logger.debug("Could not write Strands trajectory", exc_info=True)

@@ -593,8 +593,9 @@ def test_artifact_readers_reject_non_object_results_and_skip_blank_events(
         "\n" + json.dumps({"kind": "message", "message": {"role": "user"}}) + "\n\n"
     )
 
-    result = Strands._read_result(result_path)
-    events = Strands._read_events(events_path)
+    agent = Strands(logs_dir=tmp_path)
+    result = agent._read_result(result_path)
+    events = agent._read_events(events_path)
 
     assert result["error"]["type"] == "MissingResult"
     assert events == [{"kind": "message", "message": {"role": "user"}}]
@@ -865,3 +866,115 @@ def test_populate_after_install_failure_does_not_require_instruction(tmp_path: P
     assert context.metadata["error"]["type"] == "MissingResult"
     trajectory = json.loads((tmp_path / "trajectory.json").read_text())
     assert trajectory["steps"][0]["message"] == "(instruction unavailable)"
+
+
+@pytest.mark.parametrize("source", ["outside", "dangling", "directory", "unreadable"])
+def test_post_run_skips_unavailable_or_uncontained_inputs(
+    tmp_path, monkeypatch, source
+):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    other = tmp_path / "logs-backup"
+    other.mkdir()
+    for name, text in (
+        ("instruction.txt", "Other instruction"),
+        ("strands-result.json", '{"output":"Other result"}'),
+        (
+            "strands-events.jsonl",
+            '{"kind":"message","message":{"role":"user","content":[{"text":"Other event"}]}}',
+        ),
+    ):
+        path = logs / name
+        if source == "directory":
+            path.mkdir()
+        elif source == "unreadable":
+            path.write_text(text)
+        else:
+            if source == "outside":
+                (other / name).write_text(text)
+            path.symlink_to(other / name)
+
+    def unreadable(*args, **kwargs):
+        raise PermissionError
+
+    agent = Strands(logs_dir=logs)
+    context = AgentContext()
+    with monkeypatch.context() as patch:
+        if source == "unreadable":
+            patch.setattr(Path, "read_text", unreadable)
+        agent.populate_context_post_run(context)
+
+    assert context.metadata["error"]["type"] == "MissingResult"
+    trajectory = json.loads((logs / "trajectory.json").read_text())
+    assert [step["message"] for step in trajectory["steps"]] == [
+        "(instruction unavailable)"
+    ]
+
+
+def test_log_readers_accept_contained_links_and_replace_invalid_utf8(tmp_path):
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    for name, data in (
+        ("instruction.txt", b"instruction\xff"),
+        ("strands-result.json", b'{"output":"result\xff"}'),
+        ("strands-events.jsonl", b'{"kind":"event\xff"}'),
+    ):
+        (nested / name).write_bytes(data)
+        (tmp_path / name).symlink_to(nested / name)
+    agent = Strands(logs_dir=tmp_path)
+    assert agent._read_events(tmp_path / "strands-events.jsonl") == [
+        {"kind": "event\ufffd"}
+    ]
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+    assert [step["message"] for step in trajectory["steps"]] == [
+        "instruction\ufffd",
+        "result\ufffd",
+    ]
+
+
+def test_trajectory_replaces_stale_link_without_writing_through_it(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    prior = tmp_path / "previous.json"
+    prior.write_text("previous run")
+    trajectory = logs / "trajectory.json"
+    trajectory.symlink_to(prior)
+
+    Strands(logs_dir=logs).populate_context_post_run(AgentContext())
+
+    assert prior.read_text() == "previous run"
+    assert not trajectory.is_symlink()
+    assert json.loads(trajectory.read_text())["schema_version"] == "ATIF-v1.7"
+
+
+@pytest.mark.parametrize("failure", ["unlink", "write"])
+def test_trajectory_io_failure_preserves_token_accounting(
+    tmp_path, monkeypatch, failure
+):
+    (tmp_path / "strands-result.json").write_text(
+        '{"usage":{"inputTokens":3,"cacheReadInputTokens":2,"outputTokens":1}}'
+    )
+    target = tmp_path / "trajectory.json"
+    if failure == "unlink":
+        target.mkdir()
+    else:
+        target.write_text("stale")
+        original_open = Path.open
+
+        def open_path(self, *args, **kwargs):
+            if self == target:
+                raise OSError("Disk full")
+            return original_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", open_path)
+    context = AgentContext()
+    Strands(logs_dir=tmp_path).populate_context_post_run(context)
+    assert (
+        context.n_input_tokens,
+        context.n_cache_tokens,
+        context.n_output_tokens,
+    ) == (5, 2, 1)
+    if failure == "write":
+        assert not target.exists()
