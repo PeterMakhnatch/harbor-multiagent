@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from harbor.agents.installed.gemini_cli import GeminiCli
+from harbor.models.agent.context import AgentContext
 
 _OAUTH_MODEL = "google/gemini-3.1-pro-preview"
 
@@ -833,3 +834,209 @@ class TestAtifV17Augmentation:
         assert trajectory is not None
         agent_step = next(s for s in trajectory.steps if s.source == "agent")
         assert agent_step.llm_call_count == 1
+
+
+@pytest.fixture
+def gemini_pricing(monkeypatch):
+    import litellm
+
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            "google/gemini-3-pro": {
+                "input_cost_per_token": 0.125,
+                "output_cost_per_token": 0.25,
+                "cache_read_input_token_cost": None,
+            },
+            "gemini/gemini-3-pro": {
+                "input_cost_per_token": 0.25,
+                "output_cost_per_token": 0.5,
+                "cache_read_input_token_cost": 0.125,
+            },
+            "gemini-3-pro": {
+                "input_cost_per_token": 0.5,
+                "output_cost_per_token": 1.0,
+            },
+            "gemini/gemini-3-flash": {
+                "input_cost_per_token": 0.0625,
+                "output_cost_per_token": 0.125,
+                "cache_read_input_token_cost": 0.0,
+            },
+            "gemini-3.1-flash-lite": {
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+                "cache_read_input_token_cost": 0.125,
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize("invalid_token", [None, True, False, 7.0, "7"])
+def test_token_counts_ignore_non_integer_values(
+    temp_dir, gemini_pricing, invalid_token
+):
+    agent = GeminiCli(logs_dir=temp_dir, model_name="google/gemini-3-pro")
+    valid_tokens = {"input": 12, "output": 3, "cached": 4, "thoughts": 2, "tool": 1}
+    messages = [
+        {
+            "type": "gemini",
+            "content": "Empty usage",
+            "tokens": dict.fromkeys(valid_tokens, invalid_token),
+        },
+        {"type": "gemini", "content": "Valid usage", "tokens": valid_tokens},
+    ]
+    (temp_dir / "gemini-cli.trajectory.json").write_text(
+        json.dumps({"sessionId": "session-1", "messages": messages})
+    )
+
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+
+    assert context.n_input_tokens == 12
+    assert context.n_output_tokens == 6
+    assert context.n_cache_tokens == 4
+    assert context.cost_usd == 3.0
+
+    trajectory = json.loads((temp_dir / "trajectory.json").read_text())
+    invalid, valid = [step["metrics"] for step in trajectory["steps"]]
+    for name in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+        assert type(invalid[name]) is int and invalid[name] == 0
+    assert invalid["extra"] == {"thoughts_tokens": 0, "tool_tokens": 0}
+    assert all(type(value) is int for value in invalid["extra"].values())
+    assert valid["prompt_tokens"] == 12
+    assert valid["completion_tokens"] == 6
+    assert valid["cached_tokens"] == 4
+    assert valid["extra"] == {"thoughts_tokens": 2, "tool_tokens": 1}
+    final = trajectory["final_metrics"]
+    assert final["total_prompt_tokens"] == 12
+    assert final["total_completion_tokens"] == 6
+    assert final["total_cached_tokens"] == 4
+
+
+def test_jsonl_preserves_unidentified_messages_and_rewinds(temp_dir):
+    agent = GeminiCli(logs_dir=temp_dir)
+    records = [
+        {"sessionId": "session-1"},
+        {"type": "user", "content": "First"},
+        {"type": "message_update", "id": "keep", "tokens": {"output": 2}},
+        {"type": "gemini", "id": "keep", "content": "Draft", "tokens": {"input": 12}},
+        {"type": "user", "id": "", "content": "Empty ID 1"},
+        {"type": "gemini", "id": "", "content": "Empty ID 2"},
+        {"type": "user", "id": None, "content": "Null ID"},
+        {"type": "gemini", "id": 42, "content": "Numeric ID"},
+        {"type": "user", "id": 42, "content": "Repeated numeric ID"},
+        {"type": "user", "id": [], "content": "List ID"},
+        {"type": "message_update", "id": "", "content": "Ignore this"},
+        {"type": "message_update", "id": 42, "content": "Ignore this"},
+        {
+            "type": "message_update",
+            "id": "keep",
+            "content": "Updated",
+            "tokens": {"cached": 3},
+        },
+        {"type": "gemini", "id": "later", "content": "Discarded"},
+        {"type": "user", "content": "Discarded anonymous message"},
+        {"$rewindTo": "later"},
+        {"type": "gemini", "id": "later", "content": "Resumed"},
+        {"type": "message_update", "id": "later", "tokens": {"output": 1}},
+        {"type": "user", "content": "Last"},
+    ]
+    path = temp_dir / "gemini-cli.trajectory.jsonl"
+    path.write_text("\n".join(json.dumps(record) for record in records))
+
+    session = agent._load_gemini_session(path)
+
+    assert session is not None
+    assert session["sessionId"] == "session-1"
+    messages = session["messages"]
+    assert [message["content"] for message in messages] == [
+        "First",
+        "Updated",
+        "Empty ID 1",
+        "Empty ID 2",
+        "Null ID",
+        "Numeric ID",
+        "Repeated numeric ID",
+        "List ID",
+        "Resumed",
+        "Last",
+    ]
+    assert messages[1]["tokens"] == {"input": 12, "output": 2, "cached": 3}
+    assert messages[-2]["tokens"] == {"output": 1}
+
+
+def test_jsonl_with_no_metadata_or_identified_messages(temp_dir):
+    messages = [
+        {"type": "user", "content": "Hi"},
+        {"type": "gemini", "content": "Hello"},
+    ]
+    path = temp_dir / "gemini-cli.trajectory.jsonl"
+    path.write_text("\n".join(json.dumps(message) for message in messages))
+
+    session = GeminiCli(logs_dir=temp_dir)._load_gemini_session(path)
+
+    assert session is not None
+    assert session["messages"] == messages
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected_cost"),
+    [
+        (None, 1.5),
+        ("gemini-3-pro", 6.0),
+        ("vertex_ai/gemini-3-pro", 2.5),
+        ("gemini-3-flash", 0.5),
+        ("vertex_ai/gemini-3-flash", 0.5),
+        ("vertex_ai/gemini-3.1-flash-lite", 0.5),
+    ],
+)
+def test_pricing_lookup_and_zero_rates(
+    temp_dir, gemini_pricing, model_name, expected_cost
+):
+    agent = GeminiCli(logs_dir=temp_dir, model_name="google/gemini-3-pro")
+
+    assert (
+        agent._compute_cost_from_pricing(8, 2, 4, model_name=model_name)
+        == expected_cost
+    )
+
+
+@pytest.mark.parametrize(
+    ("unknown_tokens", "expected_total"),
+    [
+        ({"input": 0}, 8.0),
+        ({"input": 1}, None),
+        ({"output": 1}, None),
+        ({"cached": 1}, None),
+    ],
+)
+def test_atif_step_costs_and_total(
+    temp_dir, gemini_pricing, unknown_tokens, expected_total
+):
+    agent = GeminiCli(logs_dir=temp_dir, model_name="google/gemini-3-pro")
+    tokens = {"input": 8, "output": 2, "cached": 4}
+    messages = [
+        {"type": "gemini", "model": "gemini-3-pro", "tokens": tokens},
+        {"type": "gemini", "model": "gemini-3-flash", "tokens": tokens},
+        {"type": "gemini", "tokens": tokens},
+        {"type": "gemini", "model": "unknown-model", "tokens": unknown_tokens},
+    ]
+    (temp_dir / "gemini-cli.trajectory.json").write_text(
+        json.dumps({"sessionId": "session-1", "messages": messages})
+    )
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+
+    trajectory = json.loads((temp_dir / "trajectory.json").read_text())
+    assert [step["metrics"].get("cost_usd") for step in trajectory["steps"]] == [
+        6.0,
+        0.5,
+        1.5,
+        None,
+    ]
+    assert trajectory["final_metrics"].get("total_cost_usd") == expected_total
+    assert context.cost_usd == (
+        (24 + unknown_tokens.get("input", 0)) * 0.125
+        + (6 + unknown_tokens.get("output", 0)) * 0.25
+    )
