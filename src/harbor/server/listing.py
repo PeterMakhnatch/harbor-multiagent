@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import math
+import re
 import sqlite3
 from datetime import UTC
 from typing import Any, Literal
@@ -13,15 +14,16 @@ from harbor.server.models import (
     APIError,
     FilterField,
     FilterValuesResponse,
-    parse_task_filter,
     JobFilters,
     ListJobsRequest,
     ListRolloutsRequest,
     Page,
     RolloutFilters,
+    parse_task_filter,
 )
 
 Table = Literal["internal_job", "internal_rollout"]
+MAX_PAGE_TOKEN_BYTES = 4096
 LATEST_ROLLOUT_SOURCE = (
     "internal_rollout_request q JOIN internal_rollout r ON r.id = q.latest_rollout_id"
 )
@@ -164,18 +166,31 @@ def page(
     page_where, page_params = where, params.copy()
     if request.page_token:
         try:
+            if len(request.page_token) > MAX_PAGE_TOKEN_BYTES or not re.fullmatch(
+                r"[A-Za-z0-9_-]+={0,2}", request.page_token
+            ):
+                raise ValueError
             data = json.loads(base64.urlsafe_b64decode(request.page_token))
+            if (
+                not isinstance(data, dict)
+                or set(data.keys()) != {"scope", "after"}
+                or not isinstance(data["scope"], str)
+                or not isinstance(data["after"], list)
+                or len(data["after"]) != 2
+            ):
+                raise ValueError
             value, seq = data["after"]
             if (
                 data["scope"] != scope
                 or type(seq) is not int
-                or seq < 0
+                or not 0 <= seq <= (1 << 63) - 1
                 or not (value is None or type(value) in (str, int, float))
+                or (type(value) is int and not -(1 << 63) <= value <= (1 << 63) - 1)
                 or (isinstance(value, float) and not math.isfinite(value))
                 or (field in NOT_NULL_SORT_FIELDS and value is None)
             ):
                 raise ValueError
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             raise APIError(
                 "InvalidPageToken",
                 "Use a current page token with the same filters and sort, or restart from the first page.",
@@ -224,6 +239,8 @@ def filter_values(
     *,
     job_id: UUID | None = None,
 ) -> FilterValuesResponse:
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise APIError("BadRequest", "Filter limit must be a positive integer.")
     jobs = table == "internal_job"
     # Disjunctive facets retain alternatives; metadata and the selected choice
     # must belong to the same rollout when counting distinct jobs.

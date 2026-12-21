@@ -342,12 +342,16 @@ Limits: 16 statements per batch, 64 KiB SQL per statement, 10,000 rows per
 statement, 1 MiB SQLite values/rows, a 10 MiB JSON result budget, and a 5-second
 batch deadline enforced by SQLite's progress handler. Query and schema work
 shares the server's four-thread read pool with lists and filter choices; a
-queued batch starts its deadline only when execution begins. Successful statement results alone consume
-the result budget, so discarded rows do not penalize later statements. SQLite also limits columns,
-expression depth, VM instructions, bound parameters and LIKE patterns. Exceeding
-limits returns errors, never silently truncated data. Use SQL LIMIT/ORDER BY and
-keyset predicates for larger analyses. Common SQLite aggregate, window, JSON,
-text, math and date built-ins are allowlisted; arbitrary UDFs are unavailable.
+queued batch starts its deadline only when execution begins. Both returned rows
+and `error_v2` entries count toward the result budget. Discarded rows do not.
+Error messages are capped at 4 KiB. If an error does not fit in the remaining
+budget, the entry reports the response limit instead.
+Each statement accepts up to 1,000 parameters and 10 MiB of bound values in
+total. SQLite also limits columns, expression depth, VM instructions and LIKE
+patterns. Queries that exceed these limits return errors, not partial rows.
+Use SQL LIMIT/ORDER BY and keyset predicates for larger analyses.
+Common SQLite aggregate, window, JSON, text, math and date built-ins are
+allowlisted; arbitrary UDFs are unavailable.
 
 `GET /download?uri=<encoded URI>` returns bytes only for exact URIs registered
 in an accessible job's lock URI or rollout artifact map. It uses the configured

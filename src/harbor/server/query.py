@@ -5,22 +5,37 @@ SQL text (including CTE names); bind literal values containing it as parameters.
 This prevents CTEs from impersonating trusted view names in authorizer callbacks.
 """
 
-import json
 import math
 import sqlite3
 import time
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
+
+from pydantic_core import to_json
 
 from harbor.server.models import APIError, Statement
 from harbor.server.schema import PUBLIC_VIEWS
 
 MAX_STATEMENTS = 16
 MAX_SQL_BYTES = 65536
+MAX_PARAMETERS = 1000
 MAX_ROWS = 10000
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 MAX_VALUE_BYTES = 1024 * 1024
+MAX_ERROR_MESSAGE_BYTES = 4096
+_SHORT_ERROR = "response limit"
+_SQLITE_ERROR_SLOT_BYTES = len(
+    to_json(
+        {
+            "error_v2": {
+                "message": _SHORT_ERROR,
+                "sqlite": {"code": 255, "extended_code": (1 << 31) - 1},
+            }
+        }
+    )
+)
 TIMEOUT_SEC = 5.0
 
 # Only SQLite built-ins needed for analysis. File/extension/connection functions
@@ -87,7 +102,7 @@ def connection(path: Path, owner_id: str):
             (sqlite3.SQLITE_LIMIT_FUNCTION_ARG, 32),
             (sqlite3.SQLITE_LIMIT_ATTACHED, 0),
             (sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 500),
-            (sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1000),
+            (sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, MAX_PARAMETERS),
         ):
             db.setlimit(limit, value)
         yield db
@@ -115,11 +130,91 @@ def schema(path: Path, owner_id: str, view: str | None = None) -> dict[str, Any]
         }
 
 
+def _validate_parameters(parameters: Sequence[object] | Mapping[str, object]) -> None:
+    if len(parameters) > MAX_PARAMETERS:
+        raise ValueError("Query parameter limit exceeded.")
+    remaining = MAX_RESPONSE_BYTES
+    values = parameters.values() if isinstance(parameters, Mapping) else parameters
+    for value in values:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("Query parameters must be finite.")
+        if isinstance(value, str):
+            size = len(value)
+            if size <= MAX_VALUE_BYTES and not value.isascii():
+                size = len(value.encode())
+        elif isinstance(value, memoryview):
+            size = value.nbytes
+        elif isinstance(value, (bytes, bytearray)):
+            size = len(value)
+        else:
+            size = 0 if value is None else 8
+        if size > MAX_VALUE_BYTES:
+            raise ValueError("Query parameter value is too large.")
+        remaining -= size
+        if remaining < 0:
+            raise ValueError(
+                "Query parameter payload exceeds the batch response limit."
+            )
+
+
+def _error_result(exc: Exception, available: int) -> tuple[dict[str, Any], int]:
+    message = (str(exc) or "Query resource limit exceeded.")[:MAX_ERROR_MESSAGE_BYTES]
+    if not message.isascii():
+        message = message.encode(errors="replace")[:MAX_ERROR_MESSAGE_BYTES].decode(
+            errors="ignore"
+        )
+    error: dict[str, Any] = {"message": message}
+    if isinstance(exc, sqlite3.Error) and hasattr(exc, "sqlite_errorcode"):
+        code = exc.sqlite_errorcode
+        error["sqlite"] = {"code": code & 255, "extended_code": code}
+    result = {"error_v2": error}
+    used = len(to_json(result))
+    if used > available:
+        error["message"] = _SHORT_ERROR
+        used = len(to_json(result))
+        if used > available:
+            error.pop("sqlite", None)
+            used = len(to_json(result))
+    return result, used
+
+
+def _read_rows(cursor: sqlite3.Cursor, available: int) -> tuple[dict[str, Any], int]:
+    if cursor.description is None:
+        raise ValueError("A row-producing SELECT is required.")
+    names = [column[0] for column in cursor.description]
+    if len(set(names)) != len(names):
+        raise ValueError("Output column names must be unique; use aliases.")
+    rows = []
+    used = len('{"rows":[]}')
+    for values in cursor:
+        if len(rows) >= MAX_ROWS:
+            raise ValueError(
+                "Query row limit exceeded; add LIMIT or use SQL keyset pagination."
+            )
+        if any(
+            isinstance(value, (bytes, bytearray, memoryview))
+            or (isinstance(value, float) and not math.isfinite(value))
+            for value in values
+        ):
+            raise ValueError(
+                "Results must be finite JSON scalars; encode BLOB values with hex()."
+            )
+        row = dict(zip(names, values, strict=True))
+        used += len(to_json(row)) + bool(rows)
+        if used > available:
+            raise ValueError("Query batch response limit exceeded.")
+        rows.append(row)
+    return {"rows": rows}, used
+
+
 def execute(path: Path, owner_id: str, statements: list[Statement]) -> dict[str, Any]:
     if not 1 <= len(statements) <= MAX_STATEMENTS:
         raise APIError("BadRequest", f"Submit 1–{MAX_STATEMENTS} statements.")
     results = []
-    remaining = MAX_RESPONSE_BYTES
+    remaining = MAX_RESPONSE_BYTES - len('{"results":[]}') - (len(statements) - 1)
+    # Keep room for later errors and their SQLite codes before accepting rows.
+    error_slot = min(_SQLITE_ERROR_SLOT_BYTES, remaining // len(statements))
+    remaining -= error_slot * len(statements)
     deadline = time.monotonic() + TIMEOUT_SEC
     with connection(path, owner_id) as db:
         db.execute("BEGIN")
@@ -128,6 +223,7 @@ def execute(path: Path, owner_id: str, statements: list[Statement]) -> dict[str,
         db.set_authorizer(authorize)
         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
         for sql, parameters in statements:
+            available = remaining + error_slot
             try:
                 if time.monotonic() > deadline:
                     raise ValueError("Query batch exceeded its execution deadline.")
@@ -135,52 +231,13 @@ def execute(path: Path, owner_id: str, statements: list[Statement]) -> dict[str,
                     raise ValueError(
                         "The internal_ namespace is reserved; use public views and bind literal values as parameters."
                     )
-                if len(sql.encode()) > MAX_SQL_BYTES:
+                if len(sql) > MAX_SQL_BYTES or len(sql.encode()) > MAX_SQL_BYTES:
                     raise ValueError("SQL statement is too large.")
-                cursor = db.execute(sql, parameters)
-                if cursor.description is None:
-                    raise ValueError("A row-producing SELECT is required.")
-                names = [column[0] for column in cursor.description]
-                if len(set(names)) != len(names):
-                    raise ValueError("Output column names must be unique; use aliases.")
-                rows = []
-                used = 0
-                for values in cursor:
-                    if len(rows) >= MAX_ROWS:
-                        raise ValueError(
-                            "Query row limit exceeded; add LIMIT or use SQL keyset pagination."
-                        )
-                    if any(
-                        isinstance(value, bytes)
-                        or (isinstance(value, float) and not math.isfinite(value))
-                        for value in values
-                    ):
-                        raise ValueError(
-                            "Results must be finite JSON scalars; encode BLOB values with hex()."
-                        )
-                    row = dict(zip(names, values, strict=True))
-                    encoded = (
-                        len(
-                            json.dumps(row, ensure_ascii=True, allow_nan=False).encode()
-                        )
-                        + 1
-                    )
-                    used += encoded
-                    if used > remaining:
-                        raise ValueError("Query batch response limit exceeded.")
-                    rows.append(row)
-                result = {"rows": rows}
-                used += 32
-                if used > remaining:
-                    raise ValueError("Query batch response limit exceeded.")
-                results.append(result)
-                remaining -= used
+                _validate_parameters(parameters)
+                with closing(db.execute(sql, parameters)) as cursor:
+                    result, used = _read_rows(cursor, available)
             except (sqlite3.Error, ValueError, MemoryError, OverflowError) as exc:
-                error: dict[str, Any] = {
-                    "message": str(exc) or "Query resource limit exceeded."
-                }
-                if isinstance(exc, sqlite3.Error) and hasattr(exc, "sqlite_errorcode"):
-                    code = exc.sqlite_errorcode
-                    error["sqlite"] = {"code": code & 255, "extended_code": code}
-                results.append({"error_v2": error})
+                result, used = _error_result(exc, available)
+            results.append(result)
+            remaining = available - used
     return {"results": results}
