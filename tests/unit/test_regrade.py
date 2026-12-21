@@ -1161,9 +1161,47 @@ class TestMultiStepRegradeTrial:
         agent_env.start.assert_not_awaited()
         assert source_path.read_bytes() == source_bytes
 
-    async def test_regrades_each_step_without_rerunning_agent(self, tmp_path: Path):
+    @pytest.mark.parametrize("hub", [False, True])
+    async def test_rejects_mismatched_source_trial_id(self, tmp_path: Path, hub: bool):
         task_dir = _multi_step_verifier_task(tmp_path)
-        source_dir = _write_multi_step_source_trial(tmp_path, task_dir)
+        trials_dir = tmp_path / "trials"
+        requested, recorded = UUID(int=1), UUID(int=2)
+        parent = trials_dir / ".sources" / str(requested) if hub else tmp_path
+        source_dir = _write_multi_step_source_trial(parent, task_dir, trial_id=recorded)
+        trial, agent_env = await _create_multi_step_regrade_trial(
+            task_dir=task_dir,
+            trials_dir=trials_dir,
+            source_trial=SourceTrialConfig(
+                action="regrade",
+                type="hub" if hub else "local",
+                trial_id=requested,
+                path=None if hub else source_dir,
+            ),
+        )
+        trial._run_separate_verifier = AsyncMock(
+            return_value=VerifierResult(rewards={"reward": 1.0})
+        )
+
+        result = await trial.run()
+
+        assert result.exception_info is not None
+        assert result.exception_info.exception_type == "RegradeError"
+        message = result.exception_info.exception_message
+        assert str(requested) in message and str(recorded) in message
+        assert result.verifier_result is None
+        assert not (trial.paths.step_agent_dir("build") / "agent.log").exists()
+        trial._run_separate_verifier.assert_not_awaited()
+        agent_env.start.assert_not_awaited()
+
+    @pytest.mark.parametrize("pin_id", [False, True])
+    async def test_regrades_each_step_without_rerunning_agent(
+        self, tmp_path: Path, pin_id: bool
+    ):
+        task_dir = _multi_step_verifier_task(tmp_path)
+        source_id = uuid4()
+        source_dir = _write_multi_step_source_trial(
+            tmp_path, task_dir, trial_id=source_id
+        )
         trials_dir = tmp_path / "trials"
         trial, agent_env = await _create_multi_step_regrade_trial(
             task_dir=task_dir,
@@ -1172,6 +1210,7 @@ class TestMultiStepRegradeTrial:
                 action="regrade",
                 type="local",
                 path=source_dir,
+                trial_id=source_id if pin_id else None,
             ),
         )
 
