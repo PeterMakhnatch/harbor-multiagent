@@ -1,9 +1,19 @@
 """Tests for registry.json validation using registry.py models."""
 
+import gzip
+import io
+import os
+import subprocess
+import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+import requests
+from pydantic import ValidationError
+from urllib3.response import HTTPResponse
 
+from harbor.models import registry as registry_models
 from harbor.models.registry import DatasetSpec, Registry, RegistryTaskId
 
 # Path to the registry.json file at the root of the repository
@@ -166,3 +176,176 @@ class TestTasksHaveGitInfo:
                     else ""
                 )
             )
+
+
+VALID_REGISTRY = b'[{"name":"example","version":"1","description":"","tasks":[]}]'
+REGISTRY_URL = "https://example.com/registry.json"
+
+
+def _mock_registry_response(monkeypatch, payload, *, compressed=False):
+    raw = HTTPResponse(
+        body=io.BytesIO(gzip.compress(payload) if compressed else payload),
+        headers={"Content-Encoding": "gzip"} if compressed else {},
+        preload_content=False,
+    )
+    response = Mock(raw=raw)
+    get = Mock(return_value=response)
+    monkeypatch.setattr(requests, "get", get)
+    return response, get
+
+
+@pytest.mark.parametrize(
+    ("url", "path"),
+    [(None, None), (REGISTRY_URL, Path("registry.json"))],
+)
+def test_registry_requires_exactly_one_source(url, path):
+    with pytest.raises(ValidationError):
+        Registry(url=url, path=path, datasets=[])
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///tmp/registry.json",
+        "ftp://example.com/registry.json",
+        "https:///registry",
+    ],
+)
+def test_from_url_rejects_invalid_source(monkeypatch, url):
+    _, get = _mock_registry_response(monkeypatch, b"[]")
+
+    with pytest.raises(ValueError, match="HTTP"):
+        Registry.from_url(url)
+
+    get.assert_not_called()
+
+
+def test_from_url_limits_decoded_bytes_and_closes(monkeypatch):
+    limit = 64 * 1024 + 3
+    monkeypatch.setattr(registry_models, "_MAX_REGISTRY_BYTES", limit)
+    response, get = _mock_registry_response(monkeypatch, b" " * (limit + 20))
+
+    with pytest.raises(ValueError, match="maximum size"):
+        Registry.from_url(REGISTRY_URL)
+
+    get.assert_called_once_with(REGISTRY_URL, timeout=60, stream=True)
+    response.raise_for_status.assert_called_once_with()
+    assert response.raw.tell() == limit + 1
+    response.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failure", ["status", "read"])
+def test_from_url_closes_after_http_errors(monkeypatch, failure):
+    response, _ = _mock_registry_response(monkeypatch, b"[]")
+    if failure == "status":
+        response.raise_for_status.side_effect = requests.HTTPError("status")
+    else:
+        monkeypatch.setattr(
+            response.raw, "read", Mock(side_effect=requests.ConnectionError("read"))
+        )
+
+    with pytest.raises(requests.RequestException, match=failure):
+        Registry.from_url(REGISTRY_URL)
+
+    if failure == "status":
+        assert response.raw.tell() == 0
+    response.close.assert_called_once_with()
+
+
+def test_from_url_accepts_exact_limits(monkeypatch):
+    limit = len(VALID_REGISTRY)
+    monkeypatch.setattr(registry_models, "_MAX_REGISTRY_BYTES", limit)
+    monkeypatch.setattr(registry_models, "_MAX_REGISTRY_DATASETS", 1)
+    response, _ = _mock_registry_response(monkeypatch, VALID_REGISTRY, compressed=True)
+
+    registry = Registry.from_url(REGISTRY_URL)
+
+    assert registry.url == REGISTRY_URL
+    assert registry.path is None
+    assert [dataset.name for dataset in registry.datasets] == ["example"]
+    response.close.assert_called_once_with()
+
+
+def test_from_path_accepts_exact_limits(monkeypatch, tmp_path):
+    path = tmp_path / "registry.json"
+    path.write_bytes(VALID_REGISTRY)
+    monkeypatch.setattr(registry_models, "_MAX_REGISTRY_BYTES", len(VALID_REGISTRY))
+    monkeypatch.setattr(registry_models, "_MAX_REGISTRY_DATASETS", 1)
+
+    registry = Registry.from_path(path)
+
+    assert registry.path == path
+    assert registry.url is None
+    assert [dataset.name for dataset in registry.datasets] == ["example"]
+
+
+@pytest.mark.parametrize("source", ["url", "path"])
+@pytest.mark.parametrize(
+    ("payload", "error", "message"),
+    [
+        (b"{}", ValueError, "JSON list"),
+        (b"[{}, {}]", ValueError, "maximum dataset count"),
+        (b'["\xff"]', UnicodeDecodeError, None),
+        (b"[]x", ValueError, "Extra data"),
+        (b"[{}]", ValidationError, None),
+    ],
+)
+def test_registry_rejects_invalid_payload(
+    monkeypatch, tmp_path, source, payload, error, message
+):
+    monkeypatch.setattr(registry_models, "_MAX_REGISTRY_DATASETS", 1)
+    if source == "url":
+        response, _ = _mock_registry_response(monkeypatch, payload)
+        with pytest.raises(error, match=message):
+            Registry.from_url(REGISTRY_URL)
+        response.close.assert_called_once_with()
+    else:
+        path = tmp_path / "registry.json"
+        path.write_bytes(payload)
+        with pytest.raises(error, match=message):
+            Registry.from_path(path)
+
+
+def test_from_path_rejects_symlink(tmp_path):
+    target = tmp_path / "target.json"
+    target.write_bytes(b"[]")
+    path = tmp_path / "registry.json"
+    path.symlink_to(target)
+
+    with pytest.raises(ValueError, match="regular file"):
+        Registry.from_path(path)
+
+
+def test_from_path_rejects_directory(tmp_path):
+    with pytest.raises(ValueError, match="regular file"):
+        Registry.from_path(tmp_path)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFOs")
+def test_from_path_rejects_fifo(tmp_path):
+    path = tmp_path / "registry.json"
+    os.mkfifo(path)
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, pytest\n"
+            "from pathlib import Path\n"
+            "from harbor.models.registry import Registry\n"
+            "with pytest.raises(ValueError, match='regular file'):\n"
+            "    Registry.from_path(Path(sys.argv[1]))",
+            str(path),
+        ],
+        check=True,
+        timeout=10,
+    )
+
+
+def test_from_path_rejects_oversized_file(monkeypatch, tmp_path):
+    path = tmp_path / "registry.json"
+    path.write_bytes(b"[] ")
+    monkeypatch.setattr(registry_models, "_MAX_REGISTRY_BYTES", 2)
+
+    with pytest.raises(ValueError, match="maximum size"):
+        Registry.from_path(path)
