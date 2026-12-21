@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import stat
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -67,8 +69,21 @@ class _ParsedLog:
     final_extra: dict[str, Any] = field(default_factory=dict)
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+def _log_file(path: Path, logs_dir: Path) -> tuple[Path, float] | None:
+    try:
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(logs_dir.resolve())
+        info = resolved.stat()
+        return (resolved, info.st_mtime) if stat.S_ISREG(info.st_mode) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _read_jsonl(path: Path, logs_dir: Path | None = None) -> list[dict[str, Any]]:
     """Objects from a JSONL file; blank and malformed lines are skipped."""
+    if not (file := _log_file(path, logs_dir or path.parent)):
+        return []
+    path, _ = file
     try:
         lines = path.read_text(errors="replace").splitlines()
     except OSError:
@@ -97,17 +112,33 @@ def _tool_arguments(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _fields(obj: Any, **types: type) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        return {}
+    for key, kind in types.items():
+        if key in obj and not isinstance(obj[key], kind):
+            del obj[key]
+    return obj
+
+
+def _nonneg_int(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
 def _texts(parts: Any) -> list[str]:
     """Text of a kimi content-part list."""
     if not isinstance(parts, list):
         return []
-    return [p["text"] for p in parts if isinstance(p, dict) and p.get("text")]
+    return [text for p in parts if (text := _fields(p, text=str).get("text"))]
 
 
-def _iso(ms: int | None) -> str | None:
-    if ms is None:
+def _iso(ms: Any) -> str | None:
+    try:
+        if type(ms) not in (int, float) or not math.isfinite(ms):
+            return None
+        dt = datetime.fromtimestamp(ms / 1000, tz=UTC)
+    except (ValueError, OverflowError, OSError):
         return None
-    dt = datetime.fromtimestamp(ms / 1000, tz=UTC)
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
@@ -116,13 +147,14 @@ def wire_log_candidates(logs_dir: Path, session_id: str | None = None) -> list[P
     ``session_id`` one, then ``session_index.jsonl`` entries newest first, then
     unindexed sessions (a run interrupted before indexing) by mtime."""
     home = logs_dir / KIMI_CODE_HOME_DIRNAME
-    by_sid = {p.parents[2].name: p for p in home.glob(WIRE_GLOB)}
-    index = _read_jsonl(home / "session_index.jsonl")
+    mtimes = {p: f[1] for p in home.glob(WIRE_GLOB) if (f := _log_file(p, logs_dir))}
+    by_sid = {p.parents[2].name: p for p in mtimes}
+    index = _read_jsonl(home / "session_index.jsonl", logs_dir)
     ordered = []
     for sid in [session_id] + [r.get("sessionId") for r in reversed(index)]:
-        if sid in by_sid:
+        if isinstance(sid, str) and sid in by_sid:
             ordered.append(by_sid.pop(sid))
-    rest = sorted(by_sid.values(), key=lambda p: p.stat().st_mtime, reverse=True)
+    rest = sorted(by_sid.values(), key=mtimes.__getitem__, reverse=True)
     return ordered + rest
 
 
@@ -136,8 +168,10 @@ def parse_stream_json(path: Path) -> _ParsedLog:
     parsed = _ParsedLog(final_extra={"source": "stream-json"})
     owner: dict[str, _WireStep] = {}
     for obj in _read_jsonl(path):
+        _fields(obj, content=str, tool_calls=list, tool_call_id=str)
         role = obj.get("role")
         if role == "meta":
+            _fields(obj, version=str, session_id=str)
             if obj.get("type") == "system.version":
                 parsed.version = obj.get("version")
             elif obj.get("type") == "session.resume_hint":
@@ -147,6 +181,8 @@ def parse_stream_json(path: Path) -> _ParsedLog:
             if obj.get("content"):
                 step.text.append(obj["content"])
             for tc in obj.get("tool_calls") or []:
+                if not (tc := _fields(tc, id=str, function=dict)).get("function"):
+                    continue
                 fn = tc.get("function") or {}
                 call = ToolCall(
                     tool_call_id=str(tc.get("id", "")),
@@ -154,7 +190,8 @@ def parse_stream_json(path: Path) -> _ParsedLog:
                     arguments=_tool_arguments(fn.get("arguments")),
                 )
                 step.calls.append(call)
-                owner[call.tool_call_id] = step
+                if call.tool_call_id:
+                    owner[call.tool_call_id] = step
             parsed.steps.append(step)
         elif role == "tool":
             call_id = str(obj.get("tool_call_id", ""))
@@ -163,11 +200,11 @@ def parse_stream_json(path: Path) -> _ParsedLog:
     return parsed
 
 
-def parse_wire(path: Path) -> _ParsedLog:
+def parse_wire(path: Path, logs_dir: Path | None = None) -> _ParsedLog:
     """Prompt, harness injections, and one step per ``step.begin``/``step.end``."""
-    parsed = _ParsedLog(session_id=path.parents[2].name, final_extra={"source": "wire"})
+    sid = path.parents[2].name if len(path.parents) > 2 else None
+    parsed = _ParsedLog(session_id=sid, final_extra={"source": "wire"})
     current: _WireStep | None = None
-    turn_ms = 0
     turn = 0
 
     def close() -> None:
@@ -177,7 +214,7 @@ def parse_wire(path: Path) -> _ParsedLog:
             parsed.steps.append(current)
             current = None
 
-    for obj in _read_jsonl(path):
+    for obj in _read_jsonl(path, logs_dir):
         kind = obj.get("type")
         time_ms = obj.get("time")
 
@@ -188,11 +225,12 @@ def parse_wire(path: Path) -> _ParsedLog:
                 profile=obj.get("profileName"),
                 subagents=obj.get("subagents"),
                 active_tools=obj.get("activeToolNames"),
-                cwd=(obj.get("environmentDisclosure") or {}).get("cwd"),
+                cwd=_fields(obj.get("environmentDisclosure")).get("cwd"),
             )
         elif kind == "permission.set_mode":
             parsed.agent_extra["permission_mode"] = obj.get("mode")
         elif kind == "llm.request":
+            _fields(obj, model=str, thinkingEffort=str)
             parsed.model = obj.get("model") or parsed.model
             if current is not None:
                 current.model = obj.get("model")
@@ -200,16 +238,18 @@ def parse_wire(path: Path) -> _ParsedLog:
         elif kind == "turn.prompt":
             close()
             turn += 1
+            parsed.final_extra.pop("total_turn_duration_ms", None)
             step = _WireStep("user", time_ms, text=_texts(obj.get("input")), turn=turn)
             step.extra["turn_id"] = obj.get("turnId")
             parsed.steps.append(step)
         elif kind == "usage.record":
             # Written before step.end; keeps the tokens if the run dies in between.
             if current is not None and current.usage is None:
+                _fields(obj, usage=dict)
                 current.usage = obj.get("usage")
         elif kind == "context.append_message":
             # Only harness injections; the prompt itself came via turn.prompt.
-            msg = obj.get("message") or {}
+            msg = _fields(obj.get("message"), origin=dict)
             origin = msg.get("origin") or {}
             if origin.get("kind") == "injection":
                 close()
@@ -223,9 +263,11 @@ def parse_wire(path: Path) -> _ParsedLog:
                 parsed.steps.append(step)
         elif kind == "turn.ended":
             close()
-            turn_ms += obj.get("durationMs") or 0
+            if type(ms := obj.get("durationMs")) is int and ms == _nonneg_int(ms):
+                parsed.final_extra["total_turn_duration_ms"] = ms
         elif kind == "context.append_loop_event":
-            ev = obj.get("event") or {}
+            if not (ev := _fields(obj.get("event"), toolCallId=str, usage=dict)):
+                continue
             et = ev.get("type")
             if et == "step.begin":
                 close()
@@ -239,7 +281,7 @@ def parse_wire(path: Path) -> _ParsedLog:
             step = current if current is not None else _WireStep("agent", time_ms)
             current = step
             if et == "content.part":
-                part = ev.get("part") or {}
+                part = _fields(ev.get("part"), think=str, text=str)
                 if part.get("type") == "think" and part.get("think"):
                     step.reasoning.append(part["think"])
                 elif part.get("text"):
@@ -252,7 +294,7 @@ def parse_wire(path: Path) -> _ParsedLog:
                         arguments=_tool_arguments(ev.get("args")),
                     )
                 )
-            elif et == "tool.result":
+            elif et == "tool.result" and ev.get("toolCallId"):
                 res = ev.get("result")
                 step.results[str(ev.get("toolCallId", ""))] = (
                     res if isinstance(res, dict) else {"output": res}
@@ -266,8 +308,6 @@ def parse_wire(path: Path) -> _ParsedLog:
     close()
 
     parsed.agent_extra = {k: v for k, v in parsed.agent_extra.items() if v is not None}
-    if turn_ms:
-        parsed.final_extra["total_turn_duration_ms"] = turn_ms
     return parsed
 
 
@@ -281,7 +321,7 @@ def _build_observation(step: _WireStep) -> Observation | None:
         if output is not None and not isinstance(output, str):
             output = json.dumps(output, ensure_ascii=False)
         extra = {}
-        if isinstance(res.get("durationMs"), int):
+        if type(ms := res.get("durationMs")) is int and ms == _nonneg_int(ms):
             extra["duration_ms"] = res["durationMs"]
         if res.get("isError") is True:
             extra["is_error"] = True
@@ -295,6 +335,9 @@ def _build_observation(step: _WireStep) -> Observation | None:
 
 def _build_metrics(usage: dict[str, Any]) -> Metrics:
     """prompt_tokens is all input (as kimi_cli); cache counts also go in extra."""
+    for key in ("inputOther", "output", "inputCacheRead", "inputCacheCreation"):
+        if key in usage:
+            usage[key] = _nonneg_int(usage[key])
     cache_read = usage.get("inputCacheRead") or 0
     cache_creation = usage.get("inputCacheCreation") or 0
     extra = {
@@ -328,6 +371,9 @@ def _pricing_key(model: str) -> str | None:
 def estimate_cost_usd(steps: list[Step]) -> float | None:
     """LiteLLM estimate (the CLI reports no cost), stamped per step too.
     All-or-nothing: None if any step is unpriceable."""
+    for step in steps:
+        if step.metrics is not None:
+            step.metrics.cost_usd = None
     try:
         import litellm
     except ImportError:
@@ -336,35 +382,39 @@ def estimate_cost_usd(steps: list[Step]) -> float | None:
     priced: list[tuple[Metrics, float]] = []
     for step in steps:
         m = step.metrics
-        if (
-            m is None
-            or not step.model_name
-            or not (m.prompt_tokens or m.completion_tokens)
-        ):
+        if m is None:
             continue
-        key = _pricing_key(step.model_name)
+        extra = m.extra or {}
+        read = _nonneg_int(extra.get("cache_read_input_tokens")) or m.cached_tokens or 0
+        creation = _nonneg_int(extra.get("cache_creation_input_tokens"))
+        prompt = max(m.prompt_tokens or 0, read + creation)
+        if max(prompt, m.completion_tokens or 0) <= 0:
+            continue
+        key = _pricing_key(step.model_name) if step.model_name else None
         if key is None:
             logger.debug("No LiteLLM pricing for %r", step.model_name)
             return None
-        extra = m.extra or {}
         try:
             prompt_cost, completion_cost = litellm.cost_per_token(
                 model=key,
-                prompt_tokens=m.prompt_tokens or 0,
+                prompt_tokens=prompt,
                 completion_tokens=m.completion_tokens or 0,
-                cache_read_input_tokens=extra.get("cache_read_input_tokens", 0),
-                cache_creation_input_tokens=extra.get("cache_creation_input_tokens", 0),
+                cache_read_input_tokens=read,
+                cache_creation_input_tokens=creation,
             )
+            if not all(0 <= c < math.inf for c in (prompt_cost, completion_cost)):
+                return None
         except Exception as exc:  # noqa: BLE001 - pricing is best-effort
             logger.debug("LiteLLM could not price %r: %s", key, exc)
             return None
         priced.append((m, float(prompt_cost + completion_cost)))
 
-    if not priced:
+    total = sum(cost for _, cost in priced)
+    if not priced or not math.isfinite(total):
         return None
     for m, cost in priced:
         m.cost_usd = cost
-    return sum(cost for _, cost in priced)
+    return total
 
 
 def to_trajectory(
@@ -453,14 +503,20 @@ def _same_invocation(wire: _ParsedLog, stream: _ParsedLog) -> bool:
     """Does the journal's current turn contain what this run's stdout shows?
     Matched on tool-call ids, else on the final assistant text. An absent
     stream has nothing to contradict the journal with."""
+    if not wire.steps:
+        return False
     if not stream.steps:
         return True
     last_turn = max(s.turn for s in wire.steps)
     cur = [s for s in wire.steps if s.turn == last_turn and s.source == "agent"]
     stream_ids = {c.tool_call_id for s in stream.steps for c in s.calls}
     wire_ids = {c.tool_call_id for s in cur for c in s.calls}
+    stream_ids.discard("")
+    wire_ids.discard("")
     if stream_ids or wire_ids:
         return bool(stream_ids & wire_ids)
+    if not stream.steps[-1].text:
+        return False
     return bool(cur) and "".join(cur[-1].text) == "".join(stream.steps[-1].text)
 
 
@@ -481,7 +537,7 @@ def build_trajectory(
     most likely journal."""
     logs_dir = Path(logs_dir)
     stream_path = logs_dir / STREAM_JSON_FILENAME
-    has_stream = stream_path.is_file()
+    has_stream = _log_file(stream_path, logs_dir) is not None
     stream = parse_stream_json(stream_path) if has_stream else _ParsedLog()
     candidates = wire_log_candidates(logs_dir, stream.session_id)
     if stream.session_id:
@@ -490,7 +546,7 @@ def build_trajectory(
         candidates = []
     parsed = stream
     for wire_path in candidates:
-        wire = parse_wire(wire_path)
+        wire = parse_wire(wire_path, logs_dir)
         if wire.steps and (
             wire.session_id == stream.session_id or _same_invocation(wire, stream)
         ):

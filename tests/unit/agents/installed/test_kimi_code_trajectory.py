@@ -4,6 +4,7 @@ Fixtures are a real hello-world run on kimi-code 2.1.1 (wire protocol 1.5)
 with the system prompt and tool schema truncated."""
 
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -236,6 +237,64 @@ def test_pricing_key_maps_moonshotai_slug_to_litellm_spelling():
     assert kct._pricing_key("custom-proxy/kimi-k3") is None
 
 
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"prompt_tokens": 2},
+        {"completion_tokens": 2},
+        {"cached_tokens": 2},
+        {"extra": {"cache_read_input_tokens": 2}},
+        {"extra": {"cache_creation_input_tokens": 2}},
+    ],
+)
+@pytest.mark.parametrize("model", [None, "nobody/no-such-model"])
+def test_unpriceable_billable_step_invalidates_all_costs(usage, model):
+    steps = _build(_logs_dir()).steps
+    last = steps[-1]
+    last.metrics = kct.Metrics(**usage, cost_usd=1)
+    last.model_name = model
+    assert kct.estimate_cost_usd(steps) is None
+    assert all(s.metrics.cost_usd is None for s in steps if s.metrics)
+
+
+@pytest.mark.parametrize("bad_cost", [ValueError(), float("nan"), float("inf"), -0.5])
+def test_invalid_second_price_clears_previous_estimates(monkeypatch, bad_cost):
+    litellm = pytest.importorskip("litellm")
+    steps = _build(_logs_dir()).steps
+
+    def price(*, cache_read_input_tokens, **kwargs):
+        if cache_read_input_tokens == 0:
+            return 1.0, 0.0
+        if isinstance(bad_cost, Exception):
+            raise bad_cost
+        return bad_cost, 1.0
+
+    monkeypatch.setattr(litellm, "cost_per_token", price)
+    assert kct.estimate_cost_usd(steps) is None
+    assert all(s.metrics.cost_usd is None for s in steps if s.metrics)
+
+
+def test_cache_only_step_is_priced(monkeypatch):
+    litellm = pytest.importorskip("litellm")
+    step = _build(_logs_dir()).steps[-1]
+    step.metrics = kct.Metrics(
+        cached_tokens=2, extra={"cache_creation_input_tokens": 3}
+    )
+
+    def price(**kwargs):
+        assert kwargs == {
+            "model": "moonshot/kimi-k3",
+            "prompt_tokens": 5,
+            "completion_tokens": 0,
+            "cache_read_input_tokens": 2,
+            "cache_creation_input_tokens": 3,
+        }
+        return 0.25, 0.0
+
+    monkeypatch.setattr(litellm, "cost_per_token", price)
+    assert kct.estimate_cost_usd([step]) == step.metrics.cost_usd == 0.25
+
+
 def test_unpriced_model_leaves_cost_null():
     t = _build(_logs_dir(), "nobody/no-such-model")
     # model_name on steps comes from llm.request (moonshotai/kimi-k3), so force it:
@@ -279,6 +338,8 @@ def _append_second_turn(root: Path) -> None:
     for r in turn:
         if r.get("type") == "turn.prompt":
             r["input"] = [{"type": "text", "text": "Now append a second line."}]
+        if r.get("type") == "turn.ended":
+            r["durationMs"] = 321
         if r.get("type") == "usage.record":
             r["usage"] = {
                 "inputOther": 10,
@@ -315,6 +376,7 @@ def test_resumed_session_marks_prior_turns_as_copied_context():
     assert t.final_metrics.total_prompt_tokens == 10 + 10
     assert t.final_metrics.total_completion_tokens == 5 + 5
     assert t.final_metrics.total_steps == 5
+    assert t.final_metrics.extra["total_turn_duration_ms"] == 321
 
     ctx = AgentContext()
     _agent(root).populate_context_post_run(ctx)
@@ -325,6 +387,12 @@ def test_single_turn_has_no_copied_context():
     t = _build(_logs_dir())
     assert all(s.is_copied_context is None for s in t.steps)
     assert t.notes is None
+
+
+def test_interrupted_resumed_turn_has_no_duration():
+    root = _logs_dir(stream=False)
+    _write_wire(root, _wire_rows(root) + [{"type": "turn.prompt"}])
+    assert "total_turn_duration_ms" not in _build(root).final_metrics.extra
 
 
 # --- fallback path --------------------------------------------------------------
@@ -453,6 +521,108 @@ def test_malformed_lines_are_skipped_not_fatal():
     assert t is not None and len(t.steps) == 5
 
 
+@pytest.mark.parametrize("value", [None, True, False, -1, "7", 3.5, 0])
+def test_only_nonnegative_integers_are_usage_and_duration(value):
+    root = _logs_dir(stream=False)
+    rows = _wire_rows(root)
+    for row in rows:
+        event = row.get("event", {})
+        if event.get("type") == "tool.result":
+            event["result"]["durationMs"] = value
+        if event.get("type") == "step.end":
+            event["usage"] = dict.fromkeys(event["usage"], value)
+        if row["type"] == "turn.ended":
+            row["durationMs"] = value
+    _write_wire(root, rows)
+    t = _build(root)
+    assert (
+        t.final_metrics.total_prompt_tokens
+        == t.final_metrics.total_completion_tokens
+        == 0
+    )
+    assert t.final_metrics.total_cached_tokens == 0
+    (result,) = next(s for s in t.steps if s.tool_calls).observation.results
+    if type(value) is int and value == 0:
+        assert result.extra == {"duration_ms": 0}
+        assert t.final_metrics.extra["total_turn_duration_ms"] == 0
+    else:
+        assert result.extra is None
+        assert "total_turn_duration_ms" not in t.final_metrics.extra
+
+
+@pytest.mark.parametrize(
+    "ms", [None, True, False, "0", float("nan"), float("inf"), 10**400, 1e20]
+)
+def test_invalid_timestamp_is_omitted(ms):
+    assert kct._iso(ms) is None
+
+
+def test_wire_skips_malformed_fields_without_losing_valid_data(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = Path("wire.jsonl")
+    rows = [
+        {"type": "profile.bind", "environmentDisclosure": "invalid"},
+        {"type": "context.append_message", "message": 42},
+        {"type": "context.append_message", "message": {"origin": [1]}},
+        {"type": "context.append_loop_event", "event": "invalid"},
+        {
+            "type": "turn.prompt",
+            "input": [{"text": 42}, None, {"text": ""}, {"text": "go"}],
+        },
+        {"type": "context.append_loop_event", "event": {"type": "step.begin"}},
+        {"type": "llm.request", "model": ["invalid"], "thinkingEffort": 42},
+        {"type": "usage.record", "usage": "invalid"},
+        {"type": "usage.record", "usage": {"output": 3}},
+    ]
+    events = [
+        {"type": "content.part", "part": 42},
+        {"type": "content.part", "part": {"type": "think", "think": True}},
+        {"type": "content.part", "part": {"type": "text", "text": 1}},
+        {"type": "content.part", "part": {"type": "text", "text": "done"}},
+        {"type": "tool.call", "toolCallId": None, "name": "Read"},
+        {"type": "tool.result", "toolCallId": None, "result": {"output": "unowned"}},
+        {"type": "step.end", "usage": [1]},
+    ]
+    rows.extend({"type": "context.append_loop_event", "event": e} for e in events)
+    path.write_text("\n".join(map(json.dumps, rows)))
+    parsed = kct.parse_wire(path)
+    assert parsed.session_id is None and "cwd" not in parsed.agent_extra
+    user, agent = parsed.steps
+    assert user.text == ["go"] and agent.text == ["done"]
+    assert agent.model is None and agent.effort is None
+    assert not agent.reasoning and not agent.results
+    assert agent.usage == {"output": 3}
+
+
+def test_stream_skips_malformed_fields_and_unowned_results(tmp_path):
+    rows = [
+        {"role": "meta", "type": "system.version", "version": 1},
+        {"role": "meta", "type": "session.resume_hint", "session_id": ["invalid"]},
+        {"role": "assistant", "content": ["invalid"], "tool_calls": "invalid"},
+        {
+            "role": "assistant",
+            "tool_calls": [None, {"function": 1}, {"function": {"name": "X"}}],
+        },
+        {"role": "tool", "content": "unowned"},
+        {"role": "assistant", "content": "done"},
+    ]
+    (tmp_path / kct.STREAM_JSON_FILENAME).write_text("\n".join(map(json.dumps, rows)))
+    t = _build(tmp_path)
+    assert t.agent.version == t.session_id == "unknown"
+    first, call, last = t.steps
+    assert first.message == "" and first.tool_calls is None
+    assert [tc.function_name for tc in call.tool_calls] == ["X"]
+    assert call.observation is None and last.message == "done"
+
+
+def test_empty_call_ids_do_not_identify_an_invocation(tmp_path):
+    stream = tmp_path / kct.STREAM_JSON_FILENAME
+    stream.write_text('{"role":"assistant","tool_calls":[{"function":{"name":"X"}}]}')
+    parsed = kct.parse_stream_json(stream)
+    assert not kct._same_invocation(kct._ParsedLog(), parsed)
+    assert not kct._same_invocation(parsed, parsed)
+
+
 # --- session selection ----------------------------------------------------------
 
 
@@ -493,6 +663,38 @@ def test_find_wire_log_falls_back_to_session_index():
 
 def test_find_wire_log_without_home_dir():
     assert kct.find_wire_log(Path(tempfile.mkdtemp())) is None
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_unsafe_log_symlinks_are_ignored(tmp_path, dangling):
+    root = _logs_dir(stream=False)
+    wire = _wire_path(root)
+    home = root / kct.KIMI_CODE_HOME_DIRNAME
+    outside = (root if dangling else tmp_path) / "target"
+    if not dangling:
+        outside.write_text(_STREAM_JSON.replace(SESSION_ID, "session_external"))
+    (root / kct.STREAM_JSON_FILENAME).symlink_to(outside)
+    assert _build(root).final_metrics.extra["source"] == "wire"
+
+    decoy = (
+        home / "sessions" / WORKSPACE_ID / "session_decoy" / "agents/main/wire.jsonl"
+    )
+    decoy.parent.mkdir(parents=True)
+    decoy.symlink_to(outside)
+    if not dangling:
+        outside.write_text(_WIRE_JSONL)
+    assert kct.wire_log_candidates(root, "session_decoy") == [wire]
+
+    decoy.unlink()
+    decoy.write_text(_WIRE_JSONL)
+    os.utime(decoy, (1, 1))
+    index = home / "session_index.jsonl"
+    index.unlink()
+    index.symlink_to(outside)
+    if not dangling:
+        outside.write_text('{"sessionId":"session_decoy"}')
+    assert kct._read_jsonl(index, root) == []
+    assert kct.wire_log_candidates(root) == [wire, decoy]
 
 
 # --- adapter contract -----------------------------------------------------------
