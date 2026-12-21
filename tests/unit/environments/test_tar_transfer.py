@@ -13,14 +13,17 @@ from typing import NamedTuple
 
 import pytest
 
+from harbor.environments import tar_transfer
 from harbor.environments.tar_transfer import (
     copy_via_tar,
+    extract_dir,
     extract_dir_from_bytes,
     extract_dir_from_file,
     pack_dir_to_bytes,
     pack_dir_to_file,
     remote_pack_command,
     remote_unpack_command,
+    tar_pack_succeeded,
 )
 
 
@@ -130,6 +133,238 @@ class TestRoundTrip:
         assert not (target / "escape.txt").exists()
         assert not (target / "latest").is_symlink()
         assert (target / "safe.txt").read_text() == "safe"
+
+
+class TestTransferValidation:
+    @pytest.mark.parametrize("return_code", [True, False])
+    def test_boolean_tar_status_is_not_an_exit_code(self, return_code):
+        assert not tar_pack_succeeded(
+            return_code, stderr="tar: .: file changed as we read it"
+        )
+
+    @pytest.mark.parametrize(
+        ("source_name", "error"),
+        [
+            ("missing", FileNotFoundError),
+            ("not-a-directory", NotADirectoryError),
+            ("bad\0path", ValueError),
+        ],
+    )
+    def test_invalid_source_preserves_archive(self, temp_dir, source_name, error):
+        (temp_dir / "not-a-directory").touch()
+        archive = temp_dir / "existing.tar"
+        archive.write_bytes(b"existing data")
+        with pytest.raises(error):
+            pack_dir_to_file(temp_dir / source_name, archive)
+        assert archive.read_bytes() == b"existing data"
+
+    @_requires_posix_fs
+    @pytest.mark.parametrize("dangling", [False, True])
+    def test_symlink_source_is_refused(self, temp_dir, dangling):
+        source = temp_dir / "source"
+        if not dangling:
+            source.mkdir()
+        link = temp_dir / "link"
+        link.symlink_to(source, target_is_directory=True)
+        archive = temp_dir / "existing.tar"
+        archive.write_bytes(b"existing data")
+        with pytest.raises(ValueError, match="symlink"):
+            pack_dir_to_bytes(link)
+        with pytest.raises(ValueError, match="symlink"):
+            pack_dir_to_file(link, archive)
+        assert archive.read_bytes() == b"existing data"
+
+    @_requires_posix_fs
+    @pytest.mark.parametrize("dangling", [False, True])
+    def test_symlink_archive_path_is_refused(self, temp_dir, dangling):
+        source = temp_dir / "source"
+        source.mkdir()
+        archive = temp_dir / "archive.tar"
+        if not dangling:
+            archive.write_bytes(b"existing data")
+        link = temp_dir / "link.tar"
+        link.symlink_to(archive)
+        with pytest.raises(ValueError, match="symlink"):
+            pack_dir_to_file(source, link)
+        if dangling:
+            assert not archive.exists()
+        else:
+            assert archive.read_bytes() == b"existing data"
+
+    def test_directory_archive_path_is_refused(self, temp_dir):
+        source = temp_dir / "source"
+        source.mkdir()
+        with pytest.raises(IsADirectoryError):
+            pack_dir_to_file(source, temp_dir)
+
+    def test_nul_archive_path_is_refused(self, temp_dir):
+        with pytest.raises(ValueError, match="NUL"):
+            pack_dir_to_file(temp_dir, temp_dir / "bad\0path")
+
+    @_requires_posix_fs
+    @pytest.mark.parametrize("dangling", [False, True])
+    def test_symlink_extraction_root_is_refused(self, temp_dir, dangling):
+        source = temp_dir / "source"
+        source.mkdir()
+        (source / "data.txt").write_text("data")
+        target = temp_dir / "target"
+        if not dangling:
+            target.mkdir()
+        link = temp_dir / "link"
+        link.symlink_to(target, target_is_directory=True)
+        with pytest.raises(ValueError, match="symlink"):
+            extract_dir(pack_dir_to_bytes(source), link)
+        assert not (target / "data.txt").exists()
+
+    def test_nul_extraction_root_is_refused(self, temp_dir):
+        with pytest.raises(ValueError, match="NUL"):
+            extract_dir(pack_dir_to_bytes(temp_dir), temp_dir / "bad\0path")
+
+
+class TestExtractionLimits:
+    @pytest.mark.parametrize(
+        ("members", "logical_bytes", "error"),
+        [(2, 5, None), (1, 5, "member count"), (2, 4, "logical byte")],
+    )
+    def test_member_and_byte_limits(
+        self, temp_dir, monkeypatch, members, logical_bytes, error
+    ):
+        source = temp_dir / "source"
+        source.mkdir()
+        (source / "a").write_bytes(b"ab")
+        (source / "b").write_bytes(b"cde")
+        buffer = pack_dir_to_bytes(source, compress=True, include_root=False)
+        target = temp_dir / "target"
+        monkeypatch.setattr(tar_transfer, "_MAX_MEMBERS", members)
+        monkeypatch.setattr(tar_transfer, "_MAX_LOGICAL_BYTES", logical_bytes)
+        if error is None:
+            assert extract_dir(buffer, target) == []
+            assert (target / "b").read_bytes() == b"cde"
+        else:
+            with pytest.raises(ValueError, match=error):
+                extract_dir(buffer, target)
+            assert not (target / "b").exists()
+        assert (target / "a").read_bytes() == b"ab"
+
+    @pytest.mark.parametrize(
+        ("members", "logical_bytes", "error"),
+        [(1, 5, "member count"), (2, 4, "logical byte")],
+    )
+    def test_refused_entries_count_toward_limits(
+        self, temp_dir, monkeypatch, members, logical_bytes, error
+    ):
+        source = temp_dir / "source"
+        source.mkdir()
+        (source / "a").write_bytes(b"ab")
+        (source / "b").write_bytes(b"cde")
+        buffer = pack_dir_to_bytes(source, include_root=False)
+        original_extract = tarfile.TarFile.extract
+
+        def extract(tar, member, *args, **kwargs):
+            if member.name == "a":
+                raise tarfile.FilterError("synthetic refusal")
+            return original_extract(tar, member, *args, **kwargs)
+
+        monkeypatch.setattr(tarfile.TarFile, "extract", extract)
+        monkeypatch.setattr(tar_transfer, "_MAX_MEMBERS", members)
+        monkeypatch.setattr(tar_transfer, "_MAX_LOGICAL_BYTES", logical_bytes)
+        target = temp_dir / "target"
+        with pytest.raises(ValueError, match=error):
+            extract_dir(buffer, target)
+        assert list(target.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "limit", ["_MAX_METADATA_HEADER_BYTES", "_MAX_METADATA_BYTES"]
+    )
+    def test_metadata_limits(self, temp_dir, monkeypatch, limit):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            member = tarfile.TarInfo("data.txt")
+            member.pax_headers = {"comment": "ordinary PAX metadata"}
+            member.size = 4
+            tar.addfile(member, io.BytesIO(b"data"))
+        buffer.seek(0)
+        metadata = tarfile.TarInfo.frombuf(
+            buffer.read(tarfile.BLOCKSIZE), "utf-8", "strict"
+        )
+        allowed = (
+            metadata.size
+            if limit == "_MAX_METADATA_HEADER_BYTES"
+            else 2 * tarfile.BLOCKSIZE
+        )
+        target = temp_dir / "target"
+        buffer.seek(0)
+        monkeypatch.setattr(tar_transfer, limit, allowed)
+        assert extract_dir(buffer, target) == []
+        assert (target / "data.txt").read_text() == "data"
+        buffer.seek(0)
+        monkeypatch.setattr(tar_transfer, limit, allowed - 1)
+        refused_target = temp_dir / "refused-target"
+        with pytest.raises(ValueError, match="metadata limit"):
+            extract_dir(buffer, refused_target)
+        assert list(refused_target.iterdir()) == []
+
+    def test_sparse_member_counts_holes_and_accepts_unused_extents(
+        self, temp_dir, monkeypatch
+    ):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            member = tarfile.TarInfo("data")
+            member.pax_headers = {
+                "GNU.sparse.map": "1,2,0,0",
+                "GNU.sparse.realsize": "4",
+            }
+            member.size = 2
+            tar.addfile(member, io.BytesIO(b"ok"))
+        monkeypatch.setattr(tar_transfer, "_MAX_LOGICAL_BYTES", 4)
+        target = temp_dir / "target"
+        buffer.seek(0)
+        assert extract_dir(buffer, target) == []
+        assert (target / "data").read_bytes() == b"\0ok\0"
+        monkeypatch.setattr(tar_transfer, "_MAX_LOGICAL_BYTES", 3)
+        buffer.seek(0)
+        with pytest.raises(ValueError, match="logical byte"):
+            extract_dir(buffer, temp_dir / "over-limit")
+        assert not (temp_dir / "over-limit" / "data").exists()
+
+    def test_uncompressed_archive_at_nonzero_stream_offset(self, temp_dir, monkeypatch):
+        source = temp_dir / "source"
+        source.mkdir()
+        (source / "data").write_bytes(b"data")
+        archive = pack_dir_to_bytes(source, include_root=False).getvalue()
+        prefix = b"\0" * (10 * tarfile.BLOCKSIZE)
+        buffer = io.BytesIO(prefix + archive)
+        buffer.seek(len(prefix))
+        monkeypatch.setattr(tar_transfer, "_MAX_MEMBERS", 1)
+        monkeypatch.setattr(tar_transfer, "_MAX_LOGICAL_BYTES", 4)
+        target = temp_dir / "target"
+        assert extract_dir(buffer, target) == []
+        assert (target / "data").read_bytes() == b"data"
+
+    @_requires_posix_fs
+    def test_hardlink_is_preserved_or_refused_without_copy(self, temp_dir, monkeypatch):
+        source = temp_dir / "source"
+        source.mkdir()
+        data = source / "a"
+        data.write_bytes(b"data")
+        os.link(data, source / "b")
+        buffer = pack_dir_to_bytes(source, include_root=False)
+        monkeypatch.setattr(tar_transfer, "_MAX_LOGICAL_BYTES", 4)
+
+        target = temp_dir / "target"
+        assert extract_dir(buffer, target) == []
+        assert (target / "a").samefile(target / "b")
+
+        def refuse_link(*args, **kwargs):
+            raise OSError("links unavailable")
+
+        monkeypatch.setattr(os, "link", refuse_link)
+        buffer.seek(0)
+        no_links = temp_dir / "no-links"
+        refused = extract_dir(buffer, no_links)
+        assert len(refused) == 1
+        assert (no_links / "a").read_bytes() == b"data"
+        assert not (no_links / "b").exists()
 
 
 class TestPackWithoutRoot:

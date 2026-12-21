@@ -21,13 +21,99 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import shlex
+import stat
 import tarfile
 import tempfile
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 logger = logging.getLogger(__name__)
+
+_MAX_MEMBERS = 100_000
+_MAX_LOGICAL_BYTES = 4 * 1024**3
+_MAX_METADATA_BYTES = 64 * 1024**2
+_MAX_METADATA_HEADER_BYTES = 1024**2
+_MAX_METADATA_DEPTH = 16
+_METADATA_TYPES = {
+    tarfile.XHDTYPE,
+    tarfile.XGLTYPE,
+    tarfile.SOLARIS_XHDTYPE,
+    tarfile.GNUTYPE_LONGNAME,
+    tarfile.GNUTYPE_LONGLINK,
+}
+
+
+def _checked_path(path: Path | str) -> Path:
+    if "\0" in str(path):
+        raise ValueError("Tar transfer path contains a NUL character")
+    return Path(path)
+
+
+def _source_directory(path: Path | str) -> Path:
+    source = _checked_path(path)
+    mode = source.lstat().st_mode
+    if stat.S_ISLNK(mode):
+        raise ValueError(f"Source directory {source} is a symlink")
+    if not stat.S_ISDIR(mode):
+        raise NotADirectoryError(f"Source {source} is not a directory")
+    return source
+
+
+class _TransferTarFile(tarfile.TarFile):
+    _metadata_bytes = 0
+    _metadata_depth = 0
+
+    def _find_link_target(self, tarinfo: tarfile.TarInfo) -> tarfile.TarInfo:
+        # Normal filesystem links need no data. Disallow tarfile's implicit
+        # extraction of another member when a link cannot be created.
+        raise tarfile.FilterError(f"Unable to create tar link {tarinfo.name!r}")
+
+
+class _BoundedTarInfo(tarfile.TarInfo):
+    def _proc_member(self, tar: _TransferTarFile) -> tarfile.TarInfo:
+        if self.size < 0:
+            raise ValueError("Negative tar member size")
+        if self.type == tarfile.GNUTYPE_SPARSE:
+            if self._sparse_structs[1]:  # ty: ignore[unresolved-attribute]
+                raise ValueError("Extended GNU sparse tar metadata is unsupported")
+        if self.type not in _METADATA_TYPES:
+            return cast(tarfile.TarInfo, super()._proc_member(tar))  # ty: ignore[unresolved-attribute]
+        blocks = (self.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE
+        tar._metadata_bytes += (blocks + 1) * tarfile.BLOCKSIZE
+        if (
+            self.size > _MAX_METADATA_HEADER_BYTES
+            or tar._metadata_bytes > _MAX_METADATA_BYTES
+            or tar._metadata_depth >= _MAX_METADATA_DEPTH
+        ):
+            raise ValueError("Tar metadata limit exceeded")
+        tar._metadata_depth += 1
+        try:
+            return cast(tarfile.TarInfo, super()._proc_member(tar))  # ty: ignore[unresolved-attribute]
+        finally:
+            tar._metadata_depth -= 1
+
+    def _proc_gnusparse_10(self, *args: object) -> None:
+        raise ValueError("Extended GNU sparse tar metadata is unsupported")
+
+
+def _validate_member_size(member: tarfile.TarInfo) -> int:
+    if member.size < 0:
+        raise ValueError("Negative tar member size")
+    end = 0
+    sparse = cast("list[tuple[int, int]] | None", member.sparse)
+    for offset, size in sparse or ():
+        if offset == size == 0:  # Unused extent slots in GNU sparse headers.
+            continue
+        if offset < end or size < 0 or offset + size > member.size:
+            raise ValueError("Invalid sparse tar member size")
+        end = offset + size
+    return member.size
+
+
+def _archive_opener(path: str | bytes, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o666)
 
 
 def tar_pack_succeeded(
@@ -44,6 +130,8 @@ def tar_pack_succeeded(
     Pass only diagnostics: when stdout carries an archive stream, omit it.
     This check applies to packing, never unpacking or subsequent commands.
     """
+    if isinstance(return_code, bool):
+        return False
     if return_code == 0:
         return True
     lines = [
@@ -83,9 +171,21 @@ def pack_dir(
     that archive as root then leaves the target directory's own mode and
     owner as they were, instead of resetting them to the source's.
     """
-    source_path = Path(source_dir)
-    if not source_path.is_dir():
-        raise FileNotFoundError(f"Source directory {source_dir} does not exist")
+    _pack_directory(
+        _source_directory(source_dir),
+        fileobj,
+        compress=compress,
+        include_root=include_root,
+    )
+
+
+def _pack_directory(
+    source_path: Path,
+    fileobj: BinaryIO,
+    *,
+    compress: bool,
+    include_root: bool,
+) -> None:
     mode = "w:gz" if compress else "w"
     with tarfile.open(fileobj=fileobj, mode=mode) as tar:
         if include_root:
@@ -103,8 +203,16 @@ def pack_dir_to_file(
     include_root: bool = True,
 ) -> None:
     """Pack *source_dir* into a tar archive file (see :func:`pack_dir`)."""
-    with Path(archive_path).open("wb") as fileobj:
-        pack_dir(source_dir, fileobj, compress=compress, include_root=include_root)
+    source_path = _source_directory(source_dir)
+    archive = _checked_path(archive_path)
+    if archive.is_symlink():
+        raise ValueError(f"Archive path {archive} is a symlink")
+    if archive.is_dir():
+        raise IsADirectoryError(f"Archive path {archive} is a directory")
+    with open(archive, "wb", opener=_archive_opener) as fileobj:
+        _pack_directory(
+            source_path, fileobj, compress=compress, include_root=include_root
+        )
 
 
 def pack_dir_to_bytes(
@@ -125,12 +233,33 @@ def extract_dir(fileobj: BinaryIO, target_dir: Path | str) -> list[str]:
     symlinks are kept. Refused members are skipped individually — one unsafe
     member (e.g. an agent-created symlink to an absolute path) must not abort
     the rest of the archive.
+
+    Extraction stops before a member would exceed 100,000 members or 4 GiB
+    of logical data, with separate metadata bounds. Earlier files remain.
+    Extended GNU sparse metadata is unsupported. Unavailable filesystem links
+    are refused rather than copied as files.
     """
-    target_path = Path(target_dir)
+    target_path = _checked_path(target_dir)
+    if target_path.is_symlink():
+        raise ValueError(f"Extraction directory {target_path} is a symlink")
     target_path.mkdir(parents=True, exist_ok=True)
     refused: list[str] = []
-    with tarfile.open(fileobj=fileobj, mode="r:*") as tar:
-        for member in tar:
+    logical_bytes = 0
+    with _TransferTarFile.open(
+        fileobj=fileobj, mode="r:*", tarinfo=_BoundedTarInfo
+    ) as tar:
+        for count, member in enumerate(tar, start=1):
+            if count > _MAX_MEMBERS:
+                raise ValueError("Tar member count limit exceeded")
+            logical_bytes += _validate_member_size(member)
+            if logical_bytes > _MAX_LOGICAL_BYTES:
+                raise ValueError("Tar logical byte limit exceeded")
+            stored_bytes = tar.offset - member.offset_data
+            stored_limit = (
+                (member.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE
+            ) * tarfile.BLOCKSIZE
+            if not 0 <= stored_bytes <= stored_limit:
+                raise ValueError("Tar stored byte limit exceeded")
             try:
                 tar.extract(member, target_path, filter="data")
             except tarfile.FilterError as e:

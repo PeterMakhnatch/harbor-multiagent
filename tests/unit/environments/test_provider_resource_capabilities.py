@@ -3,6 +3,10 @@ from pathlib import Path
 
 import pytest
 
+from harbor.environments.resource_policies import (
+    validate_cpu_granularity,
+    validate_resource_values,
+)
 from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.config import ResourceMode
 from harbor.models.trial.paths import TrialPaths
@@ -163,3 +167,59 @@ def test_boxd_supports_limits_not_requests(tmp_path: Path) -> None:
     assert caps.memory_limit is True
     assert caps.cpu_request is False
     assert caps.memory_request is False
+
+
+@pytest.mark.parametrize("fractional_cpus", [True, False])
+@pytest.mark.parametrize(
+    "cpus", [True, False, -1, -0.5, float("nan"), float("inf"), float("-inf")]
+)
+def test_invalid_cpu_granularity(cpus: int | float, fractional_cpus: bool) -> None:
+    with pytest.raises(ValueError, match="CPU resource value.*finite non-negative"):
+        validate_cpu_granularity(
+            environment_label="test", cpus=cpus, fractional_cpus=fractional_cpus
+        )
+
+
+@pytest.mark.parametrize("cpus", [0, 0.0, 2, 2.0, pytest.param(10**400, id="huge-int")])
+def test_whole_cpu_granularity(cpus: int | float) -> None:
+    validate_cpu_granularity(environment_label="test", cpus=cpus, fractional_cpus=False)
+
+
+@pytest.mark.parametrize("label", ["CPU", "memory"])
+@pytest.mark.parametrize(
+    ("mode", "value"),
+    [
+        (ResourceMode.LIMIT, True),
+        (ResourceMode.LIMIT, -1),
+        (ResourceMode.LIMIT, -0.5),
+        (ResourceMode.LIMIT, float("nan")),
+        (ResourceMode.LIMIT, float("inf")),
+        (ResourceMode.LIMIT, float("-inf")),
+        (ResourceMode.AUTO, -1),
+        (ResourceMode.IGNORE, False),
+    ],
+)
+def test_resource_values_reject_invalid_values(
+    mode: ResourceMode, label: str, value
+) -> None:
+    with pytest.raises(
+        ValueError, match=f"{label} resource value.*finite non-negative"
+    ):
+        validate_resource_values(
+            cpu_enforcement_policy=mode,
+            memory_enforcement_policy=mode,
+            cpus=value if label == "CPU" else 1,
+            memory_mb=value if label == "memory" else 1024,
+        )
+
+
+@pytest.mark.parametrize(("cpus", "memory_mb"), [(0, 0), (0.5, 1024), (2, 1024)])
+def test_resource_values_accept_nonnegative_numbers(
+    cpus: int | float, memory_mb: int
+) -> None:
+    validate_resource_values(
+        cpu_enforcement_policy=ResourceMode.GUARANTEE,
+        memory_enforcement_policy=ResourceMode.GUARANTEE,
+        cpus=cpus,
+        memory_mb=memory_mb,
+    )

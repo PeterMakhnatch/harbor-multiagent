@@ -16,6 +16,9 @@ return their DinD helper (or raise when not in compose mode).
 
 from __future__ import annotations
 
+import os
+import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, override, Protocol
 
@@ -29,6 +32,69 @@ if TYPE_CHECKING:
     _Base = BaseEnvironment
 else:
     _Base = object
+
+
+_SERVICE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_USER = re.compile(r"[\w][\w.-]*(?::[\w][\w.-]*)?", flags=re.ASCII)
+_UNSAFE_PATH_CHARS = frozenset(";&|<>$`'\"\\*?[](){}#")
+_UNSAFE_HOST_PATH_CHARS = (
+    _UNSAFE_PATH_CHARS - {"\\"} if os.name == "nt" else _UNSAFE_PATH_CHARS
+)
+
+
+def _validate_service_name(service: str) -> None:
+    if not isinstance(service, str) or not _SERVICE_NAME.fullmatch(service):
+        raise ValueError(f"Invalid Docker Compose service name: {service!r}")
+
+
+def _validate_optional_service(service: str | None) -> None:
+    if service is not None:
+        _validate_service_name(service)
+
+
+def _validate_path(path: Path | str, role: str, *, host: bool = False) -> None:
+    if not isinstance(path, (str, Path)):
+        raise ValueError(f"Invalid {role}: expected a path")
+    value = str(path)
+    unsafe = _UNSAFE_HOST_PATH_CHARS if host else _UNSAFE_PATH_CHARS
+    if (
+        not value.strip()
+        or not value.isprintable()
+        or value.startswith("-")
+        or not unsafe.isdisjoint(value)
+    ):
+        raise ValueError(f"Invalid {role}: {value!r}")
+
+
+def _validate_transfer(
+    service: str | None, source: Path | str, target: Path | str, *, upload: bool
+) -> None:
+    _validate_optional_service(service)
+    _validate_path(source, "transfer source path", host=upload)
+    _validate_path(target, "transfer target path", host=not upload)
+
+
+def _validate_exec_overrides(
+    cwd: str | None, env: dict[str, str] | None, user: str | int | None
+) -> None:
+    if cwd is not None:
+        _validate_path(cwd, "exec cwd")
+    if user is not None and (
+        isinstance(user, bool)
+        or not isinstance(user, (str, int))
+        or not _USER.fullmatch(str(user))
+    ):
+        raise ValueError(f"Invalid exec user: {user!r}")
+    if env is None:
+        return
+    for key, value in env.items():
+        if not isinstance(key, str) or not _ENV_NAME.fullmatch(key):
+            raise ValueError(f"Invalid exec environment variable name: {key!r}")
+        if not isinstance(value, str):
+            raise ValueError(f"Invalid exec environment variable value for {key!r}")
+        if "\0" in value:
+            raise ValueError(f"NUL in exec environment variable {key!r}")
 
 
 class ComposeServiceTransport(Protocol):
@@ -85,6 +151,17 @@ class ComposeServiceTransport(Protocol):
 class ComposeServiceOpsMixin(_Base):
     """Env-level ``service_*`` dispatch shared by DinD compose providers."""
 
+    @staticmethod
+    @override
+    def _normalize_extra_docker_compose_paths(
+        paths: Sequence[Path | str] | None,
+    ) -> list[Path]:
+        if isinstance(paths, (str, Path)):
+            raise ValueError("Extra Docker Compose paths must be a sequence of paths")
+        for path in paths or ():
+            _validate_path(path, "extra Docker Compose path", host=True)
+        return BaseEnvironment._normalize_extra_docker_compose_paths(paths)
+
     def _compose_service_transport(
         self, service: str | None
     ) -> ComposeServiceTransport:
@@ -117,6 +194,10 @@ class ComposeServiceOpsMixin(_Base):
         timeout_sec: int | None = None,
         user: str | int | None = None,
     ) -> ExecResult:
+        _validate_optional_service(service)
+        _validate_exec_overrides(cwd, env, user)
+        if "\0" in command:
+            raise ValueError("NUL in exec command")
         if service is None or self.is_main_service(service):
             return await self.exec(
                 command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user
@@ -135,6 +216,10 @@ class ComposeServiceOpsMixin(_Base):
 
     @override
     async def wait_for_services(self, services: list[str]) -> None:
+        if isinstance(services, str) or not services:
+            raise ValueError("At least one Docker Compose service name is required")
+        for service in services:
+            _validate_service_name(service)
         transport = self._compose_service_transport(services[0])
         await transport.wait_for_services(services)
 
@@ -146,6 +231,7 @@ class ComposeServiceOpsMixin(_Base):
         *,
         service: str | None = None,
     ) -> None:
+        _validate_transfer(service, source_path, target_path, upload=True)
         if service is None or self.is_main_service(service):
             await self.upload_file(source_path, target_path)
             return
@@ -160,6 +246,7 @@ class ComposeServiceOpsMixin(_Base):
         *,
         service: str | None = None,
     ) -> None:
+        _validate_transfer(service, source_dir, target_dir, upload=True)
         if service is None or self.is_main_service(service):
             await self.upload_dir(source_dir, target_dir)
             return
@@ -174,6 +261,7 @@ class ComposeServiceOpsMixin(_Base):
         *,
         service: str | None = None,
     ) -> None:
+        _validate_transfer(service, source_path, target_path, upload=False)
         if service is None or self.is_main_service(service):
             await self.download_file(source_path, target_path)
             return
@@ -188,6 +276,7 @@ class ComposeServiceOpsMixin(_Base):
         *,
         service: str | None = None,
     ) -> None:
+        _validate_transfer(service, source_dir, target_dir, upload=False)
         if service is None or self.is_main_service(service):
             await self.download_dir(source_dir, target_dir)
             return
@@ -195,7 +284,40 @@ class ComposeServiceOpsMixin(_Base):
         await transport.service_download_dir(source_dir, target_dir, service=service)
 
     @override
+    async def service_download_dir_with_exclusions(
+        self,
+        *,
+        source_dir: str,
+        target_dir: Path | str,
+        exclude: list[str],
+        service: str | None = None,
+    ) -> None:
+        _validate_transfer(service, source_dir, target_dir, upload=False)
+        if any("\0" in pattern for pattern in exclude):
+            raise ValueError("NUL in directory exclusion pattern")
+        await super().service_download_dir_with_exclusions(
+            source_dir=source_dir,
+            target_dir=target_dir,
+            exclude=exclude,
+            service=service,
+        )
+
+    @override
+    async def service_is_dir(
+        self,
+        path: str,
+        *,
+        service: str | None = None,
+        user: str | int | None = None,
+    ) -> bool:
+        _validate_optional_service(service)
+        _validate_path(path, "directory path")
+        _validate_exec_overrides(None, None, user)
+        return await super().service_is_dir(path, service=service, user=user)
+
+    @override
     async def stop_service(self, service: str) -> None:
         """Stop one compose service, leaving the rest of the project running."""
+        _validate_service_name(service)
         transport = self._compose_service_transport(service)
         await transport.stop_service(service)
