@@ -1,3 +1,6 @@
+import logging
+import os
+import stat
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -6,25 +9,27 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from harbor.agents.installed.base import AgentAuthenticationError, ApiRateLimitError
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.agents.installed.codex import Codex
-from harbor.agents.installed.base import AgentAuthenticationError, ApiRateLimitError
 from harbor.agents.installed.mini_swe_agent import MiniSweAgent
-from harbor.llms.base import ContextLengthExceededError
 from harbor.agents.mcp_headers import MCPHeaderEnv
 from harbor.bridges.acp import ACPBridge
 from harbor.constants import MAIN_SERVICE_NAME
+from harbor.llms.base import ContextLengthExceededError
 from harbor.models.bridge import BridgeConfig, BridgeKind
 from harbor.models.task.config import MCPServerConfig
 from harbor.models.task.verifier_mode import VerifierEnvironmentMode
 from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
 from harbor.models.trial.error_policy import ErrorPolicyOverride
 from harbor.models.trial.paths import EnvironmentPaths
+from harbor.trial import trial as trial_module
 from harbor.trial.errors import (
     AgentTimeoutError,
     EnvironmentStartTimeoutError,
     VerifierTimeoutError,
 )
+from harbor.trial.hooks import TrialEvent
 from harbor.trial.single_step import SingleStepTrial
 
 _NO_MCP_HEADERS = MCPHeaderEnv(refs={}, env={}, secrets=frozenset())
@@ -33,6 +38,7 @@ _NO_MCP_HEADERS = MCPHeaderEnv(refs={}, env={}, secrets=frozenset())
 def _single_step_trial(tmp_path: Path) -> SingleStepTrial:
     trial = object.__new__(SingleStepTrial)
     trial.logger = MagicMock()
+    trial._log_handler = None
     trial._are_artifacts_collected = False
     trial._verifier_timeout_sec = 600.0
     trial._artifact_handler = SimpleNamespace(
@@ -511,14 +517,220 @@ def _scrub_trial(tmp_path: Path, agent, user_agent=None) -> SingleStepTrial:
     return trial
 
 
-def test_scrub_still_covers_short_env_secrets(tmp_path: Path) -> None:
+@pytest.fixture
+def scrub_trial(tmp_path: Path) -> SingleStepTrial:
     agent = SimpleNamespace(
         extra_env={"DB_PASSWORD": "hunter2"}, mcp_header_env=_NO_MCP_HEADERS
     )
+    return _scrub_trial(tmp_path, agent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_run_closes_log_handler_before_final_scrub(
+    tmp_path: Path,
+    scrub_trial: SingleStepTrial,
+    close_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trial = scrub_trial
+    trial.config.install_only = False
+    trial.config.trial_name = tmp_path.name
+    trial.paths.result_path = tmp_path / "result.json"
+    trial._result = MagicMock()
+    trial._result.model_dump_json.return_value = "{}"
+    trial._init_result = MagicMock()
+    trial._prepare = AsyncMock()
+    trial._close_bridge = AsyncMock()
+    log = tmp_path / "trial.log"
+    trial.paths.log_path = log
+    trial._init_logger()
+    handler = trial._log_handler
+    assert isinstance(handler, logging.FileHandler)
+    trial._run = AsyncMock(side_effect=lambda: trial.logger.error("early hunter2"))
+
+    try:
+        with monkeypatch.context() as cleanup_patch:
+
+            async def emit(event: TrialEvent) -> None:
+                nonlocal handler
+                if event != TrialEvent.END:
+                    return
+                handler = trial._log_handler
+                assert isinstance(handler, logging.FileHandler)
+                assert log.read_text() == "early [REDACTED]\n"
+                trial.logger.error("end hook hunter2")
+                assert log.read_text() == "early [REDACTED]\nend hook hunter2\n"
+                assert handler.stream is not None
+                handler.stream.write("last flush hunter2\n")
+                flush = MagicMock(wraps=handler.flush)
+                close = handler.close
+                scrub = trial._scrub_jobs_dir
+
+                def close_handler() -> None:
+                    assert flush.called
+                    close()
+                    if close_fails:
+                        raise OSError("close failed")
+
+                def scrub_after_close() -> None:
+                    assert handler.stream is None
+                    assert handler not in trial.logger.handlers
+                    scrub()
+
+                cleanup_patch.setattr(handler, "flush", flush)
+                cleanup_patch.setattr(handler, "close", close_handler)
+                cleanup_patch.setattr(trial, "_scrub_jobs_dir", scrub_after_close)
+
+            trial._emit = AsyncMock(side_effect=emit)
+            if close_fails:
+                with pytest.raises(OSError, match="close failed"):
+                    await trial.run()
+            else:
+                await trial.run()
+        assert log.read_text() == (
+            "early [REDACTED]\nend hook [REDACTED]\nlast flush [REDACTED]\n"
+        )
+    finally:
+        handler = trial._log_handler or handler
+        trial.logger.removeHandler(handler)
+        handler.close()
+
+
+@pytest.mark.parametrize("root_symlink", [False, True])
+def test_scrub_does_not_traverse_symlinked_directories(
+    tmp_path: Path, scrub_trial: SingleStepTrial, root_symlink: bool
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "secret.txt"
+    outside_file.write_text("hunter2")
+    trial_dir = tmp_path / "trial"
+    if root_symlink:
+        trial_dir.symlink_to(outside, target_is_directory=True)
+    else:
+        trial_dir.mkdir()
+        (trial_dir / "linked_dir").symlink_to(outside, target_is_directory=True)
+        (trial_dir / "linked_file").symlink_to(outside_file)
+        (trial_dir / "local.txt").write_text("hunter2")
+
+    scrub_trial.paths.trial_dir = trial_dir
+    scrub_trial._scrub_jobs_dir()
+
+    assert outside_file.read_text() == "hunter2"
+    if not root_symlink:
+        assert (trial_dir / "local.txt").read_text() == "[REDACTED]"
+        assert (trial_dir / "linked_dir").is_symlink()
+        assert (trial_dir / "linked_file").is_symlink()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFOs")
+def test_scrub_skips_fifo_without_opening(
+    tmp_path: Path, scrub_trial: SingleStepTrial, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    output = tmp_path / "output.txt"
+    output.write_text("hunter2")
+    os_open = os.open
+    path_open = Path.open
+
+    def guarded_os_open(path, *args, **kwargs):
+        assert Path(path) != fifo, "Scrubber attempted to open a FIFO"
+        return os_open(path, *args, **kwargs)
+
+    def guarded_path_open(path, *args, **kwargs):
+        assert path != fifo, "Scrubber attempted to open a FIFO"
+        return path_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", guarded_os_open)
+    monkeypatch.setattr(Path, "open", guarded_path_open)
+
+    scrub_trial._scrub_jobs_dir()
+
+    assert fifo.is_fifo()
+    assert output.read_text() == "[REDACTED]"
+
+
+def test_scrub_skips_files_larger_than_byte_limit(
+    tmp_path: Path, scrub_trial: SingleStepTrial, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(trial_module, "_MAX_SCRUB_FILE_BYTES", 7)
+    oversized = tmp_path / "oversized.txt"
+    oversized.write_text("hunter2!")
+    output = tmp_path / "output.txt"
+    output.write_text("hunter2")
+
+    scrub_trial._scrub_jobs_dir()
+
+    assert oversized.read_text() == "hunter2!"
+    assert output.read_text() == "[REDACTED]"
+
+
+def test_scrub_file_count_limit_spans_directories(
+    tmp_path: Path, scrub_trial: SingleStepTrial, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(trial_module, "_MAX_SCRUB_FILES", 1)
+    outputs = [tmp_path / name / "output.txt" for name in ("first", "second")]
+    for output in outputs:
+        output.parent.mkdir()
+        output.write_text("hunter2")
+
+    scrub_trial._scrub_jobs_dir()
+
+    assert sorted(output.read_text() for output in outputs) == [
+        "[REDACTED]",
+        "hunter2",
+    ]
+
+
+def test_scrub_atomic_rewrite_preserves_mode_and_cleans_up(
+    tmp_path: Path, scrub_trial: SingleStepTrial
+) -> None:
+    output = tmp_path / "output.txt"
+    output.write_text("hunter2")
+    output.chmod(0o751)
+    original = output.stat()
+
+    scrub_trial._scrub_jobs_dir()
+
+    rewritten = output.stat()
+    assert output.read_text() == "[REDACTED]"
+    assert stat.S_IMODE(rewritten.st_mode) == 0o751
+    assert not os.path.samestat(original, rewritten)
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_scrub_replace_failure_preserves_original_and_removes_temp(
+    tmp_path: Path, scrub_trial: SingleStepTrial, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "output.txt"
+    output.write_text("hunter2")
+
+    def fail_replace(source, destination) -> None:
+        assert Path(destination) == output
+        assert Path(source).parent == output.parent
+        assert Path(source).read_text() == "[REDACTED]"
+        raise OSError("replace failed")
+
+    replace = MagicMock(side_effect=fail_replace)
+    monkeypatch.setattr(os, "replace", replace)
+
+    scrub_trial._scrub_jobs_dir()
+
+    replace.assert_called_once()
+    assert output.read_text() == "hunter2"
+    assert list(tmp_path.iterdir()) == [output]
+    scrub_trial.logger.debug.assert_not_called()
+
+
+def test_scrub_still_covers_short_env_secrets(
+    tmp_path: Path, scrub_trial: SingleStepTrial
+) -> None:
     output = tmp_path / "output.txt"
     output.write_text("password=hunter2")
 
-    _scrub_trial(tmp_path, agent)._scrub_jobs_dir()
+    scrub_trial._scrub_jobs_dir()
 
     assert output.read_text() == "password=[REDACTED]"
 
