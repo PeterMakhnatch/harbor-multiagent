@@ -1,12 +1,13 @@
 import json
 import logging
+import math
 import os
 import re
 import shlex
 import shutil
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -340,13 +341,45 @@ class MuseCode(BaseInstalledAgent):
                 positions[filename.removeprefix(f"{root}/")] = int(count)
         return positions
 
+    def _contained_path(self, path: Path, check: Callable[[Path], bool]) -> Path | None:
+        try:
+            path = path.resolve(strict=True)
+            if path.is_relative_to(self.logs_dir.resolve(strict=False)) and check(path):
+                return path
+        except (OSError, RuntimeError):
+            pass
+        return None
+
+    def _contained_file(self, path: Path) -> Path | None:
+        return self._contained_path(path, Path.is_file)
+
+    def _contained_dir(self, path: Path) -> Path | None:
+        return self._contained_path(path, Path.is_dir)
+
     def _read_manifest(self) -> dict[str, Any]:
-        path = self.logs_dir / self._MANIFEST
-        if not path.exists():
+        path = self._contained_file(self.logs_dir / self._MANIFEST)
+        if path is None:
             raise ValueError("Cannot resume Muse Code: no saved Harbor session")
-        data = json.loads(path.read_text())
-        data["session_id"] = str(uuid.UUID(data["session_id"]))
-        return data
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError("Cannot read Muse session manifest") from exc
+        if not isinstance(manifest, dict):
+            raise ValueError("Expected a Muse session manifest object")
+        sid = manifest.get("session_id")
+        if (
+            not isinstance(sid, str)
+            or sid in ("", ".")
+            or ".." in sid
+            or any(c in sid for c in "/\\\0*?[]")
+        ):
+            raise ValueError("Invalid Muse session_id")
+        if not all(
+            isinstance(manifest.get(key, {}), dict)
+            for key in ("copied_until", "usage_start")
+        ):
+            raise ValueError("Invalid Muse session offsets")
+        return manifest
 
     @override
     @with_prompt_template
@@ -385,7 +418,7 @@ class MuseCode(BaseInstalledAgent):
             self._session_id = await self._seed_load_trajectory(environment)
         elif self._resume:
             manifest = self._read_manifest()
-            self._session_id = manifest["session_id"]
+            self._session_id = str(uuid.UUID(manifest["session_id"]))
         else:
             self._session_id = str(uuid.uuid4())
         usage_start = await self._session_positions(environment)
@@ -472,13 +505,21 @@ class MuseCode(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        manifest_path = self.logs_dir / self._MANIFEST
-        if not manifest_path.exists():
+        try:
+            manifest = self._read_manifest()
+        except ValueError:
             return
-        manifest = self._read_manifest()
         sid = manifest["session_id"]
-        root = self.logs_dir / "sessions"
-        paths = list(root.glob(f"*/*/*/{sid}/session.jsonl"))
+        root = self._contained_dir(self.logs_dir / "sessions")
+        if root is None:
+            return
+        paths = [
+            path / "session.jsonl"
+            for path in root.glob("*/*/*/*")
+            if path.name == sid
+            and self._contained_dir(path) is not None
+            and self._contained_file(path / "session.jsonl") is not None
+        ]
         if len(paths) != 1:
             self.logger.debug(
                 "Expected one Muse root log for %s; found %s", sid, len(paths)
@@ -495,9 +536,12 @@ class MuseCode(BaseInstalledAgent):
                 if path != root_path
             ),
         ]:
+            contained = self._contained_file(path)
+            if contained is None:
+                continue
             key = path.relative_to(root).as_posix()
             try:
-                records = MuseCode._read_session(path)
+                records = MuseCode._read_session(contained)
                 native = MuseCode._session_metadata(records)
                 agent = Agent(
                     name=self.name(),
@@ -539,14 +583,24 @@ class MuseCode(BaseInstalledAgent):
                 ]
             )
             trajectory.notes = "Totals include recorded subagent and observer usage; their conversations are embedded in subagent_trajectories."
-        (self.logs_dir / "trajectory.json").write_text(
-            format_trajectory_json(trajectory.to_json_dict())
-        )
         totals = MuseCode._sum_usage(usage)
         context.n_input_tokens = totals.total_prompt_tokens
         context.n_cache_tokens = totals.total_cached_tokens
         context.n_output_tokens = totals.total_completion_tokens
         context.cost_usd = totals.total_cost_usd
+
+        parent = self._contained_dir(self.logs_dir)
+        if parent is None:
+            return
+        path = parent / "trajectory.json"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            with os.fdopen(os.open(path, flags, 0o644), "w", encoding="utf-8") as out:
+                out.write(format_trajectory_json(trajectory.to_json_dict()))
+        except OSError:
+            self.logger.debug("Failed to write Muse trajectory %s", path, exc_info=True)
 
     @classmethod
     @override
@@ -580,7 +634,11 @@ class MuseCode(BaseInstalledAgent):
         records: Records = []
         seen: set[str] = set()
         skipped = 0
-        for position, line in enumerate(path.read_text().splitlines(), 1):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except (OSError, UnicodeError):
+            return records
+        for position, line in enumerate(lines, 1):
             try:
                 row = json.loads(line)
                 if not isinstance(row, dict) or not isinstance(
@@ -589,7 +647,7 @@ class MuseCode(BaseInstalledAgent):
                     raise ValueError("Expected a session envelope")
                 if row.get("schema_version") != 1:
                     raise ValueError("Unsupported session schema")
-            except ValueError:
+            except (ValueError, RecursionError):
                 skipped += 1
                 continue
             record_id = row.get("id")
@@ -644,32 +702,46 @@ class MuseCode(BaseInstalledAgent):
                 yield position, row, payload["event"]
 
     @staticmethod
+    def _token_count(value: Any) -> int | None:
+        return value if type(value) is int and value >= 0 else None
+
+    @staticmethod
+    def _cost(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            return None
+        try:
+            cost = float(value)
+        except OverflowError:
+            return None
+        return cost if math.isfinite(cost) else None
+
+    @staticmethod
     def _metrics_from_usage(usage: dict[str, Any]) -> Metrics:
         return Metrics(
-            prompt_tokens=usage.get("input_tokens"),
-            completion_tokens=usage.get("output_tokens"),
-            cached_tokens=usage.get("cached_tokens"),
-            cost_usd=usage.get("cost_usd"),
+            prompt_tokens=MuseCode._token_count(usage.get("input_tokens")),
+            completion_tokens=MuseCode._token_count(usage.get("output_tokens")),
+            cached_tokens=MuseCode._token_count(usage.get("cached_tokens")),
+            cost_usd=MuseCode._cost(usage.get("cost_usd")),
             extra={
-                key: usage[key]
+                key: count
                 for key in (
                     "reasoning_tokens",
                     "cache_write_tokens",
                     "cache_read_tokens",
                 )
-                if key in usage
+                if (count := MuseCode._token_count(usage.get(key))) is not None
             }
             or None,
         )
 
     @staticmethod
     def _session_usage(records: Records, after: int = 0) -> FinalMetrics:
-        values = [
+        values = (
             MuseCode._metrics_from_usage(event["usage"])
             for _, _, event in MuseCode._run_events(records, after)
             if event.get("kind") == "model_completed"
             and isinstance(event.get("usage"), dict)
-        ]
+        )
         return MuseCode._sum_usage(
             [
                 FinalMetrics(
@@ -691,13 +763,19 @@ class MuseCode(BaseInstalledAgent):
             "total_cached_tokens",
             "total_cost_usd",
         ):
-            available = [getattr(value, field) for value in values]
+            validate = (
+                MuseCode._cost if field == "total_cost_usd" else MuseCode._token_count
+            )
+            known = [
+                number
+                for value in values
+                if (number := validate(getattr(value, field))) is not None
+            ]
             # Partial pricing must not look like the full monetary cost.
-            if field == "total_cost_usd" and any(value is None for value in available):
+            if field == "total_cost_usd" and len(known) != len(values):
                 continue
-            known = [value for value in available if value is not None]
             if known:
-                setattr(result, field, sum(known))
+                setattr(result, field, validate(sum(known)))
         return result
 
     @staticmethod
