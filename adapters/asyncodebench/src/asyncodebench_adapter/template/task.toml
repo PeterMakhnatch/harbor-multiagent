@@ -1,0 +1,25 @@
+schema_version = "1.4"
+
+[task]
+name = "asyncodebench/{name}"
+description = "AsynCodeBench {task_id} under the {protocol} protocol."
+keywords = ["asyncodebench", "multi-agent", "{protocol}"]
+
+[metadata]
+release_version = "{release_version}"
+task_id = "{task_id}"
+protocol = "{protocol}"
+scenario_id = "{scenario_id}"
+repository = "{source[repository]}"
+base_sha = "{source[base_sha]}"
+
+[verifier]
+timeout_sec = 3600.0
+
+[agent]
+timeout_sec = {timeout}.0
+
+[environment]
+build_timeout_sec = 3600.0
+
+{seat_tables}

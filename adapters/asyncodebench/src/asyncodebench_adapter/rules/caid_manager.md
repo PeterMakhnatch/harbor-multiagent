@@ -1,0 +1,1 @@
+All specialists work at the same time in private worktrees. `/shared` is the only channel: the read-only manager posts assignments and review feedback there as files; you post API assumptions, status, targeted test results and patches. Check it regularly and act on feedback inside your writable paths. When your part is complete, run `touch /shared/{seat}.done` and stop editing.

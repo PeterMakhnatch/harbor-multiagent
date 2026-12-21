@@ -1,0 +1,4 @@
+{"release_version": "0.4.2", "protocols": ["single", "serial_specialists", "async_private", "caid_manager"], "online_protocols": ["async_manager"], "tasks": [{
+  "task_id": "asyncodebench:cachetools", "source": {"repository": "cachetools", "base_sha": "a0a7e2b73f9e146b8a8f2912948b17a918e5fe83", "overlays": []}, "artifacts": {"task": {"path": "manifests/pilot/v0.3/tasks/commit0_cachetools.json"}, "scenarios": {"path": "manifests/pilot/v0.3/scenarios/commit0_cachetools.json"}},
+  "protocols": {"async_private": {"source_scenario_id": "commit0-cachetools.async-private.v0.3"}, "caid_manager": {"source_scenario_id": "commit0-cachetools.async-message.v0.3"}, "serial_specialists": {"source_scenario_id": "commit0-cachetools.serial-specialists.v0.3"}, "single": {"source_scenario_id": "commit0-cachetools.iterative-single.v0.3"}}
+}]}
