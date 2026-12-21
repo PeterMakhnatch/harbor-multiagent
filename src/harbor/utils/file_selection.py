@@ -3,6 +3,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+_MAX_SELECTED_ENTRIES = 100_000
+
 
 @dataclass(frozen=True)
 class FileSelection:
@@ -33,18 +35,22 @@ def select_files(
     retained: list[Path] = []
     includes_all_entries = True
 
-    def visit(directory: Path) -> None:
-        nonlocal includes_all_entries
-        for path in sorted(directory.iterdir()):
-            relative_path = path.relative_to(source_dir)
-            if exclude is not None and exclude(path):
-                includes_all_entries = False
-                continue
-            retained.append(relative_path)
-            if path.is_dir() and not path.is_symlink():
-                visit(path)
-
-    visit(source_dir)
+    stack = [iter(sorted(source_dir.iterdir()))]
+    while stack:
+        path = next(stack[-1], None)
+        if path is None:
+            stack.pop()
+            continue
+        if exclude is not None and exclude(path):
+            includes_all_entries = False
+            continue
+        if len(retained) >= _MAX_SELECTED_ENTRIES:
+            raise ValueError(
+                f"File selection exceeds {_MAX_SELECTED_ENTRIES} retained entries"
+            )
+        retained.append(path.relative_to(source_dir))
+        if not path.is_symlink() and path.is_dir():
+            stack.append(iter(sorted(path.iterdir())))
     return FileSelection(
         source_dir,
         tuple(retained),
