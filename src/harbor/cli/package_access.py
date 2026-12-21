@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import unicodedata
 from collections.abc import Sequence
 from typing import Annotated, Any, Coroutine, Literal
 
@@ -92,9 +93,13 @@ def _normalize_orgs(values: Sequence[str] | None) -> list[str]:
     seen: set[str] = set()
     orgs: list[str] = []
     for value in values or ():
-        org = value.strip()
+        if any(unicodedata.category(character) == "Cc" for character in value):
+            raise ValueError(f"--org contains a control character: {value!r}")
+        org = value.strip(" ")
         if not org:
             raise ValueError("--org cannot be empty")
+        if any(character.isspace() for character in org):
+            raise ValueError(f"--org cannot contain whitespace: {value!r}")
         key = org.casefold()
         if key in seen:
             continue
@@ -203,11 +208,11 @@ def _render_access(access: PackageAccess) -> None:
         public.add_column("Created at")
         for grant in access.public_grants:
             public.add_row(
-                f"{access.owner_organization.name}/{grant.source_package_name}",
+                escape(f"{access.owner_organization.name}/{grant.source_package_name}"),
                 grant.source_package_type,
                 "yes" if grant.is_direct else "no",
-                _created_by(grant),
-                fmt_timestamp(str(grant.created_at)),
+                escape(_created_by(grant)),
+                escape(fmt_timestamp(str(grant.created_at))),
             )
         console.print(public)
     elif access.public_grants is not None:
@@ -223,12 +228,12 @@ def _render_access(access: PackageAccess) -> None:
         organizations.add_column("Created at")
         for grant in access.organization_grants:
             organizations.add_row(
-                grant.recipient_organization.name,
-                f"{access.owner_organization.name}/{grant.source_package_name}",
+                escape(grant.recipient_organization.name),
+                escape(f"{access.owner_organization.name}/{grant.source_package_name}"),
                 grant.source_package_type,
                 "yes" if grant.is_direct else "no",
-                _created_by(grant),
-                fmt_timestamp(str(grant.created_at)),
+                escape(_created_by(grant)),
+                escape(fmt_timestamp(str(grant.created_at))),
             )
         console.print(organizations)
 
@@ -236,14 +241,14 @@ def _render_access(access: PackageAccess) -> None:
 def _render_share_previews(
     package: str, previews: Sequence[tuple[str, UpdatePackageAccessResponse]]
 ) -> None:
-    table = Table(title=f"Share preview for {package}")
+    table = Table(title=f"Share preview for {escape(package)}")
     table.add_column("Organization")
     table.add_column("Newly shared tasks", justify="right")
     table.add_column("Potentially unavailable third-party tasks", justify="right")
     table.add_column("Confirmation required")
     for org, preview in previews:
         table.add_row(
-            org,
+            escape(org),
             str(preview.newly_shared_task_count),
             str(preview.potentially_unavailable_third_party_task_count),
             "yes" if preview.confirmation_required else "no",
@@ -255,30 +260,28 @@ def _render_unshare_access(
     results: Sequence[tuple[str, UpdatePackageAccessResponse]], *, dry_run: bool
 ) -> None:
     for target_org, access in results:
+        target = escape(target_org)
         if dry_run:
             task_count = access.newly_unshared_task_count
             noun = "task" if task_count == 1 else "tasks"
-            console.print(
-                f"{target_org}: {task_count} {noun} would lose effective access."
-            )
+            console.print(f"{target}: {task_count} {noun} would lose effective access.")
         remaining = _effective_access_remaining(target_org, access)
         if remaining is None:
-            console.print(f"{target_org}: remaining access is not visible to you.")
+            console.print(f"{target}: remaining access is not visible to you.")
         elif remaining:
             qualifier = "would still have" if dry_run else "still has"
             console.print(
-                f"[yellow]Warning: {target_org} {qualifier} effective access via "
+                f"[yellow]Warning: {target} {qualifier} effective access via "
                 "public or derived grants.[/yellow]"
             )
         elif dry_run:
             console.print(
-                f"{target_org} would have no effective access after its direct "
+                f"{target} would have no effective access after its direct "
                 "share is removed."
             )
         else:
             console.print(
-                f"{target_org} has no effective access after its direct share "
-                "was removed."
+                f"{target} has no effective access after its direct share was removed."
             )
 
 
@@ -291,8 +294,8 @@ def _render_unshare_preview(
 ) -> None:
     suffix = " No access changes made." if dry_run else ""
     console.print(
-        f"[yellow]Would remove the direct share of {package} for {target_count} "
-        f"organization(s).{suffix}[/yellow]"
+        f"[yellow]Would remove the direct share of {escape(package)} for "
+        f"{target_count} organization(s).{suffix}[/yellow]"
     )
     _render_unshare_access(previews, dry_run=True)
 
@@ -332,21 +335,21 @@ async def _show(package: str, package_type: PackageType, *, as_json: bool) -> No
     from harbor.api.client import create_client
 
     org, name = _parse_package(package)
-    client = create_client()
-    try:
-        access = await client.packages.get_access(organization_name=org, name=name)
-        _check_access_request(access, package_type=package_type)
-    except ValueError as exc:
-        raise RuntimeError("Invalid package access response") from exc
-    if as_json:
-        _print_json(
-            {
-                "package": package,
-                **access.model_dump(mode="json", exclude_unset=True),
-            }
-        )
-    else:
-        _render_access(access)
+    async with create_client() as client:
+        try:
+            access = await client.packages.get_access(organization_name=org, name=name)
+            _check_access_request(access, package_type=package_type)
+        except ValueError as exc:
+            raise RuntimeError("Invalid package access response") from exc
+        if as_json:
+            _print_json(
+                {
+                    "package": package,
+                    **access.model_dump(mode="json", exclude_unset=True),
+                }
+            )
+        else:
+            _render_access(access)
 
 
 async def _grant(
@@ -362,8 +365,32 @@ async def _grant(
 
     org, name = _parse_package(package)
     targets = _normalize_orgs(target_orgs)
-    client = create_client()
+    async with create_client() as client:
+        await _grant_with_client(
+            client,
+            package=package,
+            package_type=package_type,
+            org=org,
+            name=name,
+            targets=targets,
+            dry_run=dry_run,
+            yes=yes,
+            as_json=as_json,
+        )
 
+
+async def _grant_with_client(
+    client: Any,
+    *,
+    package: str,
+    package_type: PackageType,
+    org: str,
+    name: str,
+    targets: Sequence[str],
+    dry_run: bool,
+    yes: bool,
+    as_json: bool,
+) -> None:
     target_ids: dict[str, str] = {}
     previews: list[tuple[str, UpdatePackageAccessResponse]] = []
     for index, target in enumerate(targets):
@@ -469,7 +496,8 @@ async def _grant(
         )
     else:
         console.print(
-            f"[green]Shared {package} with {len(targets)} organization(s).[/green]"
+            f"[green]Shared {escape(package)} with {len(targets)} "
+            "organization(s).[/green]"
         )
 
 
@@ -486,8 +514,32 @@ async def _revoke(
 
     org, name = _parse_package(package)
     targets = _normalize_orgs(target_orgs)
-    client = create_client()
+    async with create_client() as client:
+        await _revoke_with_client(
+            client,
+            package=package,
+            package_type=package_type,
+            org=org,
+            name=name,
+            targets=targets,
+            dry_run=dry_run,
+            yes=yes,
+            as_json=as_json,
+        )
 
+
+async def _revoke_with_client(
+    client: Any,
+    *,
+    package: str,
+    package_type: PackageType,
+    org: str,
+    name: str,
+    targets: Sequence[str],
+    dry_run: bool,
+    yes: bool,
+    as_json: bool,
+) -> None:
     # Validate every target before the first write, minimizing partial updates
     # when multiple organizations are supplied.
     target_ids: dict[str, str] = {}
@@ -594,7 +646,7 @@ async def _revoke(
         )
     else:
         console.print(
-            f"[green]Removed the direct share of {package} for {len(targets)} "
+            f"[green]Removed the direct share of {escape(package)} for {len(targets)} "
             "organization(s).[/green]"
         )
         _render_unshare_access(results, dry_run=False)
