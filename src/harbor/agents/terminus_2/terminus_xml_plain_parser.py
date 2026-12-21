@@ -1,3 +1,4 @@
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -197,10 +198,10 @@ class TerminusXMLPlainParser:
         """Check for extra text before/after <response> tags."""
         # Find response tag positions
         start_pos = response.find("<response>")
-        end_pos = response.find("</response>")
 
         if start_pos == -1:
             return  # Will be handled as error later
+        end_pos = response.find("</response>", start_pos)
 
         # Check text before <response>
         before_text = response[:start_pos].strip()
@@ -343,7 +344,10 @@ class TerminusXMLPlainParser:
             if duration_match:
                 try:
                     duration = float(duration_match.group(1))
+                    if not math.isfinite(duration) or duration < 0:
+                        raise ValueError
                 except ValueError:
+                    duration = 1.0
                     warnings.append(
                         f"Command {i + 1}: Invalid duration value "
                         f"'{duration_match.group(1)}', using default 1.0"
@@ -407,7 +411,7 @@ class TerminusXMLPlainParser:
                 tag_content = content[i + 1 : tag_end]
 
                 # Skip comments, CDATA, etc.
-                if tag_content.startswith("!") or tag_content.startswith("?"):
+                if tag_content.startswith(("!", "?")):
                     i = tag_end + 1
                     continue
 
@@ -422,8 +426,7 @@ class TerminusXMLPlainParser:
 
                 # Extract tag name (first word)
                 tag_name = tag_content.split()[0] if " " in tag_content else tag_content
-                if tag_name.endswith("/"):
-                    tag_name = tag_name[:-1]
+                tag_name = tag_name.removesuffix("/")
 
                 # If we're at depth 0, this is a top-level tag
                 if depth == 0:
@@ -519,11 +522,7 @@ class TerminusXMLPlainParser:
             response_content,
             re.IGNORECASE,
         )
-        if true_match:
-            return True
-
-        # All other cases (false, empty, self-closing, missing) = not complete
-        return False
+        return bool(true_match)
 
     def salvage_truncated_response(
         self, truncated_response: str
@@ -542,7 +541,11 @@ class TerminusXMLPlainParser:
                 "were detected
         """
         # Check if we can find a complete response structure
-        commands_end = truncated_response.find("</commands>")
+        response_start = truncated_response.find("<response>")
+        if response_start == -1:
+            return None, False
+
+        commands_end = truncated_response.find("</commands>", response_start)
         if commands_end == -1:
             return None, False
 
@@ -575,6 +578,6 @@ class TerminusXMLPlainParser:
                 # Has errors or multiple blocks
                 return None, has_multiple_blocks
 
-        except Exception:
+        except (ValueError, TypeError, IndexError, re.error):
             # If parsing fails, not salvageable
             return None, False
