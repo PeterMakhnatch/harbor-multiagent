@@ -157,6 +157,35 @@ Available flags:
 - `--task-ids` — CooperBench task IDs to filter to
 - `--instance-ids` — CooperBench `instance_id`s to filter to
 - `--overwrite` — Overwrite existing tasks
+- `--mode` — `sidecar` (default) or `native-seats`
+- `--protocol` — `native-seats` only: `talk` (default), `silent` or `solo`
+
+### Native seats mode
+
+`--mode native-seats` generates Harbor multi-agent tasks (`schema_version = "1.4"`)
+instead of sidecars. Each CooperBench agent is a seat (`[agents.agent1]`,
+`[agents.agent2]`) with its own `instructions/<seat>.md`, and a trial or job
+config fills the seats with `participants`, so any Harbor harness and model can
+play them. No harness or API key is baked into the task images.
+
+```bash
+uv run cooperbench --mode native-seats --protocol talk --subset flash
+```
+
+```yaml
+participants:
+  - {seat: agent1, name: claude-code, model_name: anthropic/claude-opus-4-1}
+  - {seat: agent2, name: claude-code, model_name: anthropic/claude-opus-4-1}
+```
+
+- `talk` — two seats; `main` runs Redis and the seats use `send_message` /
+  `check_messages`.
+- `silent` — two seats and no message channel.
+- `solo` — one seat (`agent1`) implements both features.
+
+Each seat's workspace diff is mirrored to `/shared/<seat>/agent.patch`, which the
+verifier in `main` merges and tests exactly as in sidecar mode. Every generated
+git command passes `-c core.hooksPath=/dev/null`.
 
 ## Comparison with Original Benchmark (Parity)
 

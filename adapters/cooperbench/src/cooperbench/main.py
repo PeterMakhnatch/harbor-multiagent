@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 from .adapter import CooperBenchAdapter
+from .native_seats import MODES, PROTOCOLS
 
 HARBOR_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_OUTPUT_DIR = HARBOR_ROOT / "datasets" / "cooperbench"
@@ -87,7 +88,25 @@ def _parse_args() -> argparse.Namespace:
         choices=["mini-swe-agent", "openhands-sdk"],
         help="Agent harness to use in sidecars (default: mini-swe-agent)",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--mode",
+        choices=list(MODES),
+        default="sidecar",
+        help="sidecar: harness baked into sidecar containers, run with the nop "
+        "agent (default). native-seats: Harbor [agents.*] seats filled by "
+        "participants.",
+    )
+    parser.add_argument(
+        "--protocol",
+        choices=list(PROTOCOLS),
+        default="talk",
+        help="native-seats collaboration protocol: talk (Redis messaging, "
+        "default), silent (no channel) or solo (one agent, both features)",
+    )
+    args = parser.parse_args()
+    if args.mode == "sidecar" and args.protocol != "talk":
+        parser.error(f"--protocol {args.protocol} requires --mode native-seats")
+    return args
 
 
 def main() -> None:
@@ -104,6 +123,8 @@ def main() -> None:
         agent_timeout_sec=args.agent_timeout,
         verifier_timeout_sec=args.verifier_timeout,
         agent_harness=args.agent_harness,
+        mode=args.mode,
+        protocol=args.protocol,
     )
 
     ok, bad = adapter.run()
