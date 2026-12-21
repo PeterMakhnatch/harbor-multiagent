@@ -18,20 +18,22 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import unicodedata
 from contextlib import asynccontextmanager
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import uvicorn
-from fastapi import FastAPI
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, StrictInt, StrictStr
 
 
 # Use typing.Optional/Dict for Python 3.7 compatibility (containers may use 3.7)
 class CommandRequest(BaseModel):
-    command: str
-    cwd: Optional[str] = None
-    env: Optional[Dict[str, str]] = None
-    timeout_sec: Optional[int] = None
+    command: StrictStr
+    cwd: Optional[StrictStr] = None
+    env: Optional[Dict[StrictStr, StrictStr]] = None
+    timeout_sec: Optional[StrictInt] = None
 
 
 class CommandResult(BaseModel):
@@ -41,6 +43,60 @@ class CommandResult(BaseModel):
 
 
 logger = logging.getLogger("singularity_server")
+
+
+def _has_controls(value: str, allowed: str = "") -> bool:
+    return any(
+        char not in allowed and unicodedata.category(char) in ("Cc", "Cs")
+        for char in value
+    )
+
+
+def _validate_path(path: str) -> None:
+    if not path or _has_controls(path):
+        raise ValueError("Working directory must be nonempty and free of controls")
+
+
+def _validate_request(req: CommandRequest, cwd: str) -> None:
+    if not req.command.strip() or _has_controls(req.command, "\n\t"):
+        raise ValueError("Command must be nonempty and free of unsupported controls")
+    _validate_path(cwd)
+    if req.timeout_sec is not None and not 1 <= req.timeout_sec <= 2147483:
+        raise ValueError("Timeout must be between 1 and 2147483 seconds")
+    for key, value in (req.env or {}).items():
+        if not key or "=" in key or _has_controls(key):
+            raise ValueError("Invalid environment variable name")
+        if _has_controls(value, "\n\r\t"):
+            raise ValueError("Invalid environment variable value")
+
+
+def _signal_group(process: "subprocess.Popen[str]", sig: int) -> None:
+    # Reap an exited leader: macOS can report EPERM for a zombie-only group.
+    process.poll()
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _stop_timed_out_process(process: "subprocess.Popen[str]") -> Optional[str]:
+    _signal_group(process, signal.SIGTERM)
+    try:
+        return process.communicate(timeout=1)[0]
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        _signal_group(process, signal.SIGKILL)
+    try:
+        return process.communicate(timeout=1)[0]
+    except subprocess.TimeoutExpired as exc:
+        if process.stdout is not None:
+            process.stdout.close()
+        process.wait()
+        output = exc.output
+        if isinstance(output, bytes):
+            return output.decode("utf-8", "replace")
+        return output if isinstance(output, str) else None
 
 
 def setup_logging() -> None:
@@ -96,7 +152,13 @@ async def lifespan(app: FastAPI):
     """Handle startup and shutdown events."""
     logger.debug("Singularity FastAPI server starting up...")
     _warm_tmux_server()
-    yield
+    try:
+        yield
+    finally:
+        _stop_tmux_server()
+
+
+def _stop_tmux_server():
     logger.debug("Singularity FastAPI server shutting down...")
     try:
         _tmux = shutil.which("tmux") or "/usr/bin/tmux"
@@ -115,30 +177,26 @@ app = FastAPI(lifespan=lifespan)
 
 @app.post("/exec", response_model=CommandResult)
 def exec_command(req: CommandRequest):
-    """Execute a command in the container (using sync subprocess).
-
-    Uses the Unix `timeout` command for timeout handling (like Daytona).
-    This ensures all output produced before timeout is captured, unlike
-    Python's subprocess timeout which may lose buffered output.
-    """
+    """Execute a command in the container with process-group timeout handling."""
     env = os.environ.copy()
     env["PATH"] = "/usr/bin:/usr/local/bin:" + env.get("PATH", "/bin")
     if req.env:
         env.update(req.env)
 
-    cwd = req.cwd if req.cwd else os.environ.get("SINGULARITY_WORKDIR", "/app")
+    cwd = req.cwd
+    if cwd is None:
+        cwd = os.environ.get("SINGULARITY_WORKDIR", "/app")
+    try:
+        _validate_request(req, cwd)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not os.path.isdir(cwd):
+        raise HTTPException(status_code=422, detail="Working directory does not exist")
 
-    if req.timeout_sec is not None:
-        actual_command = f"timeout --signal=TERM {req.timeout_sec} bash -c {_shell_quote(req.command)}"
-    else:
-        actual_command = req.command
-
-    logger.debug(f"Executing command: {req.command[:100]}")
-
+    logger.debug("Executing command")
     process = subprocess.Popen(
-        actual_command,
-        shell=True,
-        executable="/bin/bash",
+        ["/bin/bash", "-c", req.command],
+        start_new_session=True,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -147,27 +205,23 @@ def exec_command(req: CommandRequest):
         cwd=cwd,
         env=env,
     )
-
-    stdout, _ = process.communicate()
-    actual_output = stdout.strip() if stdout else None
-
-    if process.returncode == 124:
-        logger.warning(
-            f"Command timed out after {req.timeout_sec} seconds (timeout exit code 124)"
-        )
-    else:
-        logger.debug(f"Command result: returncode={process.returncode}")
+    with process:
+        try:
+            stdout, _ = process.communicate(timeout=req.timeout_sec)
+            return_code = process.returncode
+        except subprocess.TimeoutExpired:
+            stdout = _stop_timed_out_process(process)
+            return_code = 124
+            logger.warning(f"Command timed out after {req.timeout_sec} seconds")
+        finally:
+            if process.returncode is None:
+                _signal_group(process, signal.SIGKILL)
 
     return CommandResult(
-        stdout=actual_output,
+        stdout=stdout.strip() if stdout else None,
         stderr=None,
-        return_code=process.returncode if process.returncode is not None else 1,
+        return_code=return_code if return_code is not None else 1,
     )
-
-
-def _shell_quote(s: str) -> str:
-    """Quote a string for safe use in shell commands."""
-    return "'" + s.replace("'", "'\"'\"'") + "'"
 
 
 @app.get("/health")
@@ -181,11 +235,7 @@ async def shutdown():
     """Trigger server shutdown."""
     logger.debug("Shutdown requested via API")
 
-    async def delayed_shutdown():
-        await asyncio.sleep(0.1)
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    asyncio.create_task(delayed_shutdown())
+    asyncio.get_running_loop().call_later(0.1, os.kill, os.getpid(), signal.SIGTERM)
     return {"message": "Shutdown initiated"}
 
 
@@ -209,11 +259,9 @@ def setup_workdir(workdir: str) -> None:
         return
 
     if os.path.isdir(workdir):
-        test_file = os.path.join(workdir, ".write_test")
         try:
-            with open(test_file, "w") as f:
-                f.write("test")
-            os.remove(test_file)
+            with tempfile.NamedTemporaryFile(dir=workdir, prefix=".write_test") as f:
+                f.write(b"test")
             logger.debug(f"Workdir is writable: {workdir}")
         except Exception as e:
             logger.warning(f"Workdir not writable: {workdir} - {e}")
@@ -398,9 +446,21 @@ def main():
     parser = argparse.ArgumentParser(
         description="FastAPI server for Singularity container"
     )
-    parser.add_argument("--port", type=int, required=True, help="Port to listen on")
+    parser.add_argument("--port", required=True, help="Port to listen on")
     parser.add_argument("--workdir", type=str, default="/app", help="Working directory")
     args = parser.parse_args()
+    if (
+        len(args.port) > 5
+        or not args.port.isascii()
+        or not args.port.isdecimal()
+        or not 1 <= int(args.port) <= 65535
+    ):
+        parser.error("--port must be between 1 and 65535")
+    args.port = int(args.port)
+    try:
+        _validate_path(args.workdir)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     setup_logging()
 
@@ -408,15 +468,13 @@ def main():
 
     setup_singularity_environment(args.workdir)
 
-    timeout_graceful_shutdown: Optional[int] = None
-    timeout_keep_alive = 5
+    options: Dict[str, Any] = {}
     try:
-        sig = inspect.signature(uvicorn.Config.__init__)
-        params = sig.parameters
+        params = inspect.signature(uvicorn.run).parameters
         if "timeout_graceful_shutdown" in params:
-            timeout_graceful_shutdown = 5
+            options["timeout_graceful_shutdown"] = 5
         if "timeout_keep_alive" in params:
-            timeout_keep_alive = 120
+            options["timeout_keep_alive"] = 120
     except (ValueError, TypeError):
         pass
     uvicorn.run(
@@ -425,8 +483,7 @@ def main():
         port=args.port,
         access_log=False,
         server_header=False,
-        timeout_graceful_shutdown=timeout_graceful_shutdown,
-        timeout_keep_alive=timeout_keep_alive,
+        **options,
     )
 
 

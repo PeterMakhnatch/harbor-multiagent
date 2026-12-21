@@ -5,6 +5,11 @@ lean.  The utilities here produce clear, actionable error messages when a
 user tries to use a feature that requires a missing extra.
 """
 
+import re
+
+
+_DISTRIBUTION_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+
 
 class MissingExtraError(ImportError):
     """Raised when an optional dependency is not installed.
@@ -18,6 +23,10 @@ class MissingExtraError(ImportError):
     """
 
     def __init__(self, *, package: str, extra: str, hint: str | None = None) -> None:
+        if not isinstance(package, str) or not _DISTRIBUTION_NAME.fullmatch(package):
+            raise ValueError("Invalid optional dependency package name")
+        if not isinstance(extra, str) or not _DISTRIBUTION_NAME.fullmatch(extra):
+            raise ValueError("Invalid Harbor extra name")
         self.package = package
         self.extra = extra
         hint_line = (
