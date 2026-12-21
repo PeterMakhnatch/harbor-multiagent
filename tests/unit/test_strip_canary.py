@@ -1,3 +1,5 @@
+import pytest
+
 from harbor.models.task.task import strip_canary
 
 
@@ -38,3 +40,15 @@ def test_canary_case_insensitive():
 def test_canary_no_trailing_blank_line():
     text = "<!-- harbor-canary GUID abc -->\n# Task\nDo something.\n"
     assert strip_canary(text) == "# Task\nDo something.\n"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("trailing", [0, 1, 2])
+def test_strip_canary_normalizes_newlines(newline, trailing):
+    text = newline.join(["<!-- canary -->", "# canary", "", "First", "Second"])
+    text += newline * trailing
+    assert strip_canary(text) == "First\nSecond" + "\n" * trailing
+
+
+def test_strip_canary_normalizes_mixed_newlines_without_canary():
+    assert strip_canary("# Task\r\nFirst\rSecond\n\n") == "# Task\nFirst\nSecond\n\n"
