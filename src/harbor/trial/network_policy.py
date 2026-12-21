@@ -18,7 +18,9 @@ from harbor.models.task.config import (
 from harbor.models.task.verifier_mode import resolve_effective_verifier_env_config
 from harbor.models.trial.config import AgentConfig as TrialAgentConfig
 from harbor.models.trial.config import EnvironmentConfig as TrialEnvironmentConfig
+from harbor.models.trial.config import Participant
 from harbor.models.trial.config import VerifierConfig as TrialVerifierConfig
+from harbor.models.trial.config import validate_participants
 
 
 def inference_endpoint_host(endpoint: str | None) -> str | None:
@@ -35,6 +37,32 @@ def inference_endpoint_host(endpoint: str | None) -> str | None:
         return normalize_allowed_hosts([host])[0]
     except ValueError:
         return None
+
+
+def participant_inference_hosts(participant: Participant) -> list[str]:
+    """Extract unique inference hosts from one participant's endpoint settings."""
+    hosts: list[str] = []
+    sources = (
+        (participant.kwargs, ("api_base", "base_url", "endpoint")),
+        (
+            participant.env,
+            (
+                "OPENAI_BASE_URL",
+                "ANTHROPIC_BASE_URL",
+                "LITELLM_API_BASE",
+                "OPENROUTER_BASE_URL",
+            ),
+        ),
+    )
+    for values, keys in sources:
+        for key in keys:
+            value = values.get(key)
+            if not isinstance(value, str):
+                continue
+            host = inference_endpoint_host(value)
+            if host is not None and host not in hosts:
+                hosts.append(host)
+    return hosts
 
 
 def add_inference_hosts(policy: NetworkPolicy, hosts: list[str]) -> NetworkPolicy:
@@ -127,6 +155,20 @@ class TrialNetworkPlan:
         return self.verifier_env_baseline or self.agent_env_baseline
 
 
+@dataclass(frozen=True)
+class SeatTrialNetworkPlan:
+    agent_env_baseline: NetworkPolicy
+    seat_agent_phases: dict[str, NetworkPolicy]
+    verifier_env_baseline: NetworkPolicy | None
+    verifier_phase: NetworkPolicy
+    notices: tuple[str, ...] = ()
+
+    @property
+    def verifier_phase_baseline(self) -> NetworkPolicy:
+        """Baseline for verify(); agent env when shared, verifier env when separate."""
+        return self.verifier_env_baseline or self.agent_env_baseline
+
+
 def resolve_trial_network_plan(
     task_cfg: TaskConfig,
     trial_agent_cfg: TrialAgentConfig,
@@ -182,4 +224,41 @@ def resolve_trial_network_plan(
         verifier_env_baseline=verifier_env_baseline,
         verifier_phase=verifier_phase.policy,
         notices=tuple(dict.fromkeys(notices)),
+    )
+
+
+def resolve_seat_trial_network_plan(
+    task_cfg: TaskConfig,
+    trial_agent_cfg: TrialAgentConfig,
+    participants: list[Participant],
+    trial_env_cfg: TrialEnvironmentConfig,
+    trial_verifier_cfg: TrialVerifierConfig,
+    step_cfg: StepConfig | None = None,
+    *,
+    verifier_mode: VerifierEnvironmentMode,
+    env_config: EnvironmentConfig | None = None,
+) -> SeatTrialNetworkPlan:
+    """Resolve the shared trial baselines and an isolated agent phase per seat."""
+    validate_participants(participants)
+    base_plan = resolve_trial_network_plan(
+        task_cfg,
+        trial_agent_cfg,
+        trial_env_cfg,
+        trial_verifier_cfg,
+        step_cfg,
+        verifier_mode=verifier_mode,
+        env_config=env_config,
+    )
+    seat_agent_phases = {
+        participant.seat: add_inference_hosts(
+            base_plan.agent_phase, participant_inference_hosts(participant)
+        )
+        for participant in participants
+    }
+    return SeatTrialNetworkPlan(
+        agent_env_baseline=base_plan.agent_env_baseline,
+        seat_agent_phases=seat_agent_phases,
+        verifier_env_baseline=base_plan.verifier_env_baseline,
+        verifier_phase=base_plan.verifier_phase,
+        notices=base_plan.notices,
     )
