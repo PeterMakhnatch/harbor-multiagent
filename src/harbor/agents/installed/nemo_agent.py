@@ -69,6 +69,7 @@ Environment variables (--ae) by provider:
 """
 
 import json
+import math
 import shlex
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -347,35 +348,70 @@ class NemoAgent(BaseInstalledAgent):
                 target_path=self._CONTAINER_CONFIG_PATH,
             )
 
+    def _read_post_run_file(self, filename: str) -> str | None:
+        try:
+            logs_dir = self.logs_dir.resolve(strict=True)
+            path = (logs_dir / filename).resolve(strict=True)
+            if not path.is_relative_to(logs_dir) or not path.is_file():
+                return None
+            return path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, UnicodeError, RuntimeError):
+            return None
+
+    @staticmethod
+    def _post_run_count(value: object) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
+    @staticmethod
+    def _post_run_cost(value: object) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return None
+        try:
+            cost = float(value)
+        except OverflowError:
+            return None
+        if cost < 0 or not math.isfinite(cost):
+            return None
+        return cost
+
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        # Extract final text output (existing behavior)
-        output_path = self.logs_dir / "nemo-agent-output.txt"
-        if output_path.exists():
-            output_text = output_path.read_text()
-            lines = [
-                line.strip() for line in output_text.strip().split("\n") if line.strip()
-            ]
-            if lines:
-                context.metadata = context.metadata or {}
-                context.metadata["nemo_agent_final_output"] = lines[-1]
+        output = (self._read_post_run_file("nemo-agent-output.txt") or "").rstrip()
+        if output:
+            final_line = output[output.rfind("\n") + 1 :].lstrip()
+            context.metadata = context.metadata or {}
+            context.metadata["nemo_agent_final_output"] = final_line
 
-        # Read ATIF trajectory produced by the wrapper and extract metrics
-        trajectory_path = self.logs_dir / "trajectory.json"
-        if not trajectory_path.exists():
+        trajectory_text = self._read_post_run_file("trajectory.json")
+        if trajectory_text is None:
             return
-
         try:
-            trajectory_data = json.loads(trajectory_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+            trajectory_data = json.loads(trajectory_text)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(trajectory_data, dict):
             return
 
         final_metrics = trajectory_data.get("final_metrics")
-        if final_metrics:
-            context.n_input_tokens = final_metrics.get("total_prompt_tokens") or 0
-            context.n_output_tokens = final_metrics.get("total_completion_tokens") or 0
-            context.n_cache_tokens = final_metrics.get("total_cached_tokens") or 0
-            context.cost_usd = final_metrics.get("total_cost_usd")
+        if not isinstance(final_metrics, dict):
+            return
+
+        input_tokens = self._post_run_count(final_metrics.get("total_prompt_tokens"))
+        if input_tokens is not None:
+            context.n_input_tokens = input_tokens
+        output_tokens = self._post_run_count(
+            final_metrics.get("total_completion_tokens")
+        )
+        if output_tokens is not None:
+            context.n_output_tokens = output_tokens
+        cache_tokens = self._post_run_count(final_metrics.get("total_cached_tokens"))
+        if cache_tokens is not None:
+            context.n_cache_tokens = cache_tokens
+        cost = self._post_run_cost(final_metrics.get("total_cost_usd"))
+        if cost is not None:
+            context.cost_usd = cost
 
     MODEL_CONNECTION = ModelConnectionSpec(
         base_url_overrides=LITELLM_BASE_URL_OVERRIDES,
