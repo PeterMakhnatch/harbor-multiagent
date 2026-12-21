@@ -226,6 +226,15 @@ class TestOpenCodeMillisToIso:
     def test_handles_invalid_timestamp(self):
         assert OpenCode._millis_to_iso(float("inf")) is None
 
+    @pytest.mark.parametrize(
+        "timestamp", [True, "0", float("nan"), -1e300, 1e300, 10**400]
+    )
+    def test_invalid_milliseconds_are_omitted(self, timestamp):
+        assert OpenCode._millis_to_iso(timestamp) is None
+
+    def test_accepts_fractional_milliseconds(self):
+        assert OpenCode._millis_to_iso(0.5) == "1970-01-01T00:00:00.000500+00:00"
+
 
 class TestOpenCodeParseStdout:
     def test_reads_utf8_with_non_utf8_default_encoding(self, temp_dir, monkeypatch):
@@ -249,14 +258,13 @@ class TestOpenCodeParseStdout:
 
         assert agent._parse_stdout() == [event]
 
-    def test_rejects_invalid_utf8(self, temp_dir):
+    def test_replaces_invalid_utf8(self, temp_dir):
         agent = OpenCode(
             logs_dir=temp_dir, model_name="anthropic/claude-sonnet-4-5-20250929"
         )
         (temp_dir / "opencode.txt").write_bytes(b'{"type":"text","text":"\x81"}\n')
 
-        with pytest.raises(UnicodeDecodeError):
-            agent._parse_stdout()
+        assert agent._parse_stdout() == [{"type": "text", "text": "\ufffd"}]
 
     def test_parses_json_lines(self, temp_dir):
         agent = OpenCode(
@@ -290,6 +298,27 @@ class TestOpenCodeParseStdout:
 
         parsed = agent._parse_stdout()
         assert len(parsed) == 1
+
+    def test_keeps_only_json_objects_and_recovers_at_next_line(self, temp_dir):
+        agent = OpenCode(logs_dir=temp_dir)
+        nested = "[" * 10_000 + "]" * 10_000
+        long_integer = "9" * 10_000
+        (temp_dir / "opencode.txt").write_text(
+            f'{{"first":1}}\n42\n[1, 2]\n{nested}\n{long_integer}\n{{"last":2}}\n'
+        )
+
+        assert agent._parse_stdout() == [{"first": 1}, {"last": 2}]
+
+    @pytest.mark.parametrize("contained", [False, True])
+    def test_only_reads_symlinks_to_files_in_logs(self, tmp_path, contained):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        agent = OpenCode(logs_dir=logs)
+        target = (logs if contained else tmp_path) / "source.txt"
+        target.write_text('{"type":"error"}\n')
+        (logs / "opencode.txt").symlink_to(target)
+
+        assert agent._parse_stdout() == ([{"type": "error"}] if contained else [])
 
 
 class TestOpenCodeConvertEvents:
@@ -571,6 +600,115 @@ class TestOpenCodeConvertEvents:
         trajectory = agent._convert_events_to_trajectory(events)
         assert trajectory.session_id == "ses_abc123"
 
+    def test_keeps_valid_content_beside_malformed_parts(self, temp_dir):
+        agent = OpenCode(logs_dir=temp_dir)
+        user = _make_user(42, {"bad": "text"}, timestamp=True)
+        user["parts"].append({"type": "text", "text": "Prompt"})
+        tool = _make_tool_use("s1", "m1", 42, {}, None, call_id=["bad"])
+        tool["part"]["state"] = "bad"
+        events = [
+            user,
+            _make_step_start("s1", "m1", timestamp="bad"),
+            {"type": "text", "part": [1, 2]},
+            _make_text("s1", "m1", ["bad"]),
+            _make_reasoning("s1", "m1", True),
+            _make_text("s1", "m1", "Reply"),
+            _make_reasoning("s1", "m1", "Reason"),
+            tool,
+            {"type": "step_finish", "part": "bad"},
+        ]
+
+        trajectory = agent._convert_events_to_trajectory(events)
+
+        assert trajectory.session_id == "s1"
+        prompt, reply = trajectory.steps
+        assert prompt.message == "Prompt" and prompt.timestamp is None
+        assert reply.message == "Reply" and reply.timestamp is None
+        assert reply.reasoning_content == "Reason"
+        (call,) = reply.tool_calls
+        assert (call.function_name, call.tool_call_id, call.arguments) == ("", "", {})
+        assert reply.observation is None
+        assert reply.metrics is None
+
+    def test_malformed_token_containers_preserve_other_usage(self, temp_dir):
+        agent = OpenCode(logs_dir=temp_dir)
+        first = _make_step_finish("s1", "m1", cost=0.25)
+        first["part"]["tokens"] = ["bad"]
+        second = _make_step_finish("s1", "m2", cost=0.5, input_tok=7, output_tok=3)
+        second["part"]["tokens"]["cache"] = "bad"
+
+        trajectory = agent._convert_events_to_trajectory(
+            [_make_step_start("s1", "m1"), first, _make_step_start("s1", "m2"), second]
+        )
+
+        totals = trajectory.final_metrics
+        assert totals.total_cost_usd == 0.75
+        assert totals.total_prompt_tokens == 7
+        assert totals.total_completion_tokens == 3
+        assert totals.total_cached_tokens is None
+
+    @pytest.mark.parametrize("invalid", [True, -1, 2.0, "3"])
+    def test_invalid_counts_do_not_contribute_to_usage(self, temp_dir, invalid):
+        agent = OpenCode(logs_dir=temp_dir)
+        finish = _make_step_finish("s1", "m1", cache_read=5)
+        tokens = finish["part"]["tokens"]
+        tokens.update(input=invalid, output=invalid, reasoning=invalid)
+        tokens["cache"]["write"] = invalid
+        next_finish = _make_step_finish("s1", "m2", input_tok=7, output_tok=2)
+        next_finish["part"]["tokens"]["cache"]["read"] = invalid
+
+        trajectory = agent._convert_events_to_trajectory(
+            [
+                _make_step_start("s1", "m1"),
+                finish,
+                _make_step_start("s1", "m2"),
+                next_finish,
+            ]
+        )
+
+        metrics = trajectory.steps[0].metrics
+        assert metrics.prompt_tokens == metrics.cached_tokens == 5
+        assert metrics.completion_tokens == 0
+        assert metrics.extra is None
+        assert trajectory.steps[1].metrics.cached_tokens is None
+        totals = trajectory.final_metrics
+        assert totals.total_prompt_tokens == 12
+        assert totals.total_completion_tokens == 2
+        assert totals.total_cached_tokens == 5
+
+    @pytest.mark.parametrize(
+        "invalid", [True, -1, "3", float("nan"), float("inf"), 10**400]
+    )
+    def test_invalid_cost_does_not_hide_valid_usage(self, temp_dir, invalid):
+        agent = OpenCode(logs_dir=temp_dir)
+        trajectory = agent._convert_events_to_trajectory(
+            [
+                _make_step_start("s1", "m1"),
+                _make_step_finish("s1", "m1", cost=invalid),
+                _make_step_start("s1", "m2"),
+                _make_step_finish("s1", "m2", cost=2),
+            ]
+        )
+
+        assert trajectory.steps[0].metrics.cost_usd is None
+        assert trajectory.steps[1].metrics.cost_usd == 2
+        assert trajectory.final_metrics.total_cost_usd == 2
+        assert trajectory.final_metrics.total_completion_tokens == 100
+
+    def test_cost_sum_retains_last_finite_total(self, temp_dir):
+        agent = OpenCode(logs_dir=temp_dir)
+        trajectory = agent._convert_events_to_trajectory(
+            [
+                _make_step_start("s1", "m1"),
+                _make_step_finish("s1", "m1", cost=1e308),
+                _make_step_start("s1", "m2"),
+                _make_step_finish("s1", "m2", cost=1e308),
+            ]
+        )
+
+        assert trajectory.steps[1].metrics.cost_usd == 1e308
+        assert trajectory.final_metrics.total_cost_usd == 1e308
+
 
 class TestOpenCodePopulateContextPostRun:
     def test_populates_context_and_writes_trajectory(self, temp_dir):
@@ -628,6 +766,79 @@ class TestOpenCodePopulateContextPostRun:
         context = AgentContext()
         agent.populate_context_post_run(context)
         assert not (temp_dir / "trajectory.json").exists()
+
+    @pytest.mark.parametrize("events", [None, [_make_step_start("s1", "m1")]])
+    def test_removes_stale_trajectory_without_completed_steps(self, temp_dir, events):
+        agent = OpenCode(logs_dir=temp_dir)
+        path = temp_dir / "trajectory.json"
+        path.write_text("previous run")
+        if events is not None:
+            _write_events(temp_dir, events)
+
+        context = AgentContext()
+        agent.populate_context_post_run(context)
+
+        assert not path.exists()
+        assert context.n_input_tokens is None
+
+    @pytest.mark.parametrize("has_steps", [False, True])
+    def test_unlinks_trajectory_symlink_without_touching_target(
+        self, tmp_path, has_steps
+    ):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        agent = OpenCode(logs_dir=logs)
+        outside = tmp_path / "outside.json"
+        outside.write_text("unchanged")
+        path = logs / "trajectory.json"
+        path.symlink_to(outside)
+        if has_steps:
+            _write_events(
+                logs, [_make_step_start("s1", "m1"), _make_step_finish("s1", "m1")]
+            )
+
+        agent.populate_context_post_run(AgentContext())
+
+        assert outside.read_text() == "unchanged"
+        assert not path.is_symlink()
+        if has_steps:
+            assert json.loads(path.read_text())["session_id"] == "s1"
+        else:
+            assert not path.exists()
+
+    def test_populates_context_when_trajectory_cannot_be_created(self, temp_dir):
+        agent = OpenCode(logs_dir=temp_dir)
+        (temp_dir / "trajectory.json").mkdir()
+        _write_events(
+            temp_dir,
+            [_make_step_start("s1", "m1"), _make_step_finish("s1", "m1", cache_read=4)],
+        )
+        context = AgentContext()
+
+        agent.populate_context_post_run(context)
+
+        assert (temp_dir / "trajectory.json").is_dir()
+        assert context.n_input_tokens == 104
+        assert context.n_output_tokens == 50
+        assert context.n_cache_tokens == 4
+        assert context.cost_usd == 0.01
+
+    def test_does_not_overwrite_a_file_created_after_cleanup(
+        self, temp_dir, monkeypatch
+    ):
+        agent = OpenCode(logs_dir=temp_dir)
+        path = temp_dir / "trajectory.json"
+
+        def read_events():
+            path.write_text("another writer")
+            return [_make_step_start("s1", "m1"), _make_step_finish("s1", "m1")]
+
+        monkeypatch.setattr(agent, "_parse_stdout", read_events)
+        context = AgentContext()
+        agent.populate_context_post_run(context)
+
+        assert path.read_text() == "another writer"
+        assert context.n_input_tokens == 100
 
 
 class TestOpenCodeRunCommands:

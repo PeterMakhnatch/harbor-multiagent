@@ -1,9 +1,12 @@
 import copy
 import json
+import math
+import os
 import shlex
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Annotated, Any, override
 
 from pydantic import AliasChoices, Field
@@ -267,6 +270,24 @@ def build_opencode_provider_config(
 _WEB_TOOLS = ("websearch", "webfetch")
 
 
+def _dict_or_empty(value: object) -> dict[Any, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _nonneg_int(value: object) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _nonneg_finite_float(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    try:
+        number = float(value)
+    except OverflowError:
+        return 0.0
+    return number if math.isfinite(number) and number >= 0 else 0.0
+
+
 class OpenCodeOptions(InstalledAgentOptions):
     reasoning_effort: Annotated[str | None, Cli("--variant")] = Field(
         default=None,
@@ -507,15 +528,17 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
         self._acp_installed = True
 
     @staticmethod
-    def _millis_to_iso(timestamp_ms: int | float | None) -> str | None:
+    def _millis_to_iso(timestamp_ms: object) -> str | None:
         """Convert a millisecond Unix timestamp to ISO 8601 string."""
-        if timestamp_ms is None:
+        if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, (int, float)):
             return None
         try:
+            if not math.isfinite(timestamp_ms):
+                return None
             return datetime.fromtimestamp(
                 timestamp_ms / 1000, tz=timezone.utc
             ).isoformat()
-        except (OSError, ValueError, OverflowError):
+        except (OSError, ValueError, OverflowError, TypeError):
             return None
 
     @staticmethod
@@ -524,29 +547,49 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
         parts = event.get("parts")
         if not isinstance(parts, list):
             return None
-        texts = [
-            part.get("text", "")
-            for part in parts
-            if isinstance(part, dict) and part.get("type") == "text"
-        ]
-        joined = "\n".join(text for text in texts if text)
-        return joined or None
+        return (
+            "\n".join(
+                text
+                for part in parts
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(text := part.get("text"), str)
+                and text
+            )
+            or None
+        )
+
+    def _contained_file(self, path: Path) -> Path | None:
+        try:
+            target = path.resolve(strict=True)
+            if target.is_relative_to(self.logs_dir.resolve()) and target.is_file():
+                return target
+        except (OSError, RuntimeError):
+            pass
+        return None
 
     def _parse_stdout(self) -> list[dict[str, Any]]:
         """Read and parse JSON lines from the opencode stdout file."""
-        output_path = self.logs_dir / self._OUTPUT_FILENAME
-        if not output_path.exists():
+        output_path = self._contained_file(self.logs_dir / self._OUTPUT_FILENAME)
+        if output_path is None:
+            return []
+        try:
+            output = output_path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, UnicodeError):
             return []
 
         events: list[dict[str, Any]] = []
-        for line in output_path.read_text(encoding="utf-8").splitlines():
+        for line in output.splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                # Overlong integers raise ValueError rather than JSONDecodeError.
                 continue
+            if isinstance(event, dict):
+                events.append(event)
         return events
 
     def _error_messages(self) -> list[str]:
@@ -587,7 +630,7 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
         session_id: str | None = None
         for event in events:
             sid = event.get("sessionID")
-            if sid:
+            if isinstance(sid, str) and sid:
                 session_id = sid
                 break
 
@@ -616,15 +659,21 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
                 }
                 continue
 
+            part = event.get("part")
             if etype == "step_finish":
                 if current_turn is not None:
-                    current_turn["finish"] = event.get("part", {})
+                    if isinstance(part, dict):
+                        current_turn["finish"] = part
                     turns.append(current_turn)
                     current_turn = None
                 continue
 
-            if current_turn is not None and etype in ("text", "reasoning", "tool_use"):
-                current_turn["parts"].append(event.get("part", {}))
+            if (
+                current_turn is not None
+                and etype in ("text", "reasoning", "tool_use")
+                and isinstance(part, dict)
+            ):
+                current_turn["parts"].append(part)
 
         steps: list[Step] = []
         step_id = 1
@@ -644,22 +693,26 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
                 ptype = part.get("type")
 
                 if ptype == "text":
-                    text = part.get("text", "")
-                    if text:
+                    text = part.get("text")
+                    if isinstance(text, str) and text:
                         text_parts.append(text)
 
                 elif ptype == "reasoning":
-                    reasoning = part.get("text", "")
-                    if reasoning:
+                    reasoning = part.get("text")
+                    if isinstance(reasoning, str) and reasoning:
                         reasoning_parts.append(reasoning)
 
                 elif ptype == "tool":
-                    state = part.get("state", {})
+                    state = _dict_or_empty(part.get("state"))
                     tool_name = part.get("tool", "")
+                    if not isinstance(tool_name, str):
+                        tool_name = ""
                     tool_input = state.get("input", {})
                     tool_output = state.get("output")
                     tool_error = state.get("error")
                     call_id = part.get("callID", part.get("id", ""))
+                    if not isinstance(call_id, str):
+                        call_id = ""
 
                     if not isinstance(tool_input, dict):
                         tool_input = {"value": tool_input} if tool_input else {}
@@ -688,17 +741,18 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
                         )
 
             # Extract metrics from step_finish
-            finish = turn.get("finish", {})
-            tokens = finish.get("tokens", {})
-            cost = finish.get("cost", 0) or 0
-            input_tok = tokens.get("input", 0) or 0
-            output_tok = tokens.get("output", 0) or 0
-            reasoning_tok = tokens.get("reasoning", 0) or 0
-            cache = tokens.get("cache", {})
-            cache_read = cache.get("read", 0) or 0
-            cache_write = cache.get("write", 0) or 0
+            finish = _dict_or_empty(turn.get("finish"))
+            tokens = _dict_or_empty(finish.get("tokens"))
+            cache = _dict_or_empty(tokens.get("cache"))
+            cost = _nonneg_finite_float(finish.get("cost"))
+            input_tok = _nonneg_int(tokens.get("input"))
+            output_tok = _nonneg_int(tokens.get("output"))
+            reasoning_tok = _nonneg_int(tokens.get("reasoning"))
+            cache_read = _nonneg_int(cache.get("read"))
+            cache_write = _nonneg_int(cache.get("write"))
 
-            total_cost += cost
+            if math.isfinite(next_cost := total_cost + cost):
+                total_cost = next_cost
             total_input_tokens += input_tok + cache_read
             total_output_tokens += output_tok
             total_cache_read += cache_read
@@ -792,6 +846,15 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Parse opencode stdout and convert to ATIF trajectory."""
+        trajectory_path = self.logs_dir / "trajectory.json"
+        try:
+            if trajectory_path.is_symlink() or trajectory_path.is_file():
+                trajectory_path.unlink()
+        except OSError as exc:
+            self.logger.debug(
+                "Failed to remove stale trajectory %s: %s", trajectory_path, exc
+            )
+
         events = self._parse_stdout()
         if not events:
             return
@@ -805,11 +868,11 @@ class OpenCode(BaseInstalledAgent, ACPAgentMixin):
         if not trajectory:
             return
 
-        trajectory_path = self.logs_dir / "trajectory.json"
         try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(trajectory_path, flags, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(format_trajectory_json(trajectory.to_json_dict()))
             self.logger.debug(f"Wrote opencode trajectory to {trajectory_path}")
         except OSError as exc:
             self.logger.debug(
