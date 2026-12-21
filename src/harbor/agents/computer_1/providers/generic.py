@@ -9,10 +9,14 @@ multimodal ``image_url`` parts.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import math
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, override
+from urllib.parse import urlsplit
 
+from harbor.agents.agent_auth_resolution import require_api_key_for_default_endpoint
 from harbor.agents.computer_1.providers.base import (
     ChatCompletionsProvider,
     Message,
@@ -45,6 +49,41 @@ _BASH_RULE = (
     "\n  Output is truncated to ~8 KB stdout / 4 KB stderr per call. Optional"
     '\n  "timeout_sec" caps a single call; default is 30 seconds.'
 )
+
+
+_MODEL_NAME = re.compile(r"\w[\w.@:+-]*(?:/[\w.@:+-]+)*", re.ASCII)
+_AUTHORITY = r"(?:[\w-]+(?:\.[\w-]+)*\.?|\[[\da-f:.]+\])(?::\d+)?"
+_BASE_URL = re.compile(rf"https?://{_AUTHORITY}(?:/[^\s\\?#]*)?", re.ASCII | re.I)
+
+
+def validate_provider_config(*, model_name: str, **options: Any) -> None:
+    """Validate connection and request options shared by the two HTTP dialects."""
+    if not isinstance(model_name, str) or not _MODEL_NAME.fullmatch(model_name):
+        raise ValueError("Invalid model_name")
+    for base_url in (options.get("api_base"), options.get("base_url")):
+        if base_url is None:
+            continue
+        if not isinstance(base_url, str) or not _BASE_URL.fullmatch(base_url):
+            raise ValueError("Invalid base_url")
+        try:
+            if not base_url.isprintable() or urlsplit(base_url).port == 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError("Invalid base_url") from None
+    api_key = options.get("api_key")
+    if api_key is not None and (
+        not isinstance(api_key, str) or not re.fullmatch(r"[!-~]+", api_key)
+    ):
+        raise ValueError("Invalid api_key")
+    for name, value in options.items():
+        if name in ("timeout", "request_timeout"):
+            types, limit, field = (int, float), 3600, "timeout"
+        elif name in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+            types, limit, field = (int,), 10_000_000, "max_tokens"
+        else:
+            continue
+        if value is not None and (type(value) not in types or not 0 < value <= limit):
+            raise ValueError(f"Invalid {field}")
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +181,7 @@ def _coerce_int(value: Any) -> int | None:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return int(value)
+        return int(value) if math.isfinite(value) else None
     if isinstance(value, str):
         try:
             return int(value)
@@ -154,13 +193,12 @@ def _coerce_int(value: Any) -> int | None:
 def _coerce_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
+    if isinstance(value, (int, float, str)):
         try:
-            return float(value)
-        except ValueError:
+            number = float(value)
+        except (ValueError, OverflowError):
             return None
+        return number if math.isfinite(number) else None
     return None
 
 
@@ -187,7 +225,7 @@ def _parse_action_dict(
     if not isinstance(action_type, str) or not action_type:
         return None, "Action 'type' is missing or not a string"
     if action_type not in _ALLOWED_ACTION_TYPES:
-        warnings.append(f"Unknown action type: {action_type!r}")
+        return None, "Unknown action type"
 
     keys = action_data.get("keys")
     if keys is not None and (
@@ -207,6 +245,11 @@ def _parse_action_dict(
             "Action 'zoom_region' must be a 4-element list of integers; ignoring"
         )
 
+    for field in ("text", "url", "button", "result", "command"):
+        value = action_data.get(field)
+        if value is not None and not isinstance(value, str):
+            return None, f"Action '{field}' must be a string"
+
     return (
         ComputerAction(
             type=action_type,
@@ -215,7 +258,7 @@ def _parse_action_dict(
             end_x=_coerce_int(action_data.get("end_x")),
             end_y=_coerce_int(action_data.get("end_y")),
             text=action_data.get("text"),
-            keys=list(keys) if keys else None,  # ty: ignore[invalid-argument-type]
+            keys=keys or None,
             url=action_data.get("url"),
             scroll_x=_coerce_int(action_data.get("scroll_x")),
             scroll_y=_coerce_int(action_data.get("scroll_y")),
@@ -231,8 +274,10 @@ def _parse_action_dict(
     )
 
 
-def parse_computer_1_response(response: str) -> ParsedAction:
+def parse_computer_1_response(response: object) -> ParsedAction:
     """Parse the strict-JSON response the generic computer-1 path expects."""
+    if not isinstance(response, str):
+        return ParsedAction(None, False, "Response must be text", "", "", "")
     warnings: list[str] = []
     json_str, extra_warnings = _extract_json_object(response)
     warnings.extend(extra_warnings)
@@ -248,13 +293,10 @@ def parse_computer_1_response(response: str) -> ParsedAction:
 
     try:
         data = json.loads(json_str)
-    except json.JSONDecodeError as exc:
-        msg = f"Invalid JSON: {exc}"
-        if len(json_str) < 200:
-            msg += f" | Content: {json_str!r}"
-        else:
-            msg += f" | Content preview: {json_str[:100]!r}..."
-        return ParsedAction(None, False, msg, _format_warnings(warnings), "", "")
+    except (ValueError, RecursionError):
+        return ParsedAction(
+            None, False, "Invalid JSON", _format_warnings(warnings), "", ""
+        )
 
     if not isinstance(data, dict):
         return ParsedAction(
@@ -333,6 +375,24 @@ class GenericJsonProvider(ChatCompletionsProvider):
     @classmethod
     @override
     def from_agent(cls, agent: "Any") -> "GenericJsonProvider":
+        connection = agent.model_connection
+        constructor_kwargs = {
+            **(agent.options.llm_kwargs or {}),
+            "api_base": connection.execution_base_url,
+            "model": agent._model_name,
+        }
+        if connection.api_key is not None:
+            constructor_kwargs["api_key"] = connection.api_key
+        call_kwargs = {**constructor_kwargs, **(agent.options.llm_call_kwargs or {})}
+        for options in (constructor_kwargs, call_kwargs):
+            endpoint = options.get("api_base") or options.get("base_url")
+            if endpoint and options.get("api_key") == "":
+                options["api_key"] = None  # Custom endpoints can be keyless.
+            validate_provider_config(model_name=options.pop("model"), **options)
+        if not endpoint or endpoint == connection.execution_base_url:
+            require_api_key_for_default_endpoint(
+                replace(connection, api_key=call_kwargs.get("api_key")), "computer-1"
+            )
         return cls(
             model_name=agent._model_name,
             desktop_width=agent._desktop_geometry.desktop_width,
@@ -386,7 +446,7 @@ class GenericJsonProvider(ChatCompletionsProvider):
 
     @override
     def parse(self, llm_response: LLMResponse) -> ModelStep:
-        parsed = parse_computer_1_response(llm_response.content)
+        parsed = parse_computer_1_response(getattr(llm_response, "content", None))
         feedback = ""
         if parsed.error:
             feedback = f"ERROR: {parsed.error}"
