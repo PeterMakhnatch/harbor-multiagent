@@ -1,7 +1,9 @@
+import math
+import unicodedata
 from collections.abc import Iterable
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import AfterValidator, BaseModel, Field, create_model
 
 from harbor.cli.quality_checker.models import (
     QualityCheckModel,
@@ -9,6 +11,31 @@ from harbor.cli.quality_checker.models import (
     Rubric,
     load_rubric,
 )
+
+
+def _validate_identifier(value: str) -> str:
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise ValueError("Identifiers must not contain control characters")
+    return value
+
+
+def _validate_prose(value: str) -> str:
+    if any(
+        unicodedata.category(char) == "Cc" and char not in "\t\n\r" for char in value
+    ):
+        raise ValueError("Text must not contain unsafe control characters")
+    return value
+
+
+def _validate_check(value: QualityCheckModel) -> QualityCheckModel:
+    _validate_prose(value.explanation)
+    return value
+
+
+_Identifier = Annotated[str, AfterValidator(_validate_identifier)]
+_Prose = Annotated[str, AfterValidator(_validate_prose)]
+_Check = Annotated[QualityCheckModel, AfterValidator(_validate_check)]
+_Cost = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
 class AnalyzeResult(BaseModel):
@@ -19,10 +46,10 @@ class AnalyzeResult(BaseModel):
     Custom rubrics can add or replace criteria.
     """
 
-    trial_name: str
-    summary: str
-    checks: dict[str, QualityCheckModel]
-    estimated_cost_usd: float | None = None
+    trial_name: _Identifier
+    summary: _Prose
+    checks: dict[_Identifier, _Check]
+    estimated_cost_usd: _Cost | None = None
 
     def get_check_outcome(self, name: str) -> str:
         """Get the outcome string for a check, handling enum values."""
@@ -51,17 +78,19 @@ class JobAnalyzeResult(BaseModel):
     Contains per-trial results and an aggregate job-level summary.
     """
 
-    job_summary: str
+    job_summary: _Prose
     trials: list[AnalyzeResult]
-    estimated_total_cost_usd: float | None = None
+    estimated_total_cost_usd: _Cost | None = None
 
 
 def sum_estimated_cost_usd(values: Iterable[float | None]) -> float | None:
-    """Sum non-null Claude Code cost estimates; return None when none recorded."""
-    costs = [value for value in values if value is not None]
-    if not costs:
+    """Sum recorded estimates; return None if absent or not representable."""
+    costs = (value for value in values if value is not None)
+    first = next(costs, None)
+    if first is None:
         return None
-    return sum(costs)
+    total = sum(costs, first)
+    return total if math.isfinite(total) else None
 
 
 def job_estimated_analyze_cost_usd(job_result: JobAnalyzeResult) -> float | None:
@@ -78,21 +107,23 @@ def build_criteria_guidance(rubric: Rubric) -> str:
     return "\n".join(f"- {c.name}: {c.guidance}" for c in rubric.criteria)
 
 
+def _check_response_fields(rubric: Rubric) -> dict[str, Any]:
+    return {_validate_identifier(c.name): (_Check, ...) for c in rubric.criteria}
+
+
 def build_check_response_model(rubric: Rubric) -> type[BaseModel]:
     """Build a Pydantic model for check structured output from rubric criteria."""
-    fields: dict[str, Any] = {c.name: (QualityCheckModel, ...) for c in rubric.criteria}
-    return create_model("QualityCheckResponse", **fields)
+    return create_model(
+        "QualityCheckResponse", __base__=BaseModel, **_check_response_fields(rubric)
+    )
 
 
 def build_analyze_response_model(rubric: Rubric) -> type[BaseModel]:
     """Build a Pydantic model for analyze output (summary + per-criterion checks)."""
-    checks_fields: dict[str, Any] = {
-        c.name: (QualityCheckModel, ...) for c in rubric.criteria
-    }
-    checks_model = create_model("AnalyzeResultChecks", **checks_fields)
+    checks_model = create_model("AnalyzeResultChecks", **_check_response_fields(rubric))
     return create_model(
         "AnalyzeResultResponse",
-        summary=(str, ...),
+        summary=(_Prose, ...),
         checks=(checks_model, ...),
     )
 
@@ -100,11 +131,11 @@ def build_analyze_response_model(rubric: Rubric) -> type[BaseModel]:
 class AnalyzeReportResult(BaseModel):
     """One trial's analysis within a report (or an error if it failed)."""
 
-    trial_name: str | None = None
-    summary: str | None = None
-    checks: dict[str, QualityCheckModel] = Field(default_factory=dict)
-    cost_usd: float | None = None
-    error: str | None = None
+    trial_name: _Identifier | None = None
+    summary: _Prose | None = None
+    checks: dict[_Identifier, _Check] = Field(default_factory=dict)
+    cost_usd: _Cost | None = None
+    error: _Prose | None = None
 
 
 class AnalyzeReport(BaseModel):
@@ -114,8 +145,7 @@ class AnalyzeReport(BaseModel):
 
     @property
     def total_cost_usd(self) -> float | None:
-        costs = [r.cost_usd for r in self.results if r.cost_usd is not None]
-        return sum(costs) if costs else None
+        return sum_estimated_cost_usd(r.cost_usd for r in self.results)
 
 
 __all__ = [

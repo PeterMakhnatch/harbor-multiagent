@@ -1,9 +1,13 @@
+import math
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from harbor.cli.utils import run_async
 from harbor.models.environment_type import EnvironmentType
@@ -16,21 +20,78 @@ _OUTCOME_STYLES = {
     "not_applicable": "grey50",
 }
 
+_MAX_EVALUATOR_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _validate_evaluator_file(path: Path | None, option: str) -> None:
+    if path is None:
+        return
+    try:
+        info = path.stat()
+        readable = os.access(path, os.R_OK)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"Cannot access {option} file {path}: {e}") from e
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{option} requires a regular file: {path}")
+    if info.st_size > _MAX_EVALUATOR_FILE_BYTES:
+        raise ValueError(f"{option} file exceeds 4 MiB: {path}")
+    if not readable:
+        raise ValueError(f"Cannot read {option} file {path}")
+
+
+def _valid_identifier(value: str) -> bool:
+    return (
+        bool(value)
+        and value.isprintable()
+        and not any(char.isspace() for char in value)
+    )
+
+
+def _validate_options(
+    *,
+    rubric: Path | None,
+    prompt: Path | None,
+    agent: str,
+    model: str,
+    agent_env: list[str] | None,
+    n_concurrent: int,
+    n_attempts: int,
+    limit: tuple[str, int | None],
+) -> None:
+    for option, value in (("--agent", agent), ("--model", model)):
+        if not _valid_identifier(value):
+            raise ValueError(f"{option} requires a printable value without whitespace")
+    for item in agent_env or []:
+        key, separator, value = item.partition("=")
+        if not separator or not _valid_identifier(key) or "\x00" in value:
+            raise ValueError(
+                "--agent-env requires KEY=VALUE with a printable, nonempty key "
+                "without whitespace and a value without NUL"
+            )
+    for option, value, maximum in (
+        ("--n-concurrent", n_concurrent, 1024),
+        ("--n-attempts", n_attempts, 1024),
+        (limit[0], limit[1], 100_000),
+    ):
+        if value is not None and not 1 <= value <= maximum:
+            raise ValueError(f"{option} must be between 1 and {maximum}")
+    _validate_evaluator_file(rubric, "--rubric")
+    _validate_evaluator_file(prompt, "--prompt")
+
 
 def _outcome_str(check) -> tuple[str, str]:
     """Extract (outcome, explanation) strings from a check, handling enums and dicts."""
     if isinstance(check, dict):
         return str(check.get("outcome", "")), str(check.get("explanation", ""))
     outcome = check.outcome
-    outcome_s = outcome.value if hasattr(outcome, "value") else str(outcome)
-    return outcome_s, str(check.explanation)
+    return str(getattr(outcome, "value", outcome)), str(check.explanation)
 
 
 def _render_checks_table(
     title: str, checks: dict[str, Any], summary: str | None = None
 ):
     """Render a Rich table for rubric check results."""
-    table = Table(title=title, show_lines=True)
+    table = Table(title=Text(title), show_lines=True)
     table.add_column("Check")
     table.add_column("Outcome")
     table.add_column("Explanation")
@@ -38,47 +99,68 @@ def _render_checks_table(
     for name, check in checks.items():
         outcome, explanation = _outcome_str(check)
         table.add_row(
-            name.replace("_", " ").title(),
-            outcome,
-            explanation,
+            Text(name.replace("_", " ").title()),
+            Text(outcome),
+            Text(explanation),
             style=_OUTCOME_STYLES.get(outcome, "white"),
         )
 
     if summary:
-        console.print(f"\n[bold]Summary:[/bold] {summary}\n")
+        console.print(Text.assemble("\n", ("Summary:", "bold"), f" {summary}\n"))
     console.print(table)
 
 
-def _render_check_summary(report) -> None:
-    """Render a one-row-per-task summary table for a multi-task check."""
-    table = Table(title="Task Quality Checks", show_lines=True)
-    for col in ("Task", "Pass", "Fail", "N/A", "Cost ($)"):
+def _format_cost(cost: float | None) -> str | None:
+    if cost is None or not math.isfinite(cost) or cost < 0:
+        return None
+    return f"{cost:.4f}"
+
+
+def _print_cost(label: str, cost: float | None) -> None:
+    formatted = _format_cost(cost)
+    if formatted is not None:
+        console.print(Text(f"{label}: ${formatted}", style="dim"))
+
+
+def _print_result_error(
+    name: str | None, error: str, *, first_line: bool = False
+) -> None:
+    if first_line:
+        error = next(iter(error.splitlines()), "")
+    if not error.strip():
+        error = "Unknown error"
+    console.print(Text(f"❌ {name or '?'}: {error}", style="red"))
+
+
+def _render_summary(report, title: str, kind: str) -> None:
+    table = Table(title=Text(title), show_lines=True)
+    for col in (kind, "Pass", "Fail", "N/A", "Cost ($)"):
         table.add_column(col)
 
+    name_attr = f"{kind.lower()}_name"
     for r in report.results:
-        if r.error:
-            table.add_row(r.task_name or "?", "-", "-", "-", "-", style="red")
+        name = Text(getattr(r, name_attr) or "?")
+        if r.error is not None:
+            table.add_row(name, "-", "-", "-", "-", style="red")
             continue
         counts = {"pass": 0, "fail": 0, "not_applicable": 0}
         for check in r.checks.values():
             outcome, _ = _outcome_str(check)
             counts[outcome] = counts.get(outcome, 0) + 1
         table.add_row(
-            r.task_name or "?",
+            name,
             str(counts["pass"]),
             str(counts["fail"]),
             str(counts["not_applicable"]),
-            f"{r.cost_usd:.4f}" if r.cost_usd is not None else "-",
+            _format_cost(r.cost_usd) or "-",
             style="red" if counts["fail"] else "white",
         )
 
     console.print(table)
     for r in report.results:
-        if r.error:
-            console.print(f"[red]❌ {r.task_name}: {r.error.splitlines()[0]}[/red]")
-    total = report.total_cost_usd
-    if total is not None:
-        console.print(f"[dim]Total agent cost: ${total:.4f}[/dim]")
+        if r.error is not None:
+            _print_result_error(getattr(r, name_attr), r.error, first_line=True)
+    _print_cost("Total agent cost", report.total_cost_usd)
 
 
 def check_command(
@@ -89,12 +171,14 @@ def check_command(
         None,
         "-r",
         "--rubric",
+        readable=False,
         help="Rubric file (TOML/YAML/JSON). Uses built-in default if not specified.",
     ),
     prompt: Path | None = typer.Option(
         None,
         "-p",
         "--prompt",
+        readable=False,
         help="Prompt file for the evaluator agent. Uses built-in default if not specified.",
     ),
     agent: str = typer.Option("claude-code", "-a", "--agent", help="Agent to use"),
@@ -157,6 +241,16 @@ def check_command(
     console.print("\n[blue]🔎 Checking task quality...[/blue]")
 
     try:
+        _validate_options(
+            rubric=rubric,
+            prompt=prompt,
+            agent=agent,
+            model=model,
+            agent_env=agent_env,
+            n_concurrent=n_concurrent,
+            n_attempts=n_attempts,
+            limit=("--n-tasks", n_tasks),
+        )
         report, job_dir = run_async(
             run_checks(
                 path=path,
@@ -179,64 +273,33 @@ def check_command(
                 quiet=quiet,
             )
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as e:
-        console.print(f"[red]❌ {e}[/red]")
+    except (OSError, ValueError, RuntimeError) as e:
+        console.print(Text(f"❌ {e}", style="red"))
         raise typer.Exit(1)
 
     if len(report.results) == 1:
         result = report.results[0]
-        if result.error:
-            console.print(f"[red]❌ {result.task_name}: {result.error}[/red]")
+        if result.error is not None:
+            _print_result_error(result.task_name, result.error)
         else:
             _render_checks_table(
                 f"Task Quality Checks: {result.task_name}", result.checks
             )
-            if result.cost_usd is not None:
-                console.print(f"[dim]Agent cost: ${result.cost_usd:.4f}[/dim]")
+            _print_cost("Agent cost", result.cost_usd)
     else:
-        _render_check_summary(report)
+        _render_summary(report, "Task Quality Checks", "Task")
 
-    console.print(f"\n[bold]Report:[/bold] {job_dir / 'check_report.json'}")
-    console.print(f"Inspect results by running `harbor view {job_dir.parent}`")
+    console.print(
+        Text.assemble("\n", ("Report:", "bold"), f" {job_dir / 'check_report.json'}")
+    )
+    console.print(Text(f"Inspect results by running `harbor view {job_dir.parent}`"))
     console.print(
         "[dim]In the viewer, open a trial's Artifacts tab to read its "
         "check-result.json, and use ← / → to switch between tasks.[/dim]"
     )
 
-    if any(r.error for r in report.results):
+    if any(r.error is not None for r in report.results):
         raise typer.Exit(1)
-
-
-def _render_analyze_summary(report) -> None:
-    """Render a one-row-per-trial summary table for a multi-trial analysis."""
-    table = Table(title="Trial Analyses", show_lines=True)
-    for col in ("Trial", "Pass", "Fail", "N/A", "Cost ($)"):
-        table.add_column(col)
-
-    for r in report.results:
-        if r.error:
-            table.add_row(r.trial_name or "?", "-", "-", "-", "-", style="red")
-            continue
-        counts = {"pass": 0, "fail": 0, "not_applicable": 0}
-        for check in r.checks.values():
-            outcome, _ = _outcome_str(check)
-            counts[outcome] = counts.get(outcome, 0) + 1
-        table.add_row(
-            r.trial_name or "?",
-            str(counts["pass"]),
-            str(counts["fail"]),
-            str(counts["not_applicable"]),
-            f"{r.cost_usd:.4f}" if r.cost_usd is not None else "-",
-            style="red" if counts["fail"] else "white",
-        )
-
-    console.print(table)
-    for r in report.results:
-        if r.error:
-            console.print(f"[red]❌ {r.trial_name}: {r.error.splitlines()[0]}[/red]")
-    total = report.total_cost_usd
-    if total is not None:
-        console.print(f"[dim]Total agent cost: ${total:.4f}[/dim]")
 
 
 def analyze_command(
@@ -247,12 +310,14 @@ def analyze_command(
         None,
         "-r",
         "--rubric",
+        readable=False,
         help="Rubric file (TOML/YAML/JSON). Uses built-in default (reward_hacking, task_specification) if not specified.",
     ),
     prompt: Path | None = typer.Option(
         None,
         "-p",
         "--prompt",
+        readable=False,
         help="Prompt file for the evaluator agent. Uses built-in default if not specified.",
     ),
     agent: str = typer.Option("claude-code", "-a", "--agent", help="Agent to use"),
@@ -316,6 +381,16 @@ def analyze_command(
     console.print("\n[blue]🔍 Analyzing trial(s)...[/blue]")
 
     try:
+        _validate_options(
+            rubric=rubric,
+            prompt=prompt,
+            agent=agent,
+            model=model,
+            agent_env=agent_env,
+            n_concurrent=n_concurrent,
+            n_attempts=n_attempts,
+            limit=("--n-trials", n_trials),
+        )
         report, job_dir = run_async(
             run_analyze(
                 path=path,
@@ -337,32 +412,36 @@ def analyze_command(
                 quiet=quiet,
             )
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as e:
-        console.print(f"[red]❌ {e}[/red]")
+    except (OSError, ValueError, RuntimeError) as e:
+        console.print(Text(f"❌ {e}", style="red"))
         raise typer.Exit(1)
 
     if len(report.results) == 1:
         result = report.results[0]
-        if result.error:
-            console.print(f"[red]❌ {result.trial_name}: {result.error}[/red]")
+        if result.error is not None:
+            _print_result_error(result.trial_name, result.error)
         else:
             _render_checks_table(
                 f"Trial: {result.trial_name}", result.checks, summary=result.summary
             )
-            if result.cost_usd is not None:
-                console.print(f"[dim]Agent cost: ${result.cost_usd:.4f}[/dim]")
+            _print_cost("Agent cost", result.cost_usd)
     else:
-        _render_analyze_summary(report)
+        _render_summary(report, "Trial Analyses", "Trial")
 
-    console.print(f"\n[bold]Report:[/bold] {job_dir / 'analysis.json'}")
     console.print(
-        f"[dim]Inspect with `harbor view {job_dir.parent}` — two ways to read "
-        "the analysis:[/dim]"
+        Text.assemble("\n", ("Report:", "bold"), f" {job_dir / 'analysis.json'}")
+    )
+    console.print(
+        Text(
+            f"Inspect with `harbor view {job_dir.parent}` — two ways to read "
+            "the analysis:",
+            style="dim",
+        )
     )
     console.print("[dim]  1. Open the analyzed job → a trial's Analysis tab.[/dim]")
     console.print(
         "[dim]  2. Open this job → a trial's Artifacts tab (analysis.json).[/dim]"
     )
 
-    if any(r.error for r in report.results):
+    if any(r.error is not None for r in report.results):
         raise typer.Exit(1)
