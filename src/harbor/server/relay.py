@@ -20,6 +20,7 @@ from starlette.types import Receive, Scope, Send
 from harbor.server.telemetry import ServerTelemetry, record_error
 
 PREFIX = "/inference"
+MAX_BUFFERED_CHUNKS = 256
 SessionKey = tuple[str, str]  # owner_id, session_id
 Headers = list[tuple[str, str]]
 _API_KEY_HEADERS = {"x-api-key", "api-key", "x-goog-api-key"}
@@ -42,6 +43,10 @@ _HOP_HEADERS = {
 }
 
 
+def _has_invalid_url_chars(value: str) -> bool:
+    return any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in value)
+
+
 @dataclass(frozen=True)
 class RelayLimits:
     connection_wait: float = 30
@@ -56,7 +61,7 @@ class RelayLimits:
 
     def __post_init__(self) -> None:
         for value in vars(self).values():
-            if not math.isfinite(value) or value <= 0:
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError("Relay limits must be positive.")
 
 
@@ -152,7 +157,7 @@ class Pending:
     connected: asyncio.Future[Connection | RelayError]
     start: asyncio.Future[ResponseStart | RelayError]
     chunks: asyncio.Queue[bytes | RelayError | None] = field(
-        default_factory=lambda: asyncio.Queue(256)
+        default_factory=lambda: asyncio.Queue(MAX_BUFFERED_CHUNKS + 1)
     )
     connection: Connection | None = None
     sent: bool = False
@@ -164,17 +169,25 @@ class Pending:
 
 class Relay:
     def __init__(self, base_url: str, *, limits: RelayLimits | None = None):
-        url = urlsplit(base_url)
-        if (
-            url.scheme not in {"http", "https"}
-            or not url.hostname
-            or url.username
-            or url.password
-            or url.query
-            or url.fragment
-            or url.path.rstrip("/") != PREFIX
-        ):
-            raise ValueError(f"Relay URL must be an HTTP(S) URL ending in {PREFIX}.")
+        try:
+            if _has_invalid_url_chars(base_url):
+                raise ValueError
+            url = urlsplit(base_url)
+            _ = url.port
+            if (
+                url.scheme not in {"http", "https"}
+                or not url.hostname
+                or url.username
+                or url.password
+                or url.query
+                or url.fragment
+                or url.path.rstrip("/") != PREFIX
+            ):
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError(
+                f"Relay URL must be an HTTP(S) URL ending in {PREFIX}."
+            ) from exc
         self.base_url = base_url.rstrip("/")
         self.limits = limits or RelayLimits()
         self.tokens: dict[str, Binding] = {}
@@ -187,8 +200,14 @@ class Relay:
     def register(
         self, owner_id: str, job_id: str, rollout_id: str, session_id: str
     ) -> str:
-        if not session_id:
-            raise ValueError("A relay session ID is required.")
+        for name, value in (
+            ("owner", owner_id),
+            ("job", job_id),
+            ("rollout", rollout_id),
+            ("session", session_id),
+        ):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"A relay {name} ID is required.")
         token = secrets.token_urlsafe(32)
         self.tokens[hashlib.sha256(token.encode()).hexdigest()] = Binding(
             owner_id, job_id, rollout_id, session_id
@@ -225,7 +244,10 @@ class Relay:
                 tokens.append(value.strip())
         if not tokens or len(set(tokens)) != 1:
             raise RelayError("unauthorized", "A single rollout token is required.", 401)
-        binding = self.tokens.get(hashlib.sha256(tokens[0].encode()).hexdigest())
+        token = tokens[0]
+        if not token:
+            raise RelayError("unauthorized", "A rollout token is required.", 401)
+        binding = self.tokens.get(hashlib.sha256(token.encode()).hexdigest())
         if binding is None:
             raise RelayError("unauthorized", "Invalid or expired rollout token.", 401)
         return binding
@@ -295,16 +317,30 @@ class Relay:
                 raise RelayError(
                     "overloaded", "Too many pending inference requests.", 429
                 )
-            raw_path = request.scope.get("raw_path", request.url.path.encode()).decode(
-                "ascii"
-            )
-            target = raw_path.removeprefix(PREFIX)
-            if not target.startswith("/") or target.startswith("//"):
+            try:
+                raw_path = request.scope.get("raw_path")
+                path = (
+                    request.scope["path"]
+                    if raw_path is None
+                    else raw_path.decode("ascii")
+                )
+                query = request.scope["query_string"].decode("ascii")
+            except UnicodeDecodeError:
+                raise RelayError(
+                    "invalid_target", "Expected a relative inference path.", 400
+                ) from None
+            target = path.removeprefix(PREFIX)
+            if query:
+                target += "?" + query
+            if (
+                not path.isascii()
+                or not path.startswith(PREFIX + "/")
+                or target.startswith("//")
+                or _has_invalid_url_chars(target)
+            ):
                 raise RelayError(
                     "invalid_target", "Expected a relative inference path.", 400
                 )
-            if query := request.scope["query_string"]:
-                target += "?" + query.decode("ascii")
             loop = asyncio.get_running_loop()
             pending = Pending(
                 binding,
@@ -455,16 +491,24 @@ class Relay:
                         "invalid_sequence", "Expected response_start first."
                     )
                 elif isinstance(message, ResponseChunk):
-                    data = base64.b64decode(message.body_b64, validate=True)
-                    if not data:
+                    encoded = message.body_b64
+                    if not encoded:
                         continue
-                    if (
-                        pending.buffered + len(data) > self.limits.buffer_bytes
-                        or self.buffered + len(data) > self.limits.total_buffer_bytes
-                    ):
+                    if pending.chunks.qsize() >= MAX_BUFFERED_CHUNKS:
+                        raise asyncio.QueueFull
+                    remaining = min(
+                        self.limits.buffer_bytes - pending.buffered,
+                        self.limits.total_buffer_bytes - self.buffered,
+                    )
+                    padding = (
+                        2 if encoded.endswith("==") else int(encoded.endswith("="))
+                    )
+                    # Each non-padding base64 character contributes six bits.
+                    if (len(encoded) - padding) * 3 // 4 > remaining:
                         raise RelayError(
                             "buffer_limit", "Response buffering limit exceeded."
                         )
+                    data = base64.b64decode(encoded, validate=True)
                     pending.buffered += len(data)
                     self.buffered += len(data)
                     pending.chunks.put_nowait(data)
