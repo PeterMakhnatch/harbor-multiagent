@@ -39,6 +39,7 @@ _POLICY_GROUPS: Final[dict[ErrorPolicy, tuple[str, ...]]] = {
         "EnvironmentStartTimeoutError",
         "SandboxBuildFailedError",
         "AgentSetupTimeoutError",
+        "SeatPhaseCancelledError",
         "HealthcheckError",
         "SandboxLikelyOutOfMemoryError",
         "MemoryLimitExceededError",

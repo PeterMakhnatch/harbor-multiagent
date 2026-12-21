@@ -1137,6 +1137,148 @@ async def test_a_failed_log_download_warns_and_continues(
     assert _verified(trial)
 
 
+@pytest.mark.parametrize("phase", ["setup", "collection"])
+async def test_cancelled_seat_phase_cannot_produce_a_valid_reward(
+    tmp_path: Path, phase: str
+):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya"),
+            _participant("raj"),
+            _participant("lee"),
+        )
+    )
+    raj = trial.seats[1]
+    cancelled = AsyncMock(side_effect=asyncio.CancelledError("worker stopped"))
+    if phase == "setup":
+        raj.agent.setup = cancelled
+    else:
+        raj.environment.download_dir = cancelled
+
+    result = await trial.run()
+
+    assert not _verified(trial)
+    assert not result.reward_valid
+    assert result.exception_info is not None
+    assert result.exception_info.exception_type == "SeatPhaseCancelledError"
+    assert result.exception_info.policy.should_retry
+    assert not result.exception_info.policy.should_grade
+    assert not result.exception_info.policy.has_valid_reward
+    assert "raj" in result.exception_info.exception_message
+    assert phase in result.exception_info.exception_message
+    assert _seat_results(result)["raj"].exception_info is not None
+    assert _seat_results(result)["maya"].exception_info is None
+    if phase == "setup":
+        assert not any(event[0] == "run" for event in EVENTS)
+    else:
+        assert not trial._are_agent_logs_downloaded
+    assert ("stop",) in EVENTS
+
+
+@pytest.mark.parametrize("teardown_fails", [False, True])
+async def test_self_cancelled_setup_stops_a_blocked_partner(
+    tmp_path: Path, teardown_fails: bool
+):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path, agents={"maya": "", "raj": ""}),
+            _participant("maya"),
+            _participant("raj"),
+        )
+    )
+    blocked = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def wait_for_peer(**kwargs):
+        blocked.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as exc:
+            if teardown_fails:
+                raise RuntimeError("teardown failed") from exc
+            raise
+        finally:
+            stopped.set()
+
+    async def stop_setup(**kwargs):
+        await blocked.wait()
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        await asyncio.sleep(0)
+
+    trial.seats[0].agent.setup = AsyncMock(side_effect=wait_for_peer)
+    trial.seats[1].agent.setup = AsyncMock(side_effect=stop_setup)
+    result = await asyncio.wait_for(trial.run(), timeout=5)
+
+    assert stopped.is_set()
+    assert result.exception_info is not None
+    assert result.exception_info.exception_type == "SeatPhaseCancelledError"
+    assert "raj" in result.exception_info.exception_message
+    partner_error = _seat_results(result)["maya"].exception_info
+    if teardown_fails:
+        assert partner_error is not None
+        assert partner_error.exception_message == "teardown failed"
+    else:
+        assert partner_error is None
+    assert not _verified(trial)
+
+
+async def test_cancelled_collection_preserves_original_setup_failure(tmp_path: Path):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya"),
+            _participant("raj"),
+            _participant("lee"),
+        )
+    )
+    raj = trial.seats[1]
+    raj.agent.setup = AsyncMock(side_effect=RuntimeError("setup failed"))
+    raj.environment.download_dir = AsyncMock(side_effect=asyncio.CancelledError())
+
+    result = await trial.run()
+
+    assert result.exception_info is not None
+    assert result.exception_info.exception_message == "setup failed"
+    assert _seat_results(result)["raj"].exception_info.exception_type == "RuntimeError"
+    assert not trial._are_agent_logs_downloaded
+    assert not _verified(trial)
+    assert ("stop",) in EVENTS
+
+
+async def test_job_cancellation_wins_over_a_setup_error_during_teardown(tmp_path: Path):
+    trial = await _seats_trial(
+        _config(
+            _task_dir(tmp_path),
+            _participant("maya"),
+            _participant("raj"),
+            _participant("lee"),
+        )
+    )
+    started = asyncio.Event()
+
+    async def hold(**kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as exc:
+            raise RuntimeError("stopped during setup") from exc
+
+    trial.seats[1].agent.setup = AsyncMock(side_effect=hold)
+    run = asyncio.create_task(trial.run())
+    await asyncio.wait_for(started.wait(), timeout=5)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    assert not _verified(trial)
+    assert not any(event[0] == "run" for event in EVENTS)
+    assert trial.result.exception_info is not None
+    assert trial.result.exception_info.exception_type == "CancelledError"
+
+
 async def test_any_setup_failure_fails_the_trial_before_play(tmp_path: Path):
     trial = await _seats_trial(
         _config(
