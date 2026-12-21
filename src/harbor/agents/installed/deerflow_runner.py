@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -26,17 +28,37 @@ _TERMINAL_TASK_EVENTS = {
 
 
 def _flag(name: str, default: bool = False) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    value = os.environ.get(name, str(default)).lower()
+    if value not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+        raise ValueError(f"{name} must be a boolean value")
+    return value in {"1", "true", "yes", "on"}
 
 
 def _int(name: str, default: int) -> int:
-    try:
-        return int(os.environ[name])
-    except (KeyError, ValueError):
-        return default
+    value = os.environ.get(name, str(default))
+    if not re.fullmatch(r"[0-9]{1,19}", value):
+        raise ValueError(f"{name} must be a bounded decimal integer")
+    parsed = int(value)
+    if not 0 < parsed <= sys.maxsize:
+        raise ValueError(f"{name} must fit in a positive platform integer")
+    return parsed
+
+
+def _model_name() -> str:
+    value = os.environ.get("DEERFLOW_MODEL_NAME", "harbor-model")
+    if not all(re.fullmatch(r"[^\W_][\w.:@+-]*", part) for part in value.split("/")):
+        raise ValueError("DEERFLOW_MODEL_NAME must be a valid model identifier")
+    return value
+
+
+def _summary_path() -> Path:
+    value = os.environ.get("DEERFLOW_SUMMARY_PATH", _DEFAULT_SUMMARY_PATH)
+    if not value.isprintable():
+        raise ValueError("invalid DEERFLOW_SUMMARY_PATH")
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts or not path.name or path.is_dir():
+        raise ValueError("invalid DEERFLOW_SUMMARY_PATH")
+    return path
 
 
 def _zero_usage() -> dict[str, int]:
@@ -75,7 +97,7 @@ def _add_usage(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
     }
 
 
-def _clean_error_field(value: Any, *, fallback: str, limit: int) -> str:
+def _clean_error_field(value: object, *, fallback: str, limit: int) -> str:
     if isinstance(value, str) and value.strip():
         return value.strip()[:limit]
     return fallback
@@ -161,14 +183,13 @@ def _sum_usage(usages: Any) -> dict[str, int]:
 
 def _write_summary(
     *,
+    path: Path,
     status: str,
     usage: dict[str, int],
     error: dict[str, str] | None,
 ) -> None:
-    path = Path(os.environ.get("DEERFLOW_SUMMARY_PATH", _DEFAULT_SUMMARY_PATH))
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(
+    payload = (
         json.dumps(
             {
                 "schema_version": _SUMMARY_SCHEMA_VERSION,
@@ -180,7 +201,14 @@ def _write_summary(
         )
         + "\n"
     )
-    temporary.replace(path)
+    descriptor, filename = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    temporary = Path(filename)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _print_llm_error(error: dict[str, str]) -> None:
@@ -200,25 +228,43 @@ def _print_llm_error(error: dict[str, str]) -> None:
 def main() -> int:
     # Imported lazily so module-level tests and help/errors do not require the
     # heavyweight harness installation.
-    from deerflow.client import DeerFlowClient
-    from langgraph.errors import GraphRecursionError
+    from deerflow.client import DeerFlowClient  # ty: ignore[unresolved-import]
+    from langgraph.errors import GraphRecursionError  # ty: ignore[unresolved-import]
 
-    message = sys.stdin.read().strip()
-    if not message:
+    try:
+        path = _summary_path()
+    except ValueError as exc:
+        print(f"deerflow_runner: {exc}", file=sys.stderr)
+        return 2
+    try:
+        message = sys.stdin.read()
+        if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", message):
+            raise ValueError("unsafe control characters in instruction on stdin")
+        message = message.strip()
+        if not message:
+            raise ValueError("empty instruction on stdin")
+        model = _model_name()
+        subagent = _flag("DEERFLOW_SUBAGENT_ENABLED")
+        thinking = _flag("DEERFLOW_THINKING_ENABLED", True)
+        plan = _flag("DEERFLOW_PLAN_MODE")
+        recursion_limit = _int("DEERFLOW_RECURSION_LIMIT", 1000)
+    except ValueError as exc:
         error = {
             "type": "ValueError",
             "reason": "runner_error",
-            "detail": "empty instruction on stdin",
+            "detail": str(exc),
         }
-        _write_summary(status="runner_error", usage=_zero_usage(), error=error)
+        _write_summary(
+            path=path, status="runner_error", usage=_zero_usage(), error=error
+        )
         print(f"deerflow_runner: {error['detail']}", file=sys.stderr)
         return 2
 
     client = DeerFlowClient(
-        model_name=os.environ.get("DEERFLOW_MODEL_NAME", "harbor-model"),
-        subagent_enabled=_flag("DEERFLOW_SUBAGENT_ENABLED", False),
-        thinking_enabled=_flag("DEERFLOW_THINKING_ENABLED", True),
-        plan_mode=_flag("DEERFLOW_PLAN_MODE", False),
+        model_name=model,
+        subagent_enabled=subagent,
+        thinking_enabled=thinking,
+        plan_mode=plan,
     )
 
     message_usage: dict[str, dict[str, int]] = {}
@@ -231,9 +277,7 @@ def main() -> int:
     return_code = 0
 
     try:
-        for event in client.stream(
-            message, recursion_limit=_int("DEERFLOW_RECURSION_LIMIT", 1000)
-        ):
+        for event in client.stream(message, recursion_limit=recursion_limit):
             event_type = str(event.type)
             data = event.data
             sys.stdout.write(
@@ -283,7 +327,7 @@ def main() -> int:
         error = llm_error
         _print_llm_error(llm_error)
 
-    _write_summary(status=status, usage=usage, error=error)
+    _write_summary(path=path, status=status, usage=usage, error=error)
     return return_code
 
 
