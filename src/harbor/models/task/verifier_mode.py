@@ -20,7 +20,13 @@ def _resolve_mode(verifier: VerifierConfig) -> VerifierEnvironmentMode | None:
     specified at this level."
     """
     if verifier.environment_mode is not None:
-        return verifier.environment_mode
+        mode = VerifierEnvironmentMode(verifier.environment_mode)
+        if mode == VerifierEnvironmentMode.SHARED and verifier.environment is not None:
+            raise ValueError(
+                "Verifier environment_mode='shared' is incompatible with "
+                "a verifier environment."
+            )
+        return mode
     if verifier.environment is not None:
         return VerifierEnvironmentMode.SEPARATE
     return None
@@ -39,10 +45,8 @@ def resolve_step_verifier_mode(
     Order of precedence: explicit step mode > step environment implies
     separate > inherit task-level resolution > default shared.
     """
-    step_mode = _resolve_mode(step_cfg.verifier)
-    if step_mode is not None:
-        return step_mode
-    return resolve_task_verifier_mode(task_cfg)
+    task_mode = resolve_task_verifier_mode(task_cfg)
+    return _resolve_mode(step_cfg.verifier) or task_mode
 
 
 def resolve_effective_verifier_env_config(

@@ -216,6 +216,48 @@ def test_fallback_validates_verifier_os(tmp_path: Path):
     Task._validate_tests(config, TaskPaths(tmp_path))
 
 
+@pytest.mark.parametrize(
+    ("update", "message"),
+    [
+        ({"environment_mode": ""}, "VerifierEnvironmentMode"),
+        ({"environment_mode": "unknown"}, "VerifierEnvironmentMode"),
+        (
+            {"environment_mode": "shared", "environment": EnvironmentConfig()},
+            "incompatible",
+        ),
+    ],
+)
+@pytest.mark.parametrize("level", ["task", "step", "overridden_task"])
+def test_definition_rejects_invalid_unvalidated_verifier_config(
+    tmp_path: Path, update: dict[str, object], message: str, level: str
+):
+    verifier = VerifierConfig().model_copy(update=update)
+    config = TaskConfig()
+    step = None
+    if level == "step":
+        step = StepConfig(name="grade").model_copy(update={"verifier": verifier})
+    else:
+        config = config.model_copy(update={"verifier": verifier})
+        if level == "overridden_task":
+            step = StepConfig(
+                name="grade", verifier=VerifierConfig(environment_mode="separate")
+            )
+
+    with pytest.raises(ValueError, match=message):
+        resolve_verifier_environment_definition(
+            config, TaskPaths(tmp_path), step, validate_inputs=False
+        )
+
+
+@pytest.mark.parametrize("mode", list(VerifierEnvironmentMode))
+def test_task_mode_normalizes_unvalidated_string(mode: VerifierEnvironmentMode):
+    config = TaskConfig()
+    config.verifier = config.verifier.model_copy(
+        update={"environment_mode": mode.value}
+    )
+    assert resolve_task_verifier_mode(config) is mode
+
+
 class TestResolveTaskVerifierMode:
     """Top-level (single-step / trial-level) mode resolution."""
 

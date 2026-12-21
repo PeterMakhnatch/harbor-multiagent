@@ -1,8 +1,11 @@
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+import harbor.models.task.file_filter as file_filter_module
 from harbor.models.task.file_filter import TaskFileFilter
 
 pytestmark = pytest.mark.unit
@@ -197,6 +200,73 @@ def test_applicable_nested_control_is_validated_before_reading(
         file_filter.select(source)
 
 
+@pytest.mark.parametrize("kind", ["directory", "dangling"])
+def test_applicable_control_must_be_regular(tmp_path: Path, kind: str) -> None:
+    write(tmp_path, "tests/test.sh")
+    control = tmp_path / "tests/.harborignore"
+    if kind == "directory":
+        control.mkdir()
+    else:
+        control.symlink_to("missing")
+
+    with pytest.raises(ValueError, match="regular file"):
+        TaskFileFilter(tmp_path).select(control.parent)
+
+
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_applicable_control_size_limit(tmp_path: Path, over_limit: bool) -> None:
+    write(tmp_path, "tests/test.sh")
+    write(tmp_path, "tests/ignored.txt")
+    control = tmp_path / "tests/.harborignore"
+    rules = b"\nignored.txt\n"
+    limit = 4 * 1024 * 1024
+    control.write_bytes(b"#" + b"x" * (limit - len(rules) - 1 + over_limit) + rules)
+
+    file_filter = TaskFileFilter(tmp_path)
+    if over_limit:
+        with pytest.raises(ValueError, match="4 MiB"):
+            file_filter.select(control.parent)
+    else:
+        assert file_filter.select(control.parent).relative_paths == (Path("test.sh"),)
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_empty_control_retains_other_entries(tmp_path: Path, symlink: bool) -> None:
+    write(tmp_path, "tests/test.sh")
+    control = tmp_path / "tests/.harborignore"
+    if symlink:
+        control.symlink_to(write(tmp_path, "empty-ignore", ""))
+    else:
+        control.touch()
+
+    selection = TaskFileFilter(tmp_path).select(control.parent)
+
+    assert selection.relative_paths == (Path("test.sh"),)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFOs")
+def test_applicable_control_fifo_is_rejected_without_blocking(tmp_path: Path) -> None:
+    write(tmp_path, "tests/test.sh")
+    os.mkfifo(tmp_path / "tests/.harborignore")
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; from sys import argv; "
+            "from harbor.models.task.file_filter import TaskFileFilter; "
+            "root = Path(argv[1]); TaskFileFilter(root).select(root / 'tests')",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+    assert "ValueError:" in result.stderr
+    assert "regular file" in result.stderr
+
+
 def test_unrelated_controls_are_omitted_without_loading_rules(tmp_path: Path) -> None:
     root = tmp_path / "task"
     dockerfile = write(root, "environment/Dockerfile")
@@ -219,14 +289,15 @@ def test_applicable_control_files_are_read_once(
     nested_control = write(tmp_path, "tests/nested/.harborignore", "!keep.log\n")
     retained = write(tmp_path, "tests/nested/keep.log")
     excluded = write(tmp_path, "tests/nested/private.log")
-    read_text = Path.read_text
+    read_metadata = file_filter_module.read_task_metadata
     reads: list[Path] = []
 
-    def record_read(path: Path, *args, **kwargs) -> str:
+    def record_read(path: Path) -> str:
+        content = read_metadata(path)
         reads.append(path)
-        return read_text(path, *args, **kwargs)
+        return content
 
-    monkeypatch.setattr(Path, "read_text", record_read)
+    monkeypatch.setattr(file_filter_module, "read_task_metadata", record_read)
     file_filter = TaskFileFilter(tmp_path)
 
     for _ in range(2):
@@ -417,6 +488,50 @@ def test_policy_does_not_exclude_paths_outside_task(tmp_path: Path) -> None:
     outside = write(tmp_path, "tests/helper.py")
 
     assert not TaskFileFilter(root).is_excluded(outside)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlink resolution")
+@pytest.mark.parametrize("scope", ["tests", "solution"])
+def test_dotdot_exclusion_matches_logical_and_resolved_paths(
+    tmp_path: Path, scope: str
+) -> None:
+    write(tmp_path, "tests/private.txt")
+    write(tmp_path, "solution/private.txt")
+    nested = tmp_path / "solution/nested"
+    nested.mkdir()
+    alias = tmp_path / "tests/alias"
+    alias.symlink_to(nested, target_is_directory=True)
+    write(tmp_path, f"{scope}/.harborignore", "private.txt\n")
+
+    assert TaskFileFilter(tmp_path).is_excluded(alias / "../private.txt")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlink resolution")
+@pytest.mark.parametrize("outside", [False, True])
+def test_selection_rejects_dotdot_with_different_symlink_target(
+    tmp_path: Path, outside: bool
+) -> None:
+    root = tmp_path / "task"
+    write(root, "tests/test.sh")
+    target = (tmp_path / "outside" if outside else root / "solution") / "nested"
+    target.mkdir(parents=True)
+    alias = root / "tests/alias"
+    alias.symlink_to(target, target_is_directory=True)
+
+    error = "within the task" if outside else "change targets during normalization"
+    with pytest.raises(ValueError, match=error):
+        TaskFileFilter(root).select(alias / "..")
+
+
+def test_selection_accepts_dotdot_without_changing_target(tmp_path: Path) -> None:
+    write(tmp_path, "tests/test.sh")
+    nested = tmp_path / "tests/nested"
+    nested.mkdir()
+
+    selection = TaskFileFilter(tmp_path).select(nested / "..")
+
+    assert selection.source_dir == nested.parent
+    assert selection.relative_paths == (Path("nested"), Path("test.sh"))
 
 
 def test_ignored_required_input_raises_clear_error(tmp_path: Path) -> None:
