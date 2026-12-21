@@ -4,10 +4,11 @@ import json
 from typing import Annotated
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from typer import Argument, Option, Typer
 
-from harbor.cli.options import print_options_table
+from harbor.cli.options import print_options_table, validate_cli_name
 from harbor.environments.factory import EnvironmentFactory
 from harbor.models.environment_type import EnvironmentType
 
@@ -29,7 +30,7 @@ def list_cmd(
     table = Table(title="Environments", show_lines=False)
     table.add_column("Name", style="cyan")
     for name in names:
-        table.add_row(name)
+        table.add_row(escape(name))
     console.print(table)
 
 
@@ -39,6 +40,7 @@ def schema_cmd(
     as_json: Annotated[bool, Option("--json", help="Print JSON Schema.")] = False,
 ) -> None:
     """Print the user-facing kwargs an environment accepts."""
+    validate_cli_name(name, "Environment")
     try:
         environment_class = EnvironmentFactory.get_environment_class(
             import_path=name if ":" in name else None,
@@ -47,10 +49,10 @@ def schema_cmd(
         if environment_class.options_model is None:
             raise ValueError(f"Environment '{name}' does not declare an options_model")
         schema = environment_class.options_schema()
+        if as_json:
+            print(json.dumps(schema, indent=2, ensure_ascii=False))
+        else:
+            print_options_table(name, schema)
     except (ImportError, TypeError, ValueError) as exc:
-        console.print(f"[red]Error:[/red] {exc}")
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise SystemExit(1) from None
-    if as_json:
-        print(json.dumps(schema, indent=2, ensure_ascii=False))
-    else:
-        print_options_table(name, schema)
