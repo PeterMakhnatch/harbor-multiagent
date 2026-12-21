@@ -1,11 +1,14 @@
-import shutil
+import math
+import os
 import shlex
-from pathlib import Path
+import shutil
+import stat
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import override
 from uuid import UUID
 
 from harbor.environments.base import HealthcheckError
-from harbor.models.task.config import StepConfig
+from harbor.models.task.config import StepConfig, TaskOS
 from harbor.models.task.task import Task
 from harbor.models.task.verifier_mode import (
     VerifierEnvironmentMode,
@@ -20,6 +23,12 @@ from harbor.utils.path_safety import (
     validate_directory_copy,
     validate_output_path,
 )
+
+
+def _is_finite_reward_number(value: object) -> bool:
+    if isinstance(value, int):
+        return not isinstance(value, bool)
+    return isinstance(value, float) and math.isfinite(value)
 
 
 class MultiStepTrial(Trial):
@@ -236,12 +245,20 @@ class MultiStepTrial(Trial):
     ) -> str | None:
         """Return a human-readable min_reward failure, or None when it passes."""
         thresholds = (
-            {"reward": min_reward}
-            if isinstance(min_reward, (int, float))
-            else min_reward
+            min_reward if isinstance(min_reward, dict) else {"reward": min_reward}
         )
         for key, threshold in thresholds.items():
-            actual = rewards.get(key, float("-inf")) if rewards else float("-inf")
+            if not _is_finite_reward_number(threshold):
+                raise ValueError(
+                    f"{key}={threshold!r} is not a finite min_reward threshold"
+                )
+
+        for key, threshold in thresholds.items():
+            actual = rewards.get(key, -math.inf) if rewards else -math.inf
+            if not _is_finite_reward_number(actual):
+                return (
+                    f"{key}={actual!r} is not a finite number (min_reward {threshold})"
+                )
             if actual < threshold:
                 return f"{key}={actual} below min_reward {threshold}"
         return None
@@ -289,7 +306,26 @@ class MultiStepTrial(Trial):
 
     async def _upload_step_workdir(self, step: StepConfig) -> str:
         workdir_result = await self.agent_environment.exec("pwd")
-        workdir = (workdir_result.stdout or "/").strip()
+        if workdir_result.return_code != 0:
+            raise RuntimeError(
+                f"Step '{step.name}' pwd exited with code "
+                f"{workdir_result.return_code}: {workdir_result.stderr}"
+            )
+        workdir = (workdir_result.stdout or "").strip()
+        path_type = (
+            PureWindowsPath
+            if self.agent_environment.os == TaskOS.WINDOWS
+            else PurePosixPath
+        )
+        if (
+            not workdir
+            or any(c in workdir for c in "\n\r\0")
+            or not path_type(workdir).is_absolute()
+        ):
+            raise RuntimeError(
+                f"Step '{step.name}' pwd returned an invalid working directory: "
+                f"{workdir!r}"
+            )
         step_workdir_dir = self.task.paths.step_workdir_dir(step.name)
         self.task.paths.validate_input_tree(step_workdir_dir)
         if step_workdir_dir.exists():
@@ -391,17 +427,29 @@ class MultiStepTrial(Trial):
         validate_directory_copy(
             self.paths.agent_dir, self.paths.step_agent_dir(step.name)
         )
+
+        def ignore_special_files(directory: str, names: list[str]) -> list[str]:
+            return [
+                name
+                for name in names
+                if stat.S_IFMT(os.lstat(os.path.join(directory, name)).st_mode)
+                not in (stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK)
+            ]
+
         shutil.copytree(
             self.paths.agent_dir,
             self.paths.step_agent_dir(step.name),
             symlinks=True,
             dirs_exist_ok=True,
+            ignore=ignore_special_files,
         )
 
     def _move_agent_dir_to_step(self, step: StepConfig) -> None:
-        self._artifact_handler.move_dir_contents(
-            self.paths.agent_dir, self.paths.step_agent_dir(step.name)
-        )
+        source = self.paths.agent_dir
+        validate_output_path(source, self.paths.trial_dir)
+        destination = self.paths.step_agent_dir(step.name)
+        directory_move_plan(source, destination)
+        self._artifact_handler.move_dir_contents(source, destination)
 
     def _step_resumes(self, index: int) -> bool:
         return self.config.agent.resume_trajectory and index > 1

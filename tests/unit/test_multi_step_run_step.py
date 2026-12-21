@@ -1,4 +1,5 @@
 import contextlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -8,13 +9,16 @@ import pytest
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import NonZeroAgentExitCodeError
 from harbor.agents.installed.base import AgentAuthenticationError, ApiRateLimitError
+from harbor.environments.base import ExecResult
 from harbor.llms.base import ContextLengthExceededError
 from harbor.models.task.config import (
     TaskConfig,
     StepConfig,
+    TaskOS,
     VerifierConfig,
     VerifierEnvironmentMode,
 )
+from harbor.models.task.paths import TaskPaths
 from harbor.models.trial.config import TaskConfig as TrialTaskConfig, TrialConfig
 from harbor.models.trial.error_policy import ErrorPolicyOverride
 from harbor.models.trial.paths import EnvironmentPaths, TrialPaths
@@ -650,6 +654,161 @@ def test_step_resumes_only_after_first_step() -> None:
     trial.config = SimpleNamespace(agent=SimpleNamespace(resume_trajectory=False))
     assert trial._step_resumes(1) is False
     assert trial._step_resumes(2) is False
+
+
+@pytest.mark.parametrize(
+    "actual", [float("nan"), float("inf"), float("-inf"), True, False, None, "bad"]
+)
+def test_min_reward_failure_rejects_invalid_actual(actual) -> None:
+    failure = MultiStepTrial._min_reward_failure({"reward": actual}, 0.5)
+
+    assert failure == f"reward={actual!r} is not a finite number (min_reward 0.5)"
+
+
+@pytest.mark.parametrize("rewards", [None, {}, {"other": 1.0}])
+def test_min_reward_failure_rejects_missing_reward(rewards) -> None:
+    assert MultiStepTrial._min_reward_failure(rewards, 0.5) is not None
+
+
+@pytest.mark.parametrize(
+    "threshold", [True, False, float("nan"), float("inf"), float("-inf")]
+)
+@pytest.mark.parametrize("named", [False, True])
+def test_min_reward_failure_rejects_invalid_threshold(threshold, named: bool) -> None:
+    with pytest.raises(ValueError):
+        MultiStepTrial._min_reward_failure(
+            {"reward": 1.0}, {"reward": threshold} if named else threshold
+        )
+
+
+@pytest.mark.parametrize("actual", [1, 0.5, 0.75, 10**400])
+def test_min_reward_failure_accepts_finite_sufficient_reward(actual) -> None:
+    assert MultiStepTrial._min_reward_failure({"reward": actual}, 0.5) is None
+
+
+def test_invalid_threshold_raises_even_after_an_unmet_threshold() -> None:
+    with pytest.raises(ValueError):
+        MultiStepTrial._min_reward_failure({"first": 0}, {"first": 1, "second": True})
+
+
+def _workdir_trial(
+    tmp_path: Path, task_os: TaskOS, pwd: ExecResult
+) -> tuple[MultiStepTrial, Path]:
+    trial = object.__new__(MultiStepTrial)
+    trial.task = SimpleNamespace(paths=TaskPaths(tmp_path))
+    trial.agent_environment = SimpleNamespace(
+        os=task_os, exec=AsyncMock(return_value=pwd), upload_dir=AsyncMock()
+    )
+    source = trial.task.paths.step_workdir_dir("first")
+    source.mkdir(parents=True)
+    return trial, source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("return_code", "stdout"),
+    [
+        (1, "/app\n"),
+        (0, None),
+        (0, ""),
+        (0, " \n"),
+        (0, "relative/app\n"),
+        (0, "/app\n/other\n"),
+        (0, "/app\r/other\n"),
+        (0, "/app\0other\n"),
+    ],
+)
+async def test_upload_step_workdir_rejects_invalid_pwd(
+    tmp_path: Path, return_code: int, stdout: str | None
+) -> None:
+    trial, _ = _workdir_trial(
+        tmp_path, TaskOS.LINUX, ExecResult(return_code=return_code, stdout=stdout)
+    )
+
+    with pytest.raises(RuntimeError):
+        await trial._upload_step_workdir(StepConfig(name="first"))
+
+    trial.agent_environment.upload_dir.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("task_os", "stdout", "expected"),
+    [
+        (TaskOS.LINUX, "/\n", "/"),
+        (TaskOS.LINUX, "/app\n", "/app"),
+        (TaskOS.WINDOWS, "C:\\app\r\n", "C:\\app"),
+        (TaskOS.WINDOWS, "C:/\r\n", "C:/"),
+    ],
+)
+async def test_upload_step_workdir_accepts_absolute_pwd(
+    tmp_path: Path, task_os: TaskOS, stdout: str, expected: str
+) -> None:
+    trial, source = _workdir_trial(
+        tmp_path, task_os, ExecResult(return_code=0, stdout=stdout)
+    )
+
+    assert await trial._upload_step_workdir(StepConfig(name="first")) == expected
+    trial.agent_environment.upload_dir.assert_awaited_once_with(
+        source_dir=source, target_dir=expected
+    )
+
+
+def test_move_agent_dir_to_step_rejects_redirected_source(tmp_path: Path) -> None:
+    trial = object.__new__(MultiStepTrial)
+    trial.paths = TrialPaths(tmp_path / "trial")
+    trial.paths.mkdir()
+    trial._artifact_handler = MagicMock()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "session.jsonl"
+    marker.write_text("keep")
+    trial.paths.agent_dir.rmdir()
+    trial.paths.agent_dir.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError):
+        trial._move_agent_dir_to_step(StepConfig(name="first"))
+
+    trial._artifact_handler.move_dir_contents.assert_not_called()
+    assert marker.read_text() == "keep"
+
+
+def test_move_agent_dir_to_step_rejects_invalid_destination(tmp_path: Path) -> None:
+    trial = object.__new__(MultiStepTrial)
+    trial.paths = TrialPaths(tmp_path)
+    trial.paths.mkdir()
+    trial._artifact_handler = MagicMock()
+    source = trial.paths.agent_dir / "session.jsonl"
+    source.write_text("session")
+    destination = trial.paths.step_agent_dir("first")
+    destination.parent.mkdir(parents=True)
+    destination.write_text("keep")
+
+    with pytest.raises(ValueError):
+        trial._move_agent_dir_to_step(StepConfig(name="first"))
+
+    trial._artifact_handler.move_dir_contents.assert_not_called()
+    assert source.read_text() == "session"
+    assert destination.read_text() == "keep"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are not supported")
+def test_copy_agent_dir_to_step_skips_nested_fifo(tmp_path: Path) -> None:
+    trial = object.__new__(MultiStepTrial)
+    trial.paths = TrialPaths(tmp_path)
+    trial.paths.mkdir()
+    nested = trial.paths.agent_dir / "nested"
+    nested.mkdir()
+    (nested / "session.jsonl").write_text("session")
+    fifo = nested / "pipe"
+    os.mkfifo(fifo)
+
+    trial._copy_agent_dir_to_step(StepConfig(name="first"))
+
+    copied = trial.paths.step_agent_dir("first") / "nested"
+    assert (copied / "session.jsonl").read_text() == "session"
+    assert not (copied / "pipe").exists()
+    assert fifo.is_fifo()
 
 
 def test_archive_step_outputs_can_preserve_live_agent_dir(tmp_path: Path) -> None:
