@@ -33,6 +33,8 @@ from harbor.server.models import (
     TERMINAL,
 )
 
+MAX_ACTIVE_ROLLOUT_PAGES = 1000
+
 _PHASE_DESCRIPTIONS = {
     "environment_setup": "starting environment",
     "agent_setup": "setting up agent",
@@ -69,7 +71,7 @@ async def _active_rollouts(client: AsyncHarbor, job: JobDetail) -> list[ActiveRo
     if not (job.rollouts.n_running or job.rollouts.n_cancelling):
         return rollouts
     after = ""
-    while True:
+    for _ in range(MAX_ACTIVE_ROLLOUT_PAGES):
         page = await client.query_sql(
             [
                 (
@@ -80,14 +82,24 @@ async def _active_rollouts(client: AsyncHarbor, job: JobDetail) -> list[ActiveRo
                 )
             ]
         )
+        if len(page.results) != 1:
+            raise ValueError("Active rollouts are unavailable.")
         result = page.results[0]
         if not isinstance(result, QueryRows):
             raise ValueError("Active rollouts are unavailable.")
         rows = result.rows
-        rollouts.extend(ActiveRollout.model_validate(row) for row in rows)
+        if len(rows) > MAX_PAGE_SIZE:
+            raise ValueError("Active rollouts are unavailable.")
+        for row in rows:
+            rollout = ActiveRollout.model_validate(row)
+            next_after = str(rollout.id)
+            if next_after <= after:
+                raise ValueError("Active rollouts pagination did not advance.")
+            rollouts.append(rollout)
+            after = next_after
         if len(rows) < MAX_PAGE_SIZE:
             return rollouts
-        after = str(rollouts[-1].id)
+    raise ValueError("Active rollouts pagination exceeded the page limit.")
 
 
 def _status_suffix(job: JobDetail) -> str:
@@ -122,10 +134,16 @@ async def run_server_job(
         try:
             submitted = await client.jobs.submit(config)
         except httpx.RequestError as exc:
-            idempotency_key = exc.request.headers["Idempotency-Key"]
+            try:
+                idempotency_key = exc.request.headers.get("Idempotency-Key")
+            except RuntimeError:
+                idempotency_key = None
+            key_details = (
+                f" (Idempotency-Key={idempotency_key})" if idempotency_key else ""
+            )
             raise ValueError(
-                "Could not reach the Harbor server. Submission may have been accepted "
-                f"(Idempotency-Key={idempotency_key}); check the server before submitting again."
+                "Could not reach the Harbor server. Submission may have been accepted"
+                f"{key_details}; check the server before submitting again."
             ) from exc
         console.print(f"Job ID: {submitted.job_id}", markup=False)
         if not watch:
@@ -254,12 +272,10 @@ async def run_server_job(
             console.print(f"Cost: ${cost.sum:.2f}{coverage}")
         console.print(f"Job: {status.id}")
         console.print()
+        base_url = str(client.base_url).rstrip("/")
         console.print(
-            f"View: harbor view --server {shlex.quote(str(client.base_url).rstrip('/'))}",
-            markup=False,
+            f"View: harbor view --server {shlex.quote(base_url)}", markup=False
         )
-        console.print(
-            f"Agent MCP to query results: {client.base_url}/mcp", markup=False
-        )
+        console.print(f"Agent MCP to query results: {base_url}/mcp", markup=False)
         if status.state == "cancelled" or counts.n_cancelled or status.n_errors:
             raise SystemExit(1)
