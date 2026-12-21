@@ -1,12 +1,13 @@
 import logging
 import os
+import re
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal, get_args, get_origin
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -19,7 +20,11 @@ from harbor.agents.agent_auth_resolution import (
     resolve_model_connection,
     parse_model_name,
 )
-from harbor.agents.options import AgentOptions, apply_env_fallbacks
+from harbor.agents.options import (
+    AgentOptions,
+    InstalledAgentOptions,
+    apply_env_fallbacks,
+)
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.agent.name import AgentName
@@ -29,6 +34,103 @@ from harbor.models.task.config import MCPServerConfig
 from harbor.models.trial.paths import EnvironmentPaths
 from harbor.models.trial.result import AgentInfo, ModelInfo
 from harbor.utils.logger import logger as global_logger
+
+
+def _path_text(value: Any, field: str) -> str:
+    if not isinstance(value, (str, os.PathLike)):
+        raise TypeError(f"{field} must be a path")
+    try:
+        path = os.fspath(value)
+    except TypeError:
+        raise TypeError(f"{field} must be a text path") from None
+    if not isinstance(path, str):
+        raise TypeError(f"{field} must be a text path")
+    if not path or "\0" in path:
+        raise ValueError(f"{field} must be a non-empty path without NUL bytes")
+    return path
+
+
+def _validate_env(env: Mapping[str, str] | None, field: str) -> None:
+    if env is None:
+        return
+    if not isinstance(env, Mapping):
+        raise TypeError(f"{field} must be a mapping of strings to strings")
+    for name, value in env.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise TypeError(f"{field} names and values must be strings")
+        if not name or "=" in name or "\0" in name or "\0" in value:
+            raise ValueError(f"{field} contains an invalid environment name or value")
+
+
+def _redact_option_values(message: str, data: Mapping[str, Any]) -> str:
+    if len(message) > 2048:
+        return "Invalid value."
+    values: list[Any] = [data]
+    strings: set[str] = set()
+    key_names: set[str] = set()
+    seen: set[int] = set()
+    while values:
+        value = values.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, Mapping):
+            if len(value) > 256:
+                return "Invalid value."
+            if value is not data:
+                for key in value:
+                    if isinstance(key, str) and key.isidentifier():
+                        key_names.add(key)
+                    else:
+                        values.append(key)
+            values.extend(value.values())
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            if len(value) > 256:
+                return "Invalid value."
+            values.extend(value)
+        elif isinstance(value, (str, Path)):
+            text = str(value)
+            if text and len(text) <= len(message):
+                strings.update(s for s in (text, repr(text)[1:-1]) if s in message)
+        if len(seen) + len(values) > 1024:
+            return "Invalid value."
+    for text in sorted(strings, key=len, reverse=True):
+        message = message.replace(text, "…")
+    if key_names:
+        message = re.sub(
+            r"\w+", lambda word: "…" if word[0] in key_names else word[0], message
+        )
+    return message
+
+
+def _option_error(
+    model: type[AgentOptions], error: Mapping[str, Any], data: dict[str, Any]
+) -> str:
+    loc = error["loc"]
+    field = loc[0] if loc and isinstance(loc[0], str) else ""
+    option = (
+        field
+        if field.isascii() and field.isidentifier() and len(field) <= 128
+        else "kwargs"
+    )
+    kind = error["type"]
+    if kind == "extra_forbidden" and len(loc) == 1:
+        return f"Unknown option '{option}'."
+    if kind == "literal_error" and len(loc) == 1 and field in model.model_fields:
+        annotation = model.model_fields[field].annotation
+        choices = [
+            choice
+            for item in (annotation, *get_args(annotation))
+            if get_origin(item) is Literal
+            for choice in get_args(item)
+        ]
+        if choices:
+            return f"{option}: Input should be {' or '.join(map(repr, choices))}"
+    # Preserve Harbor's own validator diagnostics without interpolated inputs.
+    # External custom error messages have no redaction contract.
+    if kind == "value_error" and model.__module__.startswith("harbor.agents."):
+        return f"{option}: {_redact_option_values(error['msg'], data)}"
+    return f"{option}: Invalid value."
 
 
 class BaseAgent(ABC):
@@ -159,22 +261,45 @@ class BaseAgent(ABC):
         environment_logs_dir: PurePosixPath | None = None,
         **kwargs,
     ):
-        self.logs_dir = logs_dir
+        self.logs_dir = Path(_path_text(logs_dir, "logs_dir"))
         self.environment_logs_dir = environment_logs_dir or EnvironmentPaths.agent_dir
+        if model_name is not None:
+            if not isinstance(model_name, str):
+                raise TypeError("model_name must be a string or None")
+            if not model_name.strip() or any(c in model_name for c in "\0\r\n"):
+                raise ValueError(
+                    "model_name must be non-empty and contain no NUL or newline"
+                )
+        if not isinstance(skip_model_parsing, bool):
+            raise TypeError("skip_model_parsing must be a bool")
         self.model_name = model_name
         self.skip_model_parsing = skip_model_parsing
         self.logger = (logger or global_logger).getChild(__name__)
         self.mcp_servers = mcp_servers or []
         self.skills_dir = skills_dir
-        self.load_trajectory = (
-            Path(load_trajectory).expanduser() if load_trajectory else None
+        self.load_trajectory: Path | None = None
+        if load_trajectory is not None and load_trajectory != "":
+            path = Path(_path_text(load_trajectory, "load_trajectory"))
+            try:
+                self.load_trajectory = path.expanduser()
+            except RuntimeError:
+                raise ValueError(
+                    "Cannot expand the home directory in load_trajectory"
+                ) from None
+        _validate_env(extra_env, "extra_env")
+        self._extra_env: dict[str, str] = (
+            dict(extra_env) if extra_env is not None else {}
         )
-        self._extra_env: dict[str, str] = dict(extra_env) if extra_env else {}
         self._base_url = base_url
         self._model_api_key_name = model_api_key_name
-        self._model_api_format = (
-            ModelApiFormat(model_api_format) if model_api_format is not None else None
-        )
+        try:
+            self._model_api_format = (
+                ModelApiFormat(model_api_format)
+                if model_api_format is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            raise ValueError("Invalid model_api_format") from None
         if self.MODEL_CONNECTION is None and any(
             value is not None
             for value in (base_url, model_api_key_name, model_api_format)
@@ -204,13 +329,16 @@ class BaseAgent(ABC):
         if not self.capabilities.native_web_tools:
             options = self.options
             if options is None:
-                options = AgentOptions.model_validate(
-                    {
-                        "disable_web_search": self._model_connection_kwargs.get(
-                            "disable_web_search", False
-                        )
-                    }
-                )
+                try:
+                    options = AgentOptions.model_validate(
+                        {
+                            "disable_web_search": self._model_connection_kwargs.get(
+                                "disable_web_search", False
+                            )
+                        }
+                    )
+                except ValidationError:
+                    raise ValueError("disable_web_search must be a boolean") from None
             requested = disabled or options.disable_web_search
             if requested and not self._web_tools_noop_reported:
                 self.logger.error(
@@ -263,46 +391,52 @@ class BaseAgent(ABC):
         Raises:
             ValueError: If declared options are invalid.
         """
-        raw = dict(kwargs) if kwargs else {}
-        extra_env = dict(env) if env else {}
+        if kwargs is not None and (
+            not isinstance(kwargs, Mapping)
+            or any(not isinstance(key, str) for key in kwargs)
+        ):
+            raise TypeError("kwargs must be a mapping with string keys")
+        raw = kwargs if kwargs is not None else {}
+        _validate_env(env, "env")
 
         def get_env(key: str) -> str | None:
-            if key in extra_env:
-                return extra_env[key]
+            if env is not None and key in env:
+                return env[key]
             return os.environ.get(key)
 
-        try:
-            if cls.options_model is None:
-                global_logger.getChild(__name__).debug(
-                    "Agent '%s' does not declare an options_model; leftover kwargs "
-                    "are ignored",
-                    cls.name(),
-                )
-                options = None
-            else:
-                options = cls.options_model.model_validate(
-                    apply_env_fallbacks(cls.options_model, raw, get_env)
-                )
-        except ValidationError as exc:
-            messages = []
-            for error in exc.errors(include_url=False, include_input=False):
-                option = ".".join(str(part) for part in error["loc"]) or "kwargs"
-                message = (
-                    f"Unknown option '{option}'."
-                    if error["type"] == "extra_forbidden"
-                    else f"{option}: {error['msg']}"
-                )
-                messages.append(f"  {message}")
-            details = "\n".join(messages)
-            agent_ref = (
-                cls.name()
-                if cls.name() in AgentName.values()
-                else f"{cls.__module__}:{cls.__qualname__}"
+        model = cls.options_model
+        data = apply_env_fallbacks(model, raw, get_env) if model is not None else raw
+        if model is None or issubclass(model, InstalledAgentOptions):
+            path = data.get("prompt_template_path")
+            if path is not None and path != "":
+                path_text = _path_text(path, "prompt_template_path")
+                if model is not None:
+                    data["prompt_template_path"] = path_text
+        if model is None:
+            global_logger.getChild(__name__).debug(
+                "Agent '%s' does not declare an options_model; leftover kwargs are ignored",
+                cls.name(),
             )
-            raise ValueError(
-                f"Invalid kwargs for agent '{cls.name()}':\n{details}\n"
-                f"See harbor agent schema {agent_ref} for available options."
-            ) from None
+            options = None
+        else:
+            try:
+                options = model.model_validate(data)
+            except ValidationError as exc:
+                details = "\n".join(
+                    f"  {_option_error(model, error, data)}"
+                    for error in exc.errors(
+                        include_url=False, include_input=False, include_context=False
+                    )
+                )
+                agent_ref = (
+                    cls.name()
+                    if cls.name() in AgentName.values()
+                    else f"{cls.__module__}:{cls.__qualname__}"
+                )
+                raise ValueError(
+                    f"Invalid kwargs for agent '{cls.name()}':\n{details}\n"
+                    f"See harbor agent schema {agent_ref} for available options."
+                ) from None
 
         for name in ("base_url", "reasoning_effort"):
             value = getattr(options, name) if options is not None else raw.get(name)
