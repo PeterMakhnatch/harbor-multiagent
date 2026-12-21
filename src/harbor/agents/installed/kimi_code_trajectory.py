@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -77,7 +79,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     for line in lines:
         try:
             obj = json.loads(line, strict=False)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             continue
         if isinstance(obj, dict):
             out.append(obj)
@@ -91,38 +93,88 @@ def _tool_arguments(raw: Any) -> dict[str, Any]:
     if isinstance(raw, str) and raw.strip():
         try:
             val = json.loads(raw, strict=False)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             return {"_raw": raw}
         return val if isinstance(val, dict) else {"_value": val}
     return {}
+
+
+def _string(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _nonnegative_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
 
 
 def _texts(parts: Any) -> list[str]:
     """Text of a kimi content-part list."""
     if not isinstance(parts, list):
         return []
-    return [p["text"] for p in parts if isinstance(p, dict) and p.get("text")]
+    return [s for p in parts if (s := _string(_as_dict(p).get("text")))]
 
 
-def _iso(ms: int | None) -> str | None:
-    if ms is None:
+def _iso(ms: int | float | None) -> str | None:
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
         return None
-    dt = datetime.fromtimestamp(ms / 1000, tz=UTC)
+    try:
+        if not math.isfinite(ms):
+            return None
+        dt = datetime.fromtimestamp(ms / 1000, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _contained(root: Path, path: Path, check: Callable[[Path], bool]) -> Path | None:
+    try:
+        root_resolved = root.resolve()
+        target = path.resolve(strict=True)
+        return (
+            target if target.is_relative_to(root_resolved) and check(target) else None
+        )
+    except (OSError, RuntimeError):
+        return None
+
+
+def _contained_file(root: Path, path: Path) -> Path | None:
+    return _contained(root, path, Path.is_file)
+
+
+def _contained_dir(root: Path, path: Path) -> Path | None:
+    return _contained(root, path, Path.is_dir)
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return -1.0
 
 
 def wire_log_candidates(logs_dir: Path, session_id: str | None = None) -> list[Path]:
     """Every journal under ``.kimi-code``, most likely current first: the
     ``session_id`` one, then ``session_index.jsonl`` entries newest first, then
     unindexed sessions (a run interrupted before indexing) by mtime."""
-    home = logs_dir / KIMI_CODE_HOME_DIRNAME
-    by_sid = {p.parents[2].name: p for p in home.glob(WIRE_GLOB)}
-    index = _read_jsonl(home / "session_index.jsonl")
+    home = _contained_dir(logs_dir, logs_dir / KIMI_CODE_HOME_DIRNAME)
+    if home is None:
+        return []
+    by_sid = {
+        p.parents[2].name: p
+        for p in home.glob(WIRE_GLOB)
+        if _contained_file(logs_dir, p)
+    }
+    index_path = _contained_file(logs_dir, home / "session_index.jsonl")
+    index = _read_jsonl(index_path) if index_path else []
     ordered = []
     for sid in [session_id] + [r.get("sessionId") for r in reversed(index)]:
-        if sid in by_sid:
+        if isinstance(sid, str) and sid in by_sid:
             ordered.append(by_sid.pop(sid))
-    rest = sorted(by_sid.values(), key=lambda p: p.stat().st_mtime, reverse=True)
+    rest = sorted(by_sid.values(), key=_mtime, reverse=True)
     return ordered + rest
 
 
@@ -139,15 +191,18 @@ def parse_stream_json(path: Path) -> _ParsedLog:
         role = obj.get("role")
         if role == "meta":
             if obj.get("type") == "system.version":
-                parsed.version = obj.get("version")
+                parsed.version = _string(obj.get("version")) or parsed.version
             elif obj.get("type") == "session.resume_hint":
-                parsed.session_id = obj.get("session_id")
+                parsed.session_id = _string(obj.get("session_id")) or parsed.session_id
         elif role == "assistant":
             step = _WireStep(source="agent")
-            if obj.get("content"):
-                step.text.append(obj["content"])
-            for tc in obj.get("tool_calls") or []:
-                fn = tc.get("function") or {}
+            if content := _string(obj.get("content")):
+                step.text.append(content)
+            calls = obj.get("tool_calls")
+            for tc in calls if isinstance(calls, list) else ():
+                if not isinstance(tc, dict):
+                    continue
+                fn = _as_dict(tc.get("function"))
                 call = ToolCall(
                     tool_call_id=str(tc.get("id", "")),
                     function_name=str(fn.get("name", "")),
@@ -158,7 +213,7 @@ def parse_stream_json(path: Path) -> _ParsedLog:
             parsed.steps.append(step)
         elif role == "tool":
             call_id = str(obj.get("tool_call_id", ""))
-            if call_id in owner:
+            if call_id in owner and isinstance(obj.get("content"), str):
                 owner[call_id].results[call_id] = {"output": obj.get("content")}
     return parsed
 
@@ -188,15 +243,16 @@ def parse_wire(path: Path) -> _ParsedLog:
                 profile=obj.get("profileName"),
                 subagents=obj.get("subagents"),
                 active_tools=obj.get("activeToolNames"),
-                cwd=(obj.get("environmentDisclosure") or {}).get("cwd"),
+                cwd=_as_dict(obj.get("environmentDisclosure")).get("cwd"),
             )
         elif kind == "permission.set_mode":
             parsed.agent_extra["permission_mode"] = obj.get("mode")
         elif kind == "llm.request":
-            parsed.model = obj.get("model") or parsed.model
+            model = _string(obj.get("model"))
+            parsed.model = model or parsed.model
             if current is not None:
-                current.model = obj.get("model")
-                current.effort = obj.get("thinkingEffort")
+                current.model = model
+                current.effort = _string(obj.get("thinkingEffort"))
         elif kind == "turn.prompt":
             close()
             turn += 1
@@ -206,11 +262,13 @@ def parse_wire(path: Path) -> _ParsedLog:
         elif kind == "usage.record":
             # Written before step.end; keeps the tokens if the run dies in between.
             if current is not None and current.usage is None:
-                current.usage = obj.get("usage")
+                usage = obj.get("usage")
+                if isinstance(usage, dict):
+                    current.usage = usage
         elif kind == "context.append_message":
             # Only harness injections; the prompt itself came via turn.prompt.
-            msg = obj.get("message") or {}
-            origin = msg.get("origin") or {}
+            msg = _as_dict(obj.get("message"))
+            origin = _as_dict(msg.get("origin"))
             if origin.get("kind") == "injection":
                 close()
                 step = _WireStep(
@@ -223,9 +281,11 @@ def parse_wire(path: Path) -> _ParsedLog:
                 parsed.steps.append(step)
         elif kind == "turn.ended":
             close()
-            turn_ms += obj.get("durationMs") or 0
+            turn_ms += _nonnegative_int(obj.get("durationMs")) or 0
         elif kind == "context.append_loop_event":
-            ev = obj.get("event") or {}
+            ev = obj.get("event")
+            if not isinstance(ev, dict):
+                continue
             et = ev.get("type")
             if et == "step.begin":
                 close()
@@ -239,11 +299,13 @@ def parse_wire(path: Path) -> _ParsedLog:
             step = current if current is not None else _WireStep("agent", time_ms)
             current = step
             if et == "content.part":
-                part = ev.get("part") or {}
-                if part.get("type") == "think" and part.get("think"):
-                    step.reasoning.append(part["think"])
-                elif part.get("text"):
-                    step.text.append(part["text"])
+                part = _as_dict(ev.get("part"))
+                if part.get("type") == "think" and (
+                    think := _string(part.get("think"))
+                ):
+                    step.reasoning.append(think)
+                elif text := _string(part.get("text")):
+                    step.text.append(text)
             elif et == "tool.call":
                 step.calls.append(
                     ToolCall(
@@ -258,7 +320,7 @@ def parse_wire(path: Path) -> _ParsedLog:
                     res if isinstance(res, dict) else {"output": res}
                 )
             elif et == "step.end":
-                step.usage = ev.get("usage") or step.usage
+                step.usage = _as_dict(ev.get("usage")) or step.usage
                 step.extra.update(
                     {dst: ev[src] for src, dst in _STEP_END_EXTRA.items() if src in ev}
                 )
@@ -281,8 +343,8 @@ def _build_observation(step: _WireStep) -> Observation | None:
         if output is not None and not isinstance(output, str):
             output = json.dumps(output, ensure_ascii=False)
         extra = {}
-        if isinstance(res.get("durationMs"), int):
-            extra["duration_ms"] = res["durationMs"]
+        if (duration := _nonnegative_int(res.get("durationMs"))) is not None:
+            extra["duration_ms"] = duration
         if res.get("isError") is True:
             extra["is_error"] = True
         results.append(
@@ -293,8 +355,17 @@ def _build_observation(step: _WireStep) -> Observation | None:
     return Observation(results=results) if results else None
 
 
-def _build_metrics(usage: dict[str, Any]) -> Metrics:
+def _build_metrics(usage: dict[str, Any] | None) -> Metrics | None:
     """prompt_tokens is all input (as kimi_cli); cache counts also go in extra."""
+    if not isinstance(usage, dict):
+        return None
+    usage = {
+        key: count
+        for key in ("inputOther", "inputCacheRead", "inputCacheCreation", "output")
+        if (count := _nonnegative_int(usage.get(key))) is not None
+    }
+    if not usage:
+        return None
     cache_read = usage.get("inputCacheRead") or 0
     cache_creation = usage.get("inputCacheCreation") or 0
     extra = {
@@ -355,16 +426,20 @@ def estimate_cost_usd(steps: list[Step]) -> float | None:
                 cache_read_input_tokens=extra.get("cache_read_input_tokens", 0),
                 cache_creation_input_tokens=extra.get("cache_creation_input_tokens", 0),
             )
+            cost = float(prompt_cost + completion_cost)
         except Exception as exc:  # noqa: BLE001 - pricing is best-effort
             logger.debug("LiteLLM could not price %r: %s", key, exc)
             return None
-        priced.append((m, float(prompt_cost + completion_cost)))
+        if not math.isfinite(cost) or cost < 0:
+            return None
+        priced.append((m, cost))
 
-    if not priced:
+    total = sum(cost for _, cost in priced)
+    if not priced or not math.isfinite(total) or total < 0:
         return None
     for m, cost in priced:
         m.cost_usd = cost
-    return sum(cost for _, cost in priced)
+    return total
 
 
 def to_trajectory(
@@ -401,8 +476,8 @@ def to_trajectory(
                 observation=_build_observation(s),
                 llm_call_count=1,
             )
-            if s.usage:
-                kwargs["metrics"] = m = _build_metrics(s.usage)
+            if (m := _build_metrics(s.usage)) is not None:
+                kwargs["metrics"] = m
                 if not copied:
                     totals["prompt"] += m.prompt_tokens or 0
                     totals["completion"] += m.completion_tokens or 0
@@ -480,13 +555,12 @@ def build_trajectory(
     can be attributed to this run; only a missing stream falls back to the
     most likely journal."""
     logs_dir = Path(logs_dir)
-    stream_path = logs_dir / STREAM_JSON_FILENAME
-    has_stream = stream_path.is_file()
-    stream = parse_stream_json(stream_path) if has_stream else _ParsedLog()
+    stream_path = _contained_file(logs_dir, logs_dir / STREAM_JSON_FILENAME)
+    stream = parse_stream_json(stream_path) if stream_path else _ParsedLog()
     candidates = wire_log_candidates(logs_dir, stream.session_id)
     if stream.session_id:
         candidates = [p for p in candidates if p.parents[2].name == stream.session_id]
-    elif has_stream and not stream.steps:
+    elif stream_path and not stream.steps:
         candidates = []
     parsed = stream
     for wire_path in candidates:
