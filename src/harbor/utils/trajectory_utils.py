@@ -1,7 +1,10 @@
 """Utility functions for working with trajectory data."""
 
 import json
+import math
+import os
 import re
+import stat
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -12,15 +15,34 @@ from harbor.models.agent.context import ModelUsage
 from harbor.models.trajectories.step import Step
 from harbor.models.trajectories.trajectory import Trajectory
 
+_MAX_TRAJECTORY_NODES = 10_000
+_MAX_TRAJECTORY_BYTES = 64 * 1024 * 1024
+
+
+def _valid_token_count(value: object) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def _valid_cost(value: object) -> float | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        cost = float(value)
+    except OverflowError:
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
+
 
 def compute_model_usage(trajectory: Trajectory) -> dict[str, ModelUsage]:
     """Sum per-step token usage by the model that produced each step.
 
     A step without ``model_name`` is attributed to its trajectory's root
     ``agent.model_name``; steps with neither, or without metrics, are skipped.
-    Embedded subagent trajectories are included. A model's cost is None when
-    any of its token-bearing steps has no cost, so a partial sum is never
-    reported as the total.
+    Each embedded trajectory counts once. Invalid token counts count as zero.
+    Any token-bearing step without a valid price makes its model's cost unknown.
+    Raise ValueError rather than return partial usage if the node limit is exceeded.
     """
     usage: dict[str, ModelUsage] = {}
     unpriced: set[str] = set()
@@ -28,13 +50,23 @@ def compute_model_usage(trajectory: Trajectory) -> dict[str, ModelUsage]:
         metrics = step.metrics
         if model_name is None or metrics is None:
             continue
-        total = usage.setdefault(model_name, ModelUsage())
-        total.n_input_tokens += metrics.prompt_tokens or 0
-        total.n_cache_tokens += metrics.cached_tokens or 0
-        total.n_output_tokens += metrics.completion_tokens or 0
-        if metrics.cost_usd is not None:
-            total.cost_usd = (total.cost_usd or 0.0) + metrics.cost_usd
-        elif metrics.prompt_tokens or metrics.completion_tokens:
+        total = usage.get(model_name)
+        if total is None:
+            usage[model_name] = total = ModelUsage()
+        prompt = _valid_token_count(metrics.prompt_tokens)
+        cached = _valid_token_count(metrics.cached_tokens)
+        completion = _valid_token_count(metrics.completion_tokens)
+        total.n_input_tokens += prompt
+        total.n_cache_tokens += cached
+        total.n_output_tokens += completion
+        cost = _valid_cost(metrics.cost_usd)
+        if cost is not None:
+            combined = (total.cost_usd or 0.0) + cost
+            if math.isfinite(combined):
+                total.cost_usd = combined
+            else:
+                unpriced.add(model_name)
+        elif prompt or cached or completion:
             unpriced.add(model_name)
     for model_name in unpriced:
         usage[model_name].cost_usd = None
@@ -42,21 +74,92 @@ def compute_model_usage(trajectory: Trajectory) -> dict[str, ModelUsage]:
 
 
 def _steps_with_model(trajectory: Trajectory) -> Iterator[tuple[Step, str | None]]:
-    for step in trajectory.steps:
-        yield step, step.model_name or trajectory.agent.model_name
-    for subagent in trajectory.subagent_trajectories or []:
-        yield from _steps_with_model(subagent)
+    stack: list[Iterator[Trajectory]] = [iter((trajectory,))]
+    visited: set[int] = set()
+    while stack:
+        current = next(stack[-1], None)
+        if current is None:
+            stack.pop()
+            continue
+        if id(current) in visited:
+            continue
+        if len(visited) >= _MAX_TRAJECTORY_NODES:
+            raise ValueError("Trajectory node limit exceeded")
+        visited.add(id(current))
+        for step in current.steps:
+            yield step, step.model_name or current.agent.model_name
+        if current.subagent_trajectories:
+            stack.append(iter(current.subagent_trajectories))
+
+
+def _read_trajectory(trajectory_path: Path, root: Path | None) -> str:
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    nonblock = getattr(os, "O_NONBLOCK", None)
+    if nofollow is None or nonblock is None:
+        raise ValueError("Secure trajectory file opening is unavailable")
+    parent_fd: int | None = None
+    try:
+        filename = trajectory_path
+        if root is not None:
+            root = root.absolute()
+            relative = trajectory_path.absolute().relative_to(root)
+            if not relative.parts or ".." in relative.parts:
+                raise ValueError("Trajectory path must be within root")
+            directory = getattr(os, "O_DIRECTORY", None)
+            if directory is None:
+                raise ValueError("Secure trajectory directory opening is unavailable")
+            flags = os.O_RDONLY | directory | nofollow
+            parent_fd = os.open(root, flags)
+            for part in relative.parts[:-1]:
+                child_fd = os.open(part, flags, dir_fd=parent_fd)
+                parent_fd, previous_fd = child_fd, parent_fd
+                os.close(previous_fd)
+            filename = Path(relative.name)
+
+        before = os.lstat(filename, dir_fd=parent_fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > _MAX_TRAJECTORY_BYTES:
+            raise ValueError("Trajectory must be a bounded regular file")
+        fd = os.open(filename, os.O_RDONLY | nofollow | nonblock, dir_fd=parent_fd)
+        with os.fdopen(fd, "rb") as file:
+            opened = os.fstat(file.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_size > _MAX_TRAJECTORY_BYTES
+                or not os.path.samestat(before, opened)
+            ):
+                raise ValueError("Trajectory file changed or exceeds size limit")
+            data = file.read(opened.st_size + 1)
+            if len(data) != opened.st_size:
+                raise ValueError("Trajectory file changed during read")
+        return data.decode("utf-8", errors="replace")
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
 
 
 def load_model_usage_from_trajectory(
     trajectory_path: Path,
+    *,
+    root: Path | None = None,
 ) -> dict[str, ModelUsage] | None:
-    """Per-model usage from an ATIF file, or None if missing, invalid, or empty."""
+    """Per-model usage from a bounded ATIF file, or None if invalid or empty.
+
+    If supplied, root confines lookup of the trajectory to its directory tree.
+    """
     try:
-        trajectory = Trajectory.model_validate_json(trajectory_path.read_text())
-    except (OSError, ValidationError):
+        trajectory = Trajectory.model_validate_json(
+            _read_trajectory(trajectory_path, root), strict=True
+        )
+        return compute_model_usage(trajectory) or None
+    except (
+        OSError,
+        UnicodeError,
+        ValidationError,
+        RecursionError,
+        ValueError,
+        NotImplementedError,
+    ):
         return None
-    return compute_model_usage(trajectory) or None
 
 
 def format_trajectory_json(data: dict[str, Any]) -> str:
