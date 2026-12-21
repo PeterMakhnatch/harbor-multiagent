@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from typing import Any, override
 import hashlib
+import os
 import re
+import stat
 
 from harbor.constants import ORG_NAME_PATTERN
 import tomllib
@@ -19,6 +21,8 @@ from pydantic import BaseModel, Field, field_validator
 
 from harbor.models.package.reference import PackageReference
 from harbor.models.task.config import Author
+
+MAX_DATASET_MANIFEST_BYTES = 16 * 1024 * 1024
 
 
 class DatasetTaskRef(BaseModel):
@@ -34,7 +38,7 @@ class DatasetTaskRef(BaseModel):
     @classmethod
     def validate_name_format(cls, v: str) -> str:
         """Validate that name follows org/name format."""
-        if not re.match(ORG_NAME_PATTERN, v) or ".." in v:
+        if not re.fullmatch(ORG_NAME_PATTERN, v) or ".." in v:
             raise ValueError(
                 f"Task name must be in 'org/name' format with alphanumeric characters, "
                 f"hyphens, underscores, and dots. Cannot start with a dot or contain '..'. Got: {v}"
@@ -46,7 +50,7 @@ class DatasetTaskRef(BaseModel):
     def validate_digest_format(cls, v: str) -> str:
         """Validate digest format (sha256:<hex>)."""
         pattern = r"^sha256:[a-f0-9]{64}$"
-        if not re.match(pattern, v):
+        if not re.fullmatch(pattern, v):
             raise ValueError(
                 f"Digest must be in 'sha256:<64 hex chars>' format. Got: {v}"
             )
@@ -87,7 +91,12 @@ class DatasetFileRef(BaseModel):
     @classmethod
     def validate_path_format(cls, v: str) -> str:
         """Validate that path is a simple filename (no slashes)."""
-        if "/" in v or "\\" in v:
+        if (
+            v in ("", ".", "..")
+            or "/" in v
+            or "\\" in v
+            or any(ord(c) < 32 or c == "\x7f" for c in v)
+        ):
             raise ValueError(
                 f"File path must be a simple filename without directory separators. Got: {v}"
             )
@@ -100,7 +109,7 @@ class DatasetFileRef(BaseModel):
         if not v:
             return v
         pattern = r"^sha256:[a-f0-9]{64}$"
-        if not re.match(pattern, v):
+        if not re.fullmatch(pattern, v):
             raise ValueError(
                 f"Digest must be in 'sha256:<64 hex chars>' format. Got: {v}"
             )
@@ -134,7 +143,7 @@ class DatasetInfo(BaseModel):
     @staticmethod
     def is_valid_name_format(v: str) -> bool:
         """Return True if name follows org/name format, else False."""
-        return bool(re.match(ORG_NAME_PATTERN, v)) and ".." not in v
+        return bool(re.fullmatch(ORG_NAME_PATTERN, v)) and ".." not in v
 
     @field_validator("name")
     @classmethod
@@ -214,7 +223,30 @@ class DatasetManifest(BaseModel):
         Returns:
             Parsed DatasetManifest
         """
-        return cls.from_toml(Path(path).read_text())
+        fd = os.open(Path(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"Dataset manifest must be a regular file: {path}")
+
+            data = bytearray()
+            read_limit = MAX_DATASET_MANIFEST_BYTES + 1
+            while len(data) < read_limit:
+                chunk = os.read(fd, min(64 * 1024, read_limit - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+        finally:
+            os.close(fd)
+
+        if len(data) > MAX_DATASET_MANIFEST_BYTES:
+            raise ValueError(
+                f"Dataset manifest exceeds {MAX_DATASET_MANIFEST_BYTES} bytes: {path}"
+            )
+        try:
+            content = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"Dataset manifest must be valid UTF-8: {path}") from e
+        return cls.from_toml(content)
 
     def to_toml(self) -> str:
         """Serialize the manifest to TOML format with proper field ordering.
