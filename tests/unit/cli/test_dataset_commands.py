@@ -1,12 +1,15 @@
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import click
 import pytest
 from typer.main import get_command
 from typer.testing import CliRunner
 
+from harbor.api.client import HarborAPIError
+from harbor.cli.datasets import datasets_app
 from harbor.cli.main import app
 from harbor.models.registry import DatasetSummary
 
@@ -163,7 +166,9 @@ def test_list_datasets_json_empty_registry() -> None:
     assert json.loads(result.stdout) == []
 
 
-@pytest.mark.parametrize("options", [["--page", "0"], ["--limit", "0"]])
+@pytest.mark.parametrize(
+    "options", [["--page", "0"], ["--limit", "0"], ["--page", "-1"], ["--limit", "-1"]]
+)
 def test_list_datasets_rejects_nonpositive_pagination(options: list[str]) -> None:
     with patch("harbor.registry.client.package.PackageDatasetClient") as client:
         result = CliRunner().invoke(app, ["datasets", "list", *options])
@@ -178,3 +183,217 @@ def test_list_datasets_rejects_page_past_end() -> None:
         result = CliRunner().invoke(app, ["datasets", "list", "--json", "--page", "2"])
 
     assert result.exit_code == 2
+
+
+@pytest.mark.parametrize("command", ["list", "download"])
+@pytest.mark.parametrize("option", ["--repo", "--registry-url"])
+@pytest.mark.parametrize("value", ["", " ", "a\x00b", "a\nb", "a\x7fb", "a\x85b"])
+def test_dataset_registry_options_reject_invalid_text(
+    command: str, option: str, value: str
+) -> None:
+    args = [command]
+    if command == "download":
+        args.append("demo")
+    with (
+        patch("harbor.registry.client.factory.RegistryClientFactory.create") as factory,
+        patch("harbor.cli.download._download_dataset", new_callable=AsyncMock) as fetch,
+    ):
+        result = CliRunner().invoke(datasets_app, [*args, option, value])
+
+    assert result.exit_code == 2
+    factory.assert_not_called()
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "dataset", ["", " ", "@v1", "demo@", "demo@ ", " @v1", "d\x00emo", "demo@v\x9f1"]
+)
+def test_download_rejects_invalid_dataset_reference(dataset: str) -> None:
+    with patch(
+        "harbor.cli.download._download_dataset", new_callable=AsyncMock
+    ) as fetch:
+        result = CliRunner().invoke(datasets_app, ["download", dataset])
+
+    assert result.exit_code == 2
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize(("dataset", "version"), [("demo", None), ("demo@v1", "v1")])
+def test_download_preserves_valid_reference(dataset: str, version: str | None) -> None:
+    with patch(
+        "harbor.cli.download._download_dataset", new_callable=AsyncMock
+    ) as fetch:
+        result = CliRunner().invoke(
+            datasets_app, ["download", dataset, "--repo", "acme/registry@main"]
+        )
+
+    assert result.exit_code == 0, result.exception
+    fetch.assert_awaited_once_with(
+        name="demo",
+        version=version,
+        overwrite=False,
+        output_dir=Path("."),
+        registry_url=None,
+        registry_path=None,
+        export=True,
+        repo="acme/registry@main",
+    )
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--repo", "acme/[bold]registry"),
+        ("--registry-url", "https://example.com/[bold]registry"),
+        ("--registry-path", "[bold]registry.json"),
+    ],
+)
+def test_list_registry_banner_preserves_literal_text(flag: str, value: str) -> None:
+    with patch(
+        "harbor.registry.client.factory.RegistryClientFactory.create"
+    ) as factory:
+        factory.return_value.list_datasets = AsyncMock(return_value=[])
+        result = CliRunner().invoke(datasets_app, ["list", flag, value])
+
+    assert result.exit_code == 0, result.exception
+    assert value in result.stdout
+
+
+def test_list_registry_error_preserves_literal_text() -> None:
+    error = RuntimeError("Registry [bold]unavailable")
+    with patch(
+        "harbor.registry.client.factory.RegistryClientFactory.create"
+    ) as factory:
+        factory.return_value.list_datasets = AsyncMock(side_effect=error)
+        result = CliRunner().invoke(datasets_app, ["list", "--legacy"])
+
+    assert result.exception is error
+    assert str(error) in result.stdout
+
+
+@pytest.mark.parametrize(
+    "package",
+    [
+        "",
+        " ",
+        "demo",
+        "/",
+        "/demo",
+        "org/",
+        "org/demo/other",
+        "o rg/demo",
+        "org/de mo",
+        "org/de\x00mo",
+        "org/de\x7fmo",
+        "org/de\x85mo",
+        "org/de\u2003mo",
+    ],
+)
+def test_visibility_rejects_invalid_package_format(package: str) -> None:
+    with patch("harbor.api.client.create_client") as create_client:
+        result = CliRunner().invoke(datasets_app, ["visibility", package])
+
+    assert result.exit_code == 1
+    create_client.assert_not_called()
+
+
+def _visibility_client(**package_methods: AsyncMock) -> MagicMock:
+    client = MagicMock()
+    client.packages = SimpleNamespace(**package_methods)
+    client.__aenter__.return_value = client
+    return client
+
+
+@pytest.mark.parametrize("found", [False, True])
+def test_visibility_query_preserves_literal_text_and_closes(found: bool) -> None:
+    package = "acme/[bold]demo"
+    current = "[italic]private"
+    client = _visibility_client(
+        get=AsyncMock(
+            return_value=SimpleNamespace(visibility=current) if found else None
+        )
+    )
+    with patch("harbor.api.client.create_client", return_value=client):
+        result = CliRunner().invoke(datasets_app, ["visibility", package])
+
+    assert result.exit_code == (0 if found else 1)
+    assert package in result.stdout
+    if found:
+        assert current in result.stdout
+    client.packages.get.assert_awaited_once_with(
+        organization_name="acme", name="[bold]demo"
+    )
+    client.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.parametrize("flag", ["--public", "--toggle"])
+@pytest.mark.parametrize("proceed", [False, True])
+def test_visibility_prompt_and_result_preserve_literal_text_and_close(
+    flag: str, proceed: bool
+) -> None:
+    package = "acme/[bold]demo"
+    old, new = "[italic]private", "[bold]public"
+    client = _visibility_client(
+        get=AsyncMock(return_value=SimpleNamespace(visibility="private")),
+        get_private_task_count=AsyncMock(return_value=1),
+        set_visibility=AsyncMock(
+            return_value=SimpleNamespace(
+                old_visibility=old, new_visibility=new, cascaded_packages=["task"]
+            )
+        ),
+    )
+    with (
+        patch("harbor.api.client.create_client", return_value=client),
+        patch("harbor.api.client.require_api_credential"),
+    ):
+        result = CliRunner().invoke(
+            datasets_app,
+            ["visibility", package, flag],
+            input="y\n" if proceed else "n\n",
+        )
+
+    assert result.exit_code == 0, result.exception
+    assert package in result.stdout
+    if proceed:
+        assert old in result.stdout
+        assert result.stdout.count(new) == 2
+        client.packages.set_visibility.assert_awaited_once_with(
+            organization_name="acme",
+            name="[bold]demo",
+            visibility="public" if flag == "--public" else None,
+            toggle=flag == "--toggle",
+            cascade=True,
+        )
+    else:
+        client.packages.set_visibility.assert_not_awaited()
+    client.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.parametrize("credential_failure", [False, True])
+def test_visibility_errors_preserve_literal_text_and_close(
+    credential_failure: bool,
+) -> None:
+    message = "[bold]unavailable"
+    client = _visibility_client(
+        set_visibility=AsyncMock(
+            side_effect=HarborAPIError(status_code=500, body={"detail": message})
+        ),
+    )
+    with (
+        patch("harbor.api.client.create_client", return_value=client),
+        patch(
+            "harbor.api.client.require_api_credential",
+            side_effect=RuntimeError(message) if credential_failure else None,
+        ),
+    ):
+        result = CliRunner().invoke(
+            datasets_app, ["visibility", "acme/demo", "--private"]
+        )
+
+    assert result.exit_code == 1
+    assert message in result.stdout
+    if credential_failure:
+        client.packages.set_visibility.assert_not_awaited()
+    else:
+        client.packages.set_visibility.assert_awaited_once()
+    client.__aexit__.assert_awaited_once()

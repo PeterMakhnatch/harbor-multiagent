@@ -148,6 +148,7 @@ def _patch_sdk(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     db.get_access = AsyncMock()
     db.update_organization_access = AsyncMock()
     client = MagicMock()
+    client.__aenter__.return_value = client
     client.packages = db
     client.organizations.get_by_name = AsyncMock(
         side_effect=lambda *, name: SimpleNamespace(id=name)

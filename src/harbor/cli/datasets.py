@@ -5,6 +5,7 @@ from typing import Annotated
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 from typer import Argument, BadParameter, Option, Typer
 
 from harbor.cli.add import add_command
@@ -23,6 +24,21 @@ datasets_app.command(name="remove", help="Remove tasks from a dataset.toml.")(
     remove_command
 )
 console = Console()
+
+
+def _is_nonblank_text(value: str) -> bool:
+    return bool(value.strip()) and not any(
+        ord(char) < 32 or 127 <= ord(char) <= 159 for char in value
+    )
+
+
+def _validate_registry_options(repo: str | None, registry_url: str | None) -> None:
+    for option, value in (("--repo", repo), ("--registry-url", registry_url)):
+        if value is not None and not _is_nonblank_text(value):
+            raise BadParameter(
+                "Must be non-blank and contain no control characters.",
+                param_hint=option,
+            )
 
 
 @datasets_app.command(name="list")
@@ -81,6 +97,8 @@ def list_datasets(
     """
     from harbor.registry.client.factory import RegistryClientFactory
 
+    _validate_registry_options(repo, registry_url)
+
     try:
         if repo is not None and registry_url is not None:
             console.print(
@@ -96,11 +114,15 @@ def list_datasets(
 
         if not as_json:
             if repo is not None:
-                console.print(f"[blue]Using git repo registry: {repo}[/blue]\n")
+                console.print(Text(f"Using git repo registry: {repo}\n", style="blue"))
             elif registry_path is not None:
-                console.print(f"[blue]Using local registry: {registry_path}[/blue]\n")
+                console.print(
+                    Text(f"Using local registry: {registry_path}\n", style="blue")
+                )
             elif registry_url is not None:
-                console.print(f"[blue]Using remote registry: {registry_url}[/blue]\n")
+                console.print(
+                    Text(f"Using remote registry: {registry_url}\n", style="blue")
+                )
             elif legacy:
                 console.print("[blue]Using default Harbor registry[/blue]\n")
             else:
@@ -179,7 +201,7 @@ def list_datasets(
             )
 
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(Text(f"Error: {e}", style="red"))
         raise
 
 
@@ -290,6 +312,17 @@ def download(
     """
     from harbor.cli.download import _download_dataset, _resolve_export_mode
 
+    _validate_registry_options(repo, registry_url)
+    name, separator, version_part = dataset.partition("@")
+    version = version_part if separator else None
+    if not _is_nonblank_text(name) or (
+        version is not None and not _is_nonblank_text(version)
+    ):
+        raise BadParameter(
+            "Dataset name and any version must be non-blank and contain no control characters.",
+            param_hint="dataset",
+        )
+
     export_mode = _resolve_export_mode(export, cache)
 
     # Default to export mode
@@ -299,12 +332,6 @@ def download(
     # In export mode, default output dir to current directory
     if export_mode and output_dir is None:
         output_dir = Path(".")
-
-    if "@" in dataset:
-        name, version = dataset.split("@", 1)
-    else:
-        name = dataset
-        version = None
 
     run_async(
         _download_dataset(
@@ -347,6 +374,7 @@ def visibility(
     from harbor.api.client import HarborAPIError, create_client
     from harbor.api.client import require_api_credential
     from harbor.auth.errors import AuthenticationError
+    from harbor_client import AsyncHarborAPIClient
 
     flags = sum([public, private, toggle])
     if flags > 1:
@@ -355,22 +383,28 @@ def visibility(
         )
         raise SystemExit(1)
 
-    if "/" not in package:
+    org, separator, name = package.partition("/")
+    if (
+        not _is_nonblank_text(package)
+        or not separator
+        or not org
+        or not name
+        or "/" in name
+        or any(char.isspace() for char in package)
+    ):
         console.print("[red]Error: package must be in 'org/name' format.[/red]")
         raise SystemExit(1)
 
-    org, name = package.split("/", 1)
-
-    async def _run() -> None:
-        client = create_client()
-
+    async def _update_visibility(client: AsyncHarborAPIClient) -> None:
         if flags == 0:
             package_info = await client.packages.get(organization_name=org, name=name)
             current = package_info.visibility if package_info is not None else None
             if current is None:
-                console.print(f"[red]Error: package '{package}' not found.[/red]")
+                console.print(
+                    Text(f"Error: package '{package}' not found.", style="red")
+                )
                 raise SystemExit(1)
-            console.print(f"{package}: {current}")
+            console.print(Text(f"{package}: {current}"))
             return
 
         vis: str | None = None
@@ -383,7 +417,9 @@ def visibility(
             if private_count > 0:
                 answer = console.input(
                     f'Setting dataset "{package}" to public will also make '
-                    f"{private_count} private task(s) public. Proceed? (y/N): "
+                    f"{private_count} private task(s) public. Proceed? (y/N): ",
+                    markup=False,
+                    emoji=False,
                 )
                 if answer.strip().lower() != "y":
                     console.print("Aborted.")
@@ -399,7 +435,9 @@ def visibility(
                 if private_count > 0:
                     answer = console.input(
                         f'Toggling dataset "{package}" to public will also make '
-                        f"{private_count} private task(s) public. Proceed? (y/N): "
+                        f"{private_count} private task(s) public. Proceed? (y/N): ",
+                        markup=False,
+                        emoji=False,
                     )
                     if answer.strip().lower() != "y":
                         console.print("Aborted.")
@@ -411,7 +449,7 @@ def visibility(
         try:
             require_api_credential()
         except RuntimeError as exc:
-            console.print(f"[red]{exc}[/red]")
+            console.print(Text(str(exc), style="red"))
             raise SystemExit(1)
 
         result = await client.packages.set_visibility(
@@ -424,11 +462,18 @@ def visibility(
         old = result.old_visibility
         new = result.new_visibility
         cascaded_packages = result.cascaded_packages
-        console.print(f"[green]Visibility changed: {old} → {new}[/green]")
+        console.print(Text(f"Visibility changed: {old} → {new}", style="green"))
         if cascaded_packages:
             console.print(
-                f"[green]Also updated {len(cascaded_packages)} linked task(s) to {new}.[/green]"
+                Text(
+                    f"Also updated {len(cascaded_packages)} linked task(s) to {new}.",
+                    style="green",
+                )
             )
+
+    async def _run() -> None:
+        async with create_client() as client:
+            await _update_visibility(client)
 
     try:
         run_async(_run())

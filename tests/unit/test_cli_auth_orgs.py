@@ -21,6 +21,74 @@ ROW = Organization(
 
 
 class TestOrgsList:
+    @pytest.mark.parametrize("option", ["search", "columns"])
+    @pytest.mark.parametrize(
+        "value",
+        ["", "  ", "name\x00", "name\n", "name\x7f", "name\x85", "name\x9f"],
+    )
+    def test_invalid_text_options_rejected_before_resolution(
+        self, option, value, capsys
+    ) -> None:
+        with (
+            patch("harbor.cli.hub._resolve_columns") as resolve,
+            patch("harbor.auth.orgs.list_organizations", AsyncMock()) as load,
+            pytest.raises(Exit) as exc_info,
+        ):
+            list_orgs(**{option: value})
+
+        resolve.assert_not_called()
+        load.assert_not_called()
+        assert exc_info.value.exit_code == 1
+        assert f"--{option}" in capsys.readouterr().err
+
+    def test_unknown_column_error_is_literal(self, capsys, monkeypatch) -> None:
+        monkeypatch.setenv("COLUMNS", "200")
+        with (
+            patch("harbor.auth.orgs.list_organizations", AsyncMock()) as load,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            list_orgs(columns="name,[bold]unknown[/bold]")
+
+        load.assert_not_called()
+        assert exc_info.value.code == 1
+        output = capsys.readouterr().out
+        assert "[bold]unknown[/bold]" in output
+        assert "Valid columns: name, display_name, role, joined" in output
+
+    @pytest.mark.parametrize("mode", ["rich", "tsv", "json", "quiet"])
+    def test_markup_in_server_fields_stays_literal(
+        self, mode, capsys, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("COLUMNS", "200")
+        monkeypatch.setattr("sys.stdout.isatty", lambda: mode == "rich")
+        row = ROW.model_copy(
+            update={
+                "name": "[bold]name[/bold]",
+                "display_name": "[bold]display[/bold]",
+                "created_at": "[bold]joined[/bold]",
+            }
+        )
+        with patch(
+            "harbor.auth.orgs.list_organizations", AsyncMock(return_value=[row])
+        ):
+            list_orgs(as_json=mode == "json", quiet=mode == "quiet")
+
+        output = capsys.readouterr().out
+        if mode == "json":
+            assert json.loads(output) == [row.model_dump(mode="json")]
+        elif mode == "quiet":
+            assert output == f"{row.name}\n"
+        elif mode == "tsv":
+            assert output.splitlines()[1].split("\t") == [
+                row.name,
+                row.display_name,
+                row.role,
+                row.created_at,
+            ]
+        else:
+            for field in ("name", "display", "joined"):
+                assert f"[bold]{field}[/bold]" in output
+
     def test_not_authenticated_exits_nonzero(self, capsys) -> None:
         with (
             patch(

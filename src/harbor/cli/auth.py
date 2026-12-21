@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 from collections.abc import Awaitable
 from typing import Annotated, Literal
@@ -19,6 +20,18 @@ auth_app.add_typer(org_app, name="org", help="Manage organizations.")
 SSH_ENV_VARS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
 
 
+def _validate_text(value: str, label: str) -> None:
+    if not value.strip() or any(
+        ord(char) < 32 or 127 <= ord(char) <= 159 for char in value
+    ):
+        echo(f"{label} must be non-blank and contain no control characters.", err=True)
+        raise Exit(1)
+
+
+def _redact_keys(message: str) -> str:
+    return re.sub(r"(sk-harbor-[^\s_]*)_\S+", r"\1…", message)
+
+
 def _run_authenticated[T](coro: Awaitable[T], action: str) -> T:
     """Run an API command, reporting credential and API failures in one line."""
     from harbor.api.client import HarborAPIError, api_error_message
@@ -35,10 +48,10 @@ def _run_authenticated[T](coro: Awaitable[T], action: str) -> T:
                 raise_rejected_credential(*resolved, ApiKeyRejectedError(401))
             raise AuthenticationError(api_error_message(exc)) from exc
     except NotAuthenticatedError as exc:
-        echo(str(exc))
+        echo(_redact_keys(str(exc)))
         raise Exit(1) from None
     except AuthenticationError as exc:
-        echo(f"Could not {action}: {exc}", err=True)
+        echo(f"Could not {action}: {_redact_keys(str(exc))}", err=True)
         raise Exit(1) from None
 
 
@@ -71,6 +84,17 @@ def login(
 ) -> None:
     """Authenticate with Harbor via GitHub OAuth."""
 
+    if callback_url is not None:
+        from urllib.parse import urlparse
+
+        _validate_text(callback_url, "--callback-url")
+        if callback_url.strip().startswith(("http://", "https://")):
+            try:
+                urlparse(callback_url.strip())
+            except ValueError:
+                echo("Invalid OAuth callback URL.", err=True)
+                raise Exit(1) from None
+
     async def _login():
         from harbor.auth.credentials import get_env_api_key
         from harbor.auth.flows import login as run_login
@@ -98,8 +122,14 @@ def login(
                 allow_manual=is_interactive and callback_url is None,
             )
         except AuthenticationError as exc:
-            echo(f"Login failed: {exc}")
-            raise Exit(1)
+            if callback_url is not None:
+                echo(
+                    "Login failed: Could not complete the pasted callback. "
+                    "Run `harbor auth login` to start sign-in again."
+                )
+            else:
+                echo(f"Login failed: {_redact_keys(str(exc))}")
+            raise Exit(1) from None
         echo(f"Logged in as {username}")
         echo(f"Visit {HARBOR_REGISTRY_WEBSITE_URL}/profile to create and manage orgs.")
 
@@ -116,8 +146,8 @@ def logout() -> None:
         try:
             await run_logout()
         except AuthenticationError as exc:
-            echo(f"Logout failed: {exc}", err=True)
-            raise Exit(1)
+            echo(f"Logout failed: {_redact_keys(str(exc))}", err=True)
+            raise Exit(1) from None
         echo("Logged out")
 
     run_async(_logout())
@@ -135,8 +165,11 @@ def status() -> None:
             try:
                 verified = await verify_credential()
             except AuthenticationError as exc:
-                echo(f"Could not verify HARBOR_API_KEY: {exc}", err=True)
-                raise Exit(1)
+                echo(
+                    f"Could not verify HARBOR_API_KEY: {_redact_keys(str(exc))}",
+                    err=True,
+                )
+                raise Exit(1) from None
             if not verified:
                 echo(
                     "HARBOR_API_KEY was rejected (revoked, expired or invalid).",
@@ -157,8 +190,11 @@ def status() -> None:
         try:
             verified = await verify_credential()
         except AuthenticationError as exc:
-            echo(f"Could not verify your credentials: {exc}", err=True)
-            raise Exit(1)
+            echo(
+                f"Could not verify your credentials: {_redact_keys(str(exc))}",
+                err=True,
+            )
+            raise Exit(1) from None
         if not verified:
             echo("Not authenticated. Run `harbor auth login`.")
             return
@@ -211,11 +247,18 @@ def list_orgs(
     (try --columns help).
     """
     from rich.console import Console
+    from rich.markup import escape
     from rich.table import Table
+    from rich.text import Text
 
     from harbor.auth.orgs import Organization, list_organizations
     from harbor.cli.hub import _Column, _resolve_columns
     from harbor.cli.utils import fmt_timestamp
+
+    if search is not None:
+        _validate_text(search, "--search")
+    if columns is not None:
+        _validate_text(columns, "--columns")
 
     org_columns: list[_Column[Organization]] = [
         _Column(
@@ -235,7 +278,9 @@ def list_orgs(
         _Column("joined", "Joined", lambda o: fmt_timestamp(o.created_at)),
     ]
     cols = _resolve_columns(
-        org_columns, ["name", "display_name", "role", "joined"], columns
+        org_columns,
+        ["name", "display_name", "role", "joined"],
+        escape(_redact_keys(columns)) if columns is not None else None,
     )
 
     async def _load() -> list[Organization]:
@@ -302,7 +347,7 @@ def list_orgs(
             overflow=col_overflow,
         )
     for row in rows:
-        table.add_row(*(col.value(row) for col in cols))
+        table.add_row(*(Text(col.value(row)) for col in cols))
     console.print(table)
 
 
@@ -315,6 +360,7 @@ def list_keys() -> None:
 
         from rich.console import Console
         from rich.table import Table
+        from rich.text import Text
 
         from harbor.auth.flows import auth_status
         from harbor.auth.keys import list_api_keys
@@ -351,7 +397,7 @@ def list_keys() -> None:
             if own_prefix and row.get("key_prefix") == own_prefix:
                 name += " (this machine)"
             key_display = f"{row.get('key_prefix') or ''}…{row.get('last4') or ''}"
-            table.add_row(
+            cells = (
                 name,
                 key_display,
                 fmt_timestamp(row.get("created_at")),
@@ -361,6 +407,7 @@ def list_keys() -> None:
                 else "never",
                 _status_of(row),
             )
+            table.add_row(*(Text(cell) for cell in cells))
         Console().print(table)
 
     _run_authenticated(_list(), "list API keys")
@@ -378,6 +425,8 @@ def revoke(
 ) -> None:
     """Revoke one of your personal API keys."""
 
+    _validate_text(key, "Key reference")
+
     async def _revoke():
         from harbor.auth.credentials import (
             normalize_key_reference,
@@ -387,8 +436,8 @@ def revoke(
         from harbor.auth.keys import revoke_api_key
 
         key_id = normalize_key_reference(key)
-        if key_id is None:
-            echo("No key id provided.")
+        if key_id is None or not key_id.strip():
+            echo("No key id provided.", err=True)
             raise Exit(1)
 
         stored = read_stored_credentials()
@@ -397,8 +446,8 @@ def revoke(
             try:
                 await run_logout()
             except AuthenticationError as exc:
-                echo(f"Revocation failed: {exc}", err=True)
-                raise Exit(1)
+                echo(f"Revocation failed: {_redact_keys(str(exc))}", err=True)
+                raise Exit(1) from None
             echo(
                 "Revoked the key used by this machine; you are now logged out. "
                 "Run `harbor auth login` to sign in again."
@@ -406,12 +455,12 @@ def revoke(
             return
 
         if await revoke_api_key(key_id):
-            echo(f"Revoked API key {key_id}.")
+            echo(f"Revoked API key {_redact_keys(key_id)}.")
         else:
             echo(
-                f"No active API key matched {key_id!r}. "
+                f"No active API key matched {_redact_keys(key_id)!r}. "
                 "Use `harbor auth key list` to see your keys."
             )
             raise Exit(1)
 
-    run_async(_revoke())
+    _run_authenticated(_revoke(), "revoke API key")
