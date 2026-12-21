@@ -1,7 +1,11 @@
 import copy
 import json
+import math
+import os
 import shlex
+import stat
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Annotated, Any, override
 
 from pydantic import Field
@@ -34,8 +38,25 @@ from harbor.models.trajectories import (
 )
 from harbor.utils.trajectory_utils import format_trajectory_json
 
-
 _WEB_TOOLS = ("websearch", "webfetch")
+
+
+def _as_dict(value: object) -> dict[Any, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _token_count(value: object) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _cost_usd(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    try:
+        cost = float(value)
+    except OverflowError:
+        return 0.0
+    return cost if math.isfinite(cost) and cost >= 0 else 0.0
 
 
 class MiMoOptions(InstalledAgentOptions):
@@ -178,30 +199,47 @@ class MiMo(BaseInstalledAgent):
     @staticmethod
     def _millis_to_iso(timestamp_ms: int | float | None) -> str | None:
         """Convert a millisecond Unix timestamp to ISO 8601 string."""
-        if timestamp_ms is None:
+        if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, (int, float)):
             return None
         try:
+            if not math.isfinite(timestamp_ms):
+                return None
             return datetime.fromtimestamp(
                 timestamp_ms / 1000, tz=timezone.utc
             ).isoformat()
-        except (OSError, ValueError, OverflowError):
+        except (OSError, ValueError, OverflowError, TypeError):
+            return None
+
+    def _contained_file(self, path: Path) -> Path | None:
+        try:
+            root = self.logs_dir.resolve(strict=False)
+            path = path.resolve(strict=True)
+            return path if path.is_relative_to(root) and path.is_file() else None
+        except (OSError, RuntimeError):
             return None
 
     def _parse_stdout(self) -> list[dict[str, Any]]:
         """Read and parse JSON lines from the mimo stdout file."""
-        output_path = self.logs_dir / self._OUTPUT_FILENAME
-        if not output_path.exists():
+        output_path = self._contained_file(self.logs_dir / self._OUTPUT_FILENAME)
+        if output_path is None:
             return []
 
         events: list[dict[str, Any]] = []
-        for line in output_path.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(output_path, flags | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(fd, encoding="utf-8", errors="replace") as stdout:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return []
+                for line in stdout:
+                    try:
+                        obj = json.loads(line)
+                    except (json.JSONDecodeError, RecursionError):
+                        continue
+                    if isinstance(obj, dict):
+                        events.append(obj)
+        except (OSError, UnicodeError):
+            return []
         return events
 
     def _error_messages(self) -> list[str]:
@@ -236,7 +274,7 @@ class MiMo(BaseInstalledAgent):
         session_id: str | None = None
         for event in events:
             sid = event.get("sessionID")
-            if sid:
+            if isinstance(sid, str) and sid:
                 session_id = sid
                 break
 
@@ -280,24 +318,28 @@ class MiMo(BaseInstalledAgent):
             timestamp = self._millis_to_iso(turn.get("timestamp"))
 
             for part in turn["parts"]:
+                if not isinstance(part, dict):
+                    continue
                 ptype = part.get("type")
 
                 if ptype == "text":
                     text = part.get("text", "")
-                    if text:
+                    if isinstance(text, str) and text:
                         text_parts.append(text)
 
                 elif ptype == "reasoning":
                     reasoning = part.get("text", "")
-                    if reasoning:
+                    if isinstance(reasoning, str) and reasoning:
                         reasoning_parts.append(reasoning)
 
                 elif ptype == "tool":
-                    state = part.get("state", {})
+                    state = _as_dict(part.get("state"))
                     tool_name = part.get("tool", "")
                     tool_input = state.get("input", {})
                     tool_output = state.get("output")
                     call_id = part.get("callID", part.get("id", ""))
+                    if not isinstance(tool_name, str) or not isinstance(call_id, str):
+                        continue
 
                     if not isinstance(tool_input, dict):
                         tool_input = {"value": tool_input} if tool_input else {}
@@ -319,15 +361,15 @@ class MiMo(BaseInstalledAgent):
                         )
 
             # Extract metrics from step_finish
-            finish = turn.get("finish", {})
-            tokens = finish.get("tokens", {})
-            cost = finish.get("cost", 0) or 0
-            input_tok = tokens.get("input", 0) or 0
-            output_tok = tokens.get("output", 0) or 0
-            reasoning_tok = tokens.get("reasoning", 0) or 0
-            cache = tokens.get("cache", {})
-            cache_read = cache.get("read", 0) or 0
-            cache_write = cache.get("write", 0) or 0
+            finish = _as_dict(turn.get("finish"))
+            tokens = _as_dict(finish.get("tokens"))
+            cost = _cost_usd(finish.get("cost"))
+            input_tok = _token_count(tokens.get("input"))
+            output_tok = _token_count(tokens.get("output"))
+            reasoning_tok = _token_count(tokens.get("reasoning"))
+            cache = _as_dict(tokens.get("cache"))
+            cache_read = _token_count(cache.get("read"))
+            cache_write = _token_count(cache.get("write"))
 
             total_cost += cost
             total_input_tokens += input_tok + cache_read
@@ -385,7 +427,7 @@ class MiMo(BaseInstalledAgent):
             total_prompt_tokens=total_input_tokens or None,
             total_completion_tokens=total_output_tokens or None,
             total_cached_tokens=total_cache_read or None,
-            total_cost_usd=total_cost if total_cost else None,
+            total_cost_usd=(total_cost or None) if math.isfinite(total_cost) else None,
             total_steps=len(steps),
         )
 
@@ -405,35 +447,33 @@ class MiMo(BaseInstalledAgent):
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Parse mimo stdout and convert to ATIF trajectory."""
         events = self._parse_stdout()
-        if not events:
-            return
-
         try:
             trajectory = self._convert_events_to_trajectory(events)
         except Exception:
             self.logger.exception("Failed to convert mimo events to trajectory")
-            return
+            trajectory = None
 
-        if not trajectory:
-            return
-
-        trajectory_path = self.logs_dir / "trajectory.json"
-        try:
-            trajectory_path.write_text(
-                format_trajectory_json(trajectory.to_json_dict())
-            )
-            self.logger.debug(f"Wrote mimo trajectory to {trajectory_path}")
-        except OSError as exc:
-            self.logger.debug(
-                f"Failed to write trajectory file {trajectory_path}: {exc}"
-            )
-
-        if trajectory.final_metrics:
+        if trajectory and trajectory.final_metrics:
             fm = trajectory.final_metrics
             context.cost_usd = fm.total_cost_usd
             context.n_input_tokens = fm.total_prompt_tokens or 0
             context.n_output_tokens = fm.total_completion_tokens or 0
             context.n_cache_tokens = fm.total_cached_tokens or 0
+
+        try:
+            # Join the fixed filename to the resolved parent, never resolve the leaf.
+            trajectory_path = self.logs_dir.resolve(strict=True) / "trajectory.json"
+            if trajectory_path.is_symlink() or trajectory_path.is_file():
+                trajectory_path.unlink()
+            if trajectory is None:
+                return
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(trajectory_path, flags, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(format_trajectory_json(trajectory.to_json_dict()))
+            self.logger.debug(f"Wrote mimo trajectory to {trajectory_path}")
+        except (OSError, RuntimeError) as exc:
+            self.logger.debug(f"Failed to write mimo trajectory: {exc}")
 
     def _build_register_skills_command(self) -> str | None:
         """Return a shell command that copies skills to MiMoCode's skills directory."""
