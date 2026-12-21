@@ -5,8 +5,12 @@ grok CLI (v0.2.91) to ``~/.grok/sessions/<encoded-cwd>/<session-id>/``.
 """
 
 import json
+from pathlib import Path
 
-from harbor.agents.installed.grok_build import GrokBuild
+import pytest
+from pydantic import ValidationError
+
+from harbor.agents.installed.grok_build import GrokBuild, GrokUsage
 from harbor.models.agent.context import AgentContext
 
 MODEL = "xai/grok-4.5"
@@ -48,9 +52,9 @@ def _write_session(agent, messages):
     """Write messages as this agent's synced chat_history.jsonl."""
     session_dir = agent.logs_dir / "sessions" / "%2Fapp" / agent._session_id
     session_dir.mkdir(parents=True)
-    (session_dir / "chat_history.jsonl").write_text(
-        "\n".join(json.dumps(message) for message in messages)
-    )
+    path = session_dir / "chat_history.jsonl"
+    path.write_text("\n".join(json.dumps(message) for message in messages))
+    return path
 
 
 class TestGrokBuildTrajectoryConversion:
@@ -226,6 +230,8 @@ class TestGrokBuildTrajectoryConversion:
         messages = [
             _user("hello"),
             {"type": "some_future_type", "data": "x"},
+            None,
+            [],
             _assistant("hi"),
         ]
 
@@ -280,3 +286,183 @@ class TestGrokBuildPopulateContext:
         agent.populate_context_post_run(AgentContext())
 
         assert not (temp_dir / "trajectory.json").exists()
+
+    @pytest.mark.parametrize("history", [None, b"not JSON\nnull\n"])
+    def test_missing_or_corrupt_history_removes_stale_trajectory(
+        self, temp_dir, history
+    ):
+        agent = GrokBuild(logs_dir=temp_dir, model_name=MODEL)
+        trajectory = temp_dir / "trajectory.json"
+        trajectory.write_text("stale")
+        if history is not None:
+            _write_session(agent, []).write_bytes(history)
+
+        agent.populate_context_post_run(AgentContext())
+
+        assert not trajectory.exists()
+
+    @pytest.mark.parametrize(
+        "link", ["history", "session", "sessions", "local_session"]
+    )
+    def test_symlinked_history_cannot_supply_trajectory(self, temp_dir, link):
+        logs = temp_dir / "logs"
+        agent = GrokBuild(logs_dir=logs, model_name=MODEL)
+        history = _write_session(agent, [_assistant("not this run")])
+        path = {
+            "history": history,
+            "session": history.parent,
+            "sessions": logs / "sessions",
+            "local_session": history.parent,
+        }[link]
+        target = (logs if link == "local_session" else temp_dir) / "elsewhere"
+        path.rename(target)
+        path.symlink_to(target, target_is_directory=target.is_dir())
+        trajectory = logs / "trajectory.json"
+        trajectory.write_text("stale")
+
+        agent.populate_context_post_run(AgentContext())
+
+        assert agent._find_chat_history_path() is None
+        assert not trajectory.exists()
+
+    def test_history_keeps_only_objects_and_decodes_invalid_utf8(self, temp_dir):
+        agent = GrokBuild(logs_dir=temp_dir, model_name=MODEL)
+        history = _write_session(agent, [_user("first"), 0, [], None, "ignored"])
+        with history.open("ab") as f:
+            f.write(b'\n{"type":"assistant","content":"last\xff"}')
+
+        assert agent._parse_chat_history(history) == [
+            _user("first"),
+            {"type": "assistant", "content": "last\ufffd"},
+        ]
+
+    def test_non_regular_logs_are_ignored(self, temp_dir):
+        agent = GrokBuild(logs_dir=temp_dir, model_name=MODEL)
+        history = _write_session(agent, [])
+        history.unlink()
+        history.mkdir()
+        (temp_dir / "grok-build.txt").mkdir()
+
+        assert agent._find_chat_history_path() is None
+        assert agent._parse_usage_report() == ([], None, None, True)
+
+    def test_escaping_usage_report_cannot_supply_context(self, temp_dir):
+        logs = temp_dir / "logs"
+        agent = GrokBuild(logs_dir=logs, model_name=MODEL)
+        _write_session(agent, [_assistant("done")])
+        target = temp_dir / "other-report"
+        target.write_text(
+            '{"type":"end","usage":{"input_tokens":7},"total_cost_usd":1}'
+        )
+        (logs / "grok-build.txt").symlink_to(target)
+        context = AgentContext()
+
+        agent.populate_context_post_run(context)
+
+        assert context.n_input_tokens is None
+        assert context.cost_usd is None
+        assert (logs / "trajectory.json").is_file()
+
+    def test_exclusive_write_preserves_other_file_and_context(
+        self, temp_dir, monkeypatch
+    ):
+        logs = temp_dir / "logs"
+        agent = GrokBuild(logs_dir=logs, model_name=MODEL)
+        _write_session(agent, [_assistant("done")])
+        (logs / "grok-build.txt").write_text(
+            '{"type":"end","usage":{"input_tokens":7},"total_cost_usd":0.25}'
+        )
+        trajectory = logs / "trajectory.json"
+        other = temp_dir / "other-file"
+        other.write_text("untouched")
+        original_open = Path.open
+
+        def open_after_link_appears(path, *args, **kwargs):
+            if path == trajectory:
+                trajectory.symlink_to(other)
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", open_after_link_appears)
+        context = AgentContext()
+        agent.populate_context_post_run(context)
+
+        assert trajectory.is_symlink()
+        assert other.read_text() == "untouched"
+        assert context.n_input_tokens == 7
+        assert context.cost_usd == 0.25
+
+
+@pytest.mark.parametrize("field", list(GrokUsage.model_fields))
+@pytest.mark.parametrize("value", [True, False, 1.0, "1", -1])
+def test_token_counts_must_be_nonnegative_integers(field, value):
+    with pytest.raises(ValidationError) as exc:
+        GrokUsage.model_validate({field: value})
+    assert exc.value.errors()[0]["loc"] == (field,)
+
+
+@pytest.mark.parametrize("error", [OSError, RuntimeError])
+def test_read_errors_discard_partial_history_and_usage(temp_dir, monkeypatch, error):
+    agent = GrokBuild(logs_dir=temp_dir, model_name=MODEL)
+    history = _write_session(agent, [])
+    (temp_dir / "grok-build.txt").touch()
+
+    def interrupted(path):
+        yield json.dumps(_user("partial"))
+        yield '{"type":"usage","usage":{"input_tokens":3}}'
+        raise error("read interrupted")
+
+    monkeypatch.setattr("harbor.agents.installed.grok_build._iter_lines", interrupted)
+    assert agent._parse_chat_history(history) == []
+    assert agent._parse_usage_report() == ([], None, None, True)
+
+
+@pytest.mark.parametrize("field", ["total_cost_usd_ticks", "total_cost_usd"])
+def test_overflowing_cost_keeps_terminal_usage(temp_dir, field):
+    agent = GrokBuild(logs_dir=temp_dir, model_name=MODEL)
+    event = {"type": "end", "usage": {"input_tokens": 9}, field: 10**500}
+    (temp_dir / "grok-build.txt").write_text(json.dumps(event))
+
+    assert agent._parse_usage_report() == ([], GrokUsage(input_tokens=9), None, True)
+
+
+@pytest.mark.parametrize("rate", [True, False, -1.0, float("nan"), float("inf")])
+def test_invalid_tier_is_not_selected(rate):
+    key = "input_cost_per_token"
+    assert GrokBuild._input_cost_tier(
+        {key: 1.0, f"{key}_above_1k_tokens": rate}, 1000
+    ) == (key, None)
+
+
+@pytest.mark.parametrize("rate", [True, False, -1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "input_cost_per_token",
+        "output_cost_per_token",
+        "cache_creation_input_token_cost",
+        "cache_read_input_token_cost",
+        "input_cost_per_token_above_200k_tokens",
+    ],
+)
+def test_invalid_pricing_does_not_produce_a_cost(temp_dir, monkeypatch, key, rate):
+    import litellm
+
+    agent = GrokBuild(logs_dir=temp_dir, model_name=MODEL)
+    monkeypatch.setitem(litellm.model_cost[MODEL], key, rate)
+    usage = GrokUsage(
+        input_tokens=200_000,
+        output_tokens=1,
+        cache_creation_input_tokens=1,
+        cache_read_input_tokens=1,
+    )
+
+    assert agent._total_cost_usd([usage]) is None
+
+
+@pytest.mark.parametrize("cost", [1e308, -0.01])
+def test_invalid_cost_sum_is_not_published(temp_dir, monkeypatch, cost):
+    import litellm
+
+    agent = GrokBuild(logs_dir=temp_dir, model_name=MODEL)
+    monkeypatch.setattr(litellm, "cost_per_token", lambda **kwargs: (cost, 0.0))
+    assert agent._total_cost_usd([GrokUsage(input_tokens=1)] * 2) is None
