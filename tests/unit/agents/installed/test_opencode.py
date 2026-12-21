@@ -285,11 +285,11 @@ class TestOpenCodeParseStdout:
         agent = OpenCode(
             logs_dir=temp_dir, model_name="anthropic/claude-sonnet-4-5-20250929"
         )
-        content = 'not json\n{"type":"step_start","sessionID":"s1"}\nalso not json\n'
+        content = 'null\n[]\nnot json\n{"type":"step_start","sessionID":"s1"}\nalso not json\n'
         (temp_dir / "opencode.txt").write_text(content)
 
         parsed = agent._parse_stdout()
-        assert len(parsed) == 1
+        assert parsed == [{"type": "step_start", "sessionID": "s1"}]
 
 
 class TestOpenCodeConvertEvents:
@@ -474,6 +474,160 @@ class TestOpenCodeConvertEvents:
         step = trajectory.steps[0]
         assert step.reasoning_content is None
         assert step.message == ""
+
+    @pytest.fixture
+    def convert(self, temp_dir):
+        agent = OpenCode(
+            logs_dir=temp_dir, model_name="anthropic/claude-sonnet-4-5-20250929"
+        )
+        return agent._convert_events_to_trajectory
+
+    def test_unfinished_turn_at_eof_preserves_reasoning_and_tool_call(self, convert):
+        events = [
+            _make_step_start("s1", "m1"),
+            _make_step_finish("s1", "m1", cost=0.02),
+            _make_step_start("s1", "m2"),
+            _make_reasoning("s1", "m2", "Inspect the file."),
+            _make_tool_use("s1", "m2", "read", {"path": "README.md"}, "Contents."),
+        ]
+
+        trajectory = convert(events)
+        first, unfinished = trajectory.steps
+        assert first.metrics.cost_usd == 0.02
+        assert unfinished.reasoning_content == "Inspect the file."
+        assert unfinished.tool_calls[0].tool_call_id == "call_1"
+        assert unfinished.tool_calls[0].arguments == {"path": "README.md"}
+        assert unfinished.observation.results[0].content == "Contents."
+        assert unfinished.metrics is None
+        assert trajectory.final_metrics.total_cost_usd is None
+
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_restart_flushes_only_nonempty_unfinished_turns(self, convert, interrupted):
+        events = [
+            _make_step_start("s1", "m0"),
+            _make_step_start("s1", "m1"),
+        ]
+        if interrupted:
+            events.append(_make_text("s1", "m1", "Interrupted."))
+        events.extend(
+            [
+                _make_step_start("s1", "m2"),
+                _make_text("s1", "m2", "Finished."),
+                _make_step_finish("s1", "m2", cost=0.02),
+                _make_step_start("s1", "m3"),
+            ]
+        )
+
+        trajectory = convert(events)
+        assert [s.message for s in trajectory.steps] == (
+            ["Interrupted.", "Finished."] if interrupted else ["Finished."]
+        )
+        if interrupted:
+            assert trajectory.steps[0].metrics is None
+        assert trajectory.steps[-1].metrics.cost_usd == 0.02
+        assert trajectory.final_metrics.total_cost_usd == (
+            None if interrupted else 0.02
+        )
+
+    @pytest.mark.parametrize("malformed", [None, ["not an object"], "not an object"])
+    def test_malformed_nested_objects_preserve_valid_parts(self, convert, malformed):
+        tool = _make_tool_use("s1", "m1", "read", {}, None)
+        tool["part"]["state"] = malformed
+        first_finish = _make_step_finish("s1", "m1")
+        first_finish["part"]["tokens"] = malformed
+        second_finish = _make_step_finish("s1", "m2")
+        second_finish["part"]["tokens"]["cache"] = malformed
+        trajectory = convert(
+            [
+                _make_step_start("s1", "m1"),
+                {"type": "reasoning", "part": malformed},
+                _make_text("s1", "m1", "Keep this text."),
+                tool,
+                first_finish,
+                _make_step_start("s1", "m2"),
+                second_finish,
+                _make_step_start("s1", "m3"),
+                _make_text("s1", "m3", "Missing finish payload."),
+                {"type": "step_finish", "part": malformed},
+            ]
+        )
+        first, second, third = trajectory.steps
+        assert first.message == "Keep this text."
+        assert first.tool_calls[0].arguments == {}
+        assert first.metrics is None
+        assert second.metrics.prompt_tokens == 100
+        assert second.metrics.cached_tokens is None
+        assert third.message == "Missing finish payload."
+        assert third.metrics is None
+
+    @pytest.mark.parametrize(
+        "bad", [None, True, "12", [], float("nan"), float("inf"), -float("inf"), 1.5]
+    )
+    def test_malformed_token_counts_preserve_valid_counts(self, convert, bad):
+        first = _make_step_finish("s1", "m1")
+        first["part"]["tokens"].update(
+            input=bad, output=7.0, reasoning=bad, cache={"read": bad, "write": bad}
+        )
+        second = _make_step_finish("s1", "m2")
+        second["part"]["tokens"].update(
+            input=10.0, output=bad, reasoning=2.0, cache={"read": 3.0, "write": 4.0}
+        )
+        trajectory = convert(
+            [_make_step_start("s1", "m1"), first, _make_step_start("s1", "m2"), second]
+        )
+        first_metrics, second_metrics = [s.metrics for s in trajectory.steps]
+        assert first_metrics.prompt_tokens == 0
+        assert first_metrics.completion_tokens == 7
+        assert first_metrics.cached_tokens is None
+        assert first_metrics.extra is None
+        assert second_metrics.prompt_tokens == 13
+        assert second_metrics.completion_tokens == 0
+        assert second_metrics.cached_tokens == 3
+        assert second_metrics.extra == {"reasoning_tokens": 2, "cache_write_tokens": 4}
+
+    @pytest.mark.parametrize(
+        ("cost", "usage", "expected_total"),
+        [
+            (None, (0, 0, 0), 0.02),
+            (None, (5, 0, 0), None),
+            (None, (0, 5, 0), None),
+            (None, (0, 0, 5), None),
+            (0, (5, 5, 5), 0.02),
+            (True, (5, 5, 5), None),
+            (False, (5, 5, 5), None),
+            ("0.02", (5, 5, 5), None),
+            ([], (5, 5, 5), None),
+            (float("nan"), (5, 5, 5), None),
+            (float("inf"), (5, 5, 5), None),
+            (-float("inf"), (5, 5, 5), None),
+        ],
+    )
+    def test_only_valid_prices_cover_reported_usage(
+        self, convert, cost, usage, expected_total
+    ):
+        input_tok, output_tok, cache_read = usage
+        trajectory = convert(
+            [
+                _make_step_start("s1", "m1"),
+                _make_step_finish("s1", "m1", cost=0.02),
+                _make_step_start("s1", "m2"),
+                _make_step_finish(
+                    "s1",
+                    "m2",
+                    cost=cost,
+                    input_tok=input_tok,
+                    output_tok=output_tok,
+                    cache_read=cache_read,
+                    reasoning_tok=3,
+                    cache_write=4,
+                ),
+            ]
+        )
+        first, second = trajectory.steps
+        assert first.metrics.cost_usd == 0.02
+        if expected_total is None:
+            assert second.metrics.cost_usd is None
+        assert trajectory.final_metrics.total_cost_usd == expected_total
 
     def test_multiple_turns(self, temp_dir):
         agent = OpenCode(
