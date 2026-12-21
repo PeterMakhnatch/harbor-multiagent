@@ -408,6 +408,103 @@ class TestHermesAtifConversion:
         for i, step in enumerate(trajectory.steps):
             assert step.step_id == i + 1
 
+    def test_malformed_records_do_not_hide_valid_messages(self, temp_dir):
+        agent = Hermes(logs_dir=temp_dir)
+        parts = [
+            1,
+            {"type": "text", "text": ["ignored"]},
+            {"type": "image", "text": "ignored"},
+            {"type": "text", "text": "one"},
+            {"type": "text", "text": "two"},
+        ]
+        lines = [
+            "[" * 10_000 + "]" * 10_000,
+            "null",
+            "[]",
+            '{"messages": 5}',
+            '{"messages": {"role": "user"}}',
+            json.dumps(
+                {
+                    "id": "kept",
+                    "messages": [False, "bad", {"role": "user", "content": parts}],
+                }
+            ),
+            json.dumps({"role": "assistant", "content": parts, "tool_calls": "bad"}),
+            json.dumps({"role": "assistant", "tool_calls": [None, "bad"]}),
+            json.dumps({"role": "user", "content": 42}),
+        ]
+        session = "\n".join(lines)
+        assert agent._extract_native_session_id(session) == "kept"
+        trajectory = agent._convert_hermes_session_to_atif(session, "s")
+        assert [s.message for s in trajectory.steps] == ["one two", "one two", "42"]
+        assert trajectory.steps[1].tool_calls is None
+
+    def test_malformed_tools_preserve_calls_and_observations(self, temp_dir):
+        agent = Hermes(logs_dir=temp_dir)
+        deep_args = "[" * 10_000 + "]" * 10_000
+        args = [5, [6], "[7]", "not JSON", deep_args]
+        session = {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        None,
+                        {"id": 5, "function": []},
+                        *[
+                            {"id": str(i), "function": {"name": 7, "arguments": arg}}
+                            for i, arg in enumerate(args)
+                        ],
+                    ],
+                },
+                None,
+                {
+                    "role": "tool",
+                    "tool_call_id": 5,
+                    "content": [True, {"type": "text", "text": "tool result"}],
+                },
+            ]
+        }
+        trajectory = agent._convert_hermes_session_to_atif(json.dumps(session), "s")
+        (step,) = trajectory.steps
+        first, *rest = step.tool_calls
+        assert isinstance(first.tool_call_id, str) and first.tool_call_id
+        assert first.arguments == {}
+        assert all(call.function_name == "unknown" for call in step.tool_calls)
+        assert [c.arguments for c in rest] == [
+            {"raw": value} for value in (5, [6], [7], "not JSON", deep_args)
+        ]
+        (result,) = step.observation.results
+        assert result.source_call_id is None
+        assert result.content == "tool result"
+
+    @pytest.mark.parametrize("bad", [True, False, -1, 1.5, "3", None, [4], {"n": 2}])
+    def test_invalid_usage_is_not_a_measurement(self, temp_dir, bad):
+        agent = Hermes(logs_dir=temp_dir)
+        messages = [
+            {"role": "assistant", "content": "no usage", "usage": ["not a mapping"]},
+            {
+                "role": "assistant",
+                "content": "invalid",
+                "usage": {"prompt_tokens": bad, "completion_tokens": bad},
+            },
+        ]
+
+        def totals():
+            session = json.dumps({"messages": messages})
+            metrics = agent._convert_hermes_session_to_atif(session, "s").final_metrics
+            return metrics.total_prompt_tokens, metrics.total_completion_tokens
+
+        assert totals() == (None, None)
+        messages.append({"role": "assistant", "usage": {"prompt_tokens": 0}})
+        assert totals() == (0, None)
+        messages.append(
+            {
+                "role": "assistant",
+                "usage": {"prompt_tokens": bad, "completion_tokens": 4},
+            }
+        )
+        assert totals() == (0, 4)
+
 
 class TestHermesPopulateContext:
     """Test populate_context_post_run."""
@@ -496,6 +593,76 @@ class TestHermesPopulateContext:
         trajectory = json.loads((temp_dir / "trajectory.json").read_text())
         assert trajectory["final_metrics"]["total_prompt_tokens"] == 17
         assert trajectory["final_metrics"]["total_completion_tokens"] == 8
+
+    def test_rejects_session_link_outside_logs(self, tmp_path):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        external = tmp_path / "session.jsonl"
+        external.write_text(TestHermesAtifConversion.SAMPLE_SESSION)
+        (logs / "hermes-session.jsonl").symlink_to(external)
+        context = AgentContext()
+        Hermes(logs_dir=logs).populate_context_post_run(context)
+        assert context.n_input_tokens is None
+        assert context.n_output_tokens is None
+        assert not (logs / "trajectory.json").exists()
+
+    def test_replaces_trajectory_link_without_writing_its_target(self, tmp_path):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        (logs / "hermes-session.jsonl").write_text(
+            TestHermesAtifConversion.SAMPLE_SESSION
+        )
+        external = tmp_path / "other-output"
+        external.write_text("untouched")
+        trajectory = logs / "trajectory.json"
+        trajectory.symlink_to(external)
+        Hermes(logs_dir=logs).populate_context_post_run(AgentContext())
+        assert external.read_text() == "untouched"
+        assert not trajectory.is_symlink()
+        assert (
+            json.loads(trajectory.read_text())["steps"][0]["message"]
+            == "Complete the task."
+        )
+
+    @pytest.mark.parametrize("session", [None, "not JSON"])
+    def test_removes_stale_trajectory_even_without_usable_session(
+        self, temp_dir, session
+    ):
+        trajectory = temp_dir / "trajectory.json"
+        trajectory.write_text("stale")
+        if session is not None:
+            (temp_dir / "hermes-session.jsonl").write_text(session)
+        Hermes(logs_dir=temp_dir).populate_context_post_run(AgentContext())
+        assert not trajectory.exists()
+
+    def test_reads_contained_session_link_with_invalid_utf8(self, temp_dir):
+        session = temp_dir / "export.jsonl"
+        session.write_bytes(b'{"role":"user","content":"a\xffb"}')
+        (temp_dir / "hermes-session.jsonl").symlink_to(session)
+        Hermes(logs_dir=temp_dir).populate_context_post_run(AgentContext())
+        trajectory = json.loads((temp_dir / "trajectory.json").read_text())
+        assert trajectory["steps"][0]["message"] == "a\ufffdb"
+
+    def test_write_failure_does_not_lose_usage_or_resume_baseline(self, temp_dir):
+        trajectory = temp_dir / "trajectory.json"
+        trajectory.mkdir()
+        session = temp_dir / "hermes-session.jsonl"
+        session.write_text(TestHermesAtifConversion.SAMPLE_SESSION)
+        agent = Hermes(logs_dir=temp_dir)
+        context = AgentContext()
+        agent.populate_context_post_run(context)
+        assert (context.n_input_tokens, context.n_output_tokens) == (100, 50)
+        assert trajectory.is_dir()
+
+        trajectory.rmdir()
+        agent._last_run_was_resume = True
+        resumed = AgentContext()
+        agent.populate_context_post_run(resumed)
+        assert (resumed.n_input_tokens, resumed.n_output_tokens) == (0, 0)
+        assert (
+            json.loads(trajectory.read_text())["final_metrics"]["total_prompt_tokens"]
+            == 100
+        )
 
 
 class TestHermesSetupAndExport:
