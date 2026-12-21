@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import io
 import logging
 import os
+import re
+import stat
 import sys
 from pathlib import Path
 from uuid import UUID
 
 from dotenv import dotenv_values
 from rich.console import Console
+from rich.markup import escape
 
 from harbor.cli.utils import parse_env_vars, run_async
 from harbor.hosted.config import (
@@ -27,6 +31,29 @@ logger = logging.getLogger(__name__)
 # Agents that drive no model, so a launch naming no credential for them is
 # intentional rather than an omission.
 _NO_CREDENTIAL_AGENTS = frozenset({"oracle", "nop"})
+_MAX_ENV_FILE_BYTES = 4 * 1024 * 1024
+_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]"
+)
+_ENV_VALUE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _literal(value: object) -> str:
+    return _CONTROL_RE.sub(lambda match: ascii(match[0])[1:-1], str(value))
+
+
+def _print_literal(console: Console, text: object, *, style: str | None = None) -> None:
+    console.print(_literal(text), style=style, markup=False, emoji=False)
+
+
+def _check_env_name(name: str) -> None:
+    if not name or "=" in name or _CONTROL_RE.search(name):
+        raise ValueError(f"Invalid environment variable name {name!r}")
+
+
+def _check_env_value(name: str, value: str) -> None:
+    if _ENV_VALUE_CONTROL_RE.search(value):
+        raise ValueError(f"{name} contains NUL or unsupported control characters")
 
 
 def _collect_launch_job_secrets(
@@ -40,13 +67,43 @@ def _collect_launch_job_secrets(
     revoked when the job finishes. The key names are surfaced in the
     pre-launch summary; only names are ever displayed.
     """
-    values = {
-        key: value
-        for key, value in dotenv_values(env_file).items()
-        if key is not None and value
-    }
+    from harbor.hosted.api import ENV_VAR_RE
+
+    def check_file(info: os.stat_result) -> int:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("must be a regular file")
+        if info.st_size > _MAX_ENV_FILE_BYTES:
+            raise ValueError("exceeds the 4 MiB size limit")
+        return info.st_size
+
+    try:
+        check_file(env_file.stat())
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        with open(
+            env_file, "rb", opener=lambda p, flags: os.open(p, flags | nonblock)
+        ) as stream:
+            size = check_file(os.fstat(stream.fileno()))
+            data = stream.read(size + 1)
+        if len(data) > size:
+            raise ValueError("grew while reading")
+        values: dict[str, str] = {}
+        parsed = dotenv_values(stream=io.StringIO(data.decode("utf-8"), newline=None))
+        for key, value in parsed.items():
+            if ENV_VAR_RE.fullmatch(key) is None:
+                raise ValueError(f"Invalid environment variable name {key!r}")
+            if value:
+                _check_env_value(key, value)
+                values[key] = value
+    except (OSError, UnicodeError):
+        _print_literal(console, f"Error: Cannot read {env_file}.", style="red")
+        raise SystemExit(1) from None
+    except ValueError as exc:
+        _print_literal(console, f"Error: Env file {env_file}: {exc}", style="red")
+        raise SystemExit(1) from None
     if not values:
-        console.print(f"[yellow]Env file {env_file} has no values; ignoring.[/yellow]")
+        _print_literal(
+            console, f"Env file {env_file} has no values; ignoring.", style="yellow"
+        )
         return None
     return values
 
@@ -64,31 +121,39 @@ def _parse_launch_secrets(values: list[str], console: Console) -> dict[str, str]
     secrets: dict[str, str] = {}
     for raw in values:
         name, sep, value = raw.partition("=")
-        name = name.strip()
-        if not ENV_VAR_RE.match(name):
+        if _CONTROL_RE.search(name) or not ENV_VAR_RE.fullmatch(name.strip()):
             console.print(
-                f"[red]Error:[/red] --one-off-secret name {name!r} must look like "
-                "ANTHROPIC_API_KEY (uppercase letters, digits, underscores)."
+                f"[red]Error:[/red] --one-off-secret name {escape(repr(name))} must look like "
+                "ANTHROPIC_API_KEY (uppercase letters, digits, underscores).",
+                emoji=False,
             )
             raise SystemExit(1)
+        name = name.strip()
         if name in secrets:
-            console.print(f"[red]Error:[/red] --one-off-secret given twice for {name}.")
+            console.print(
+                f"[red]Error:[/red] --one-off-secret given twice for {escape(name)}."
+            )
             raise SystemExit(1)
         if not sep:
             value = os.environ.get(name, "")
             if not value:
                 console.print(
-                    f"[red]Error:[/red] --one-off-secret {name} reads {name} from your "
+                    f"[red]Error:[/red] --one-off-secret {escape(name)} reads {escape(name)} from your "
                     f"environment, but it is unset or empty. Pass "
-                    f"--one-off-secret {name}=VALUE instead."
+                    f"--one-off-secret {escape(name)}=VALUE instead."
                 )
                 raise SystemExit(1)
         elif not value:
             console.print(
-                f"[red]Error:[/red] --one-off-secret {name}= has an empty value. Drop the "
-                f"'=' to read {name} from your environment."
+                f"[red]Error:[/red] --one-off-secret {escape(name)}= has an empty value. Drop the "
+                f"'=' to read {escape(name)} from your environment."
             )
             raise SystemExit(1)
+        try:
+            _check_env_value(name, value)
+        except ValueError as exc:
+            _print_literal(console, exc, style="red")
+            raise SystemExit(1) from None
         secrets[name] = value
     return secrets
 
@@ -96,12 +161,14 @@ def _parse_launch_secrets(values: list[str], console: Console) -> dict[str, str]
 def _resolve_config_job_secrets(config: HostedJobConfig) -> dict[str, str]:
     resolved: dict[str, str] = {}
     for name, secret in config.job_secrets.items():
+        _check_env_name(secret.from_env)
         value = os.environ.get(secret.from_env)
         if not value:
             raise ValueError(
                 f"{secret.from_env} is unset or empty; it supplies "
                 f"one-off secret {name}"
             )
+        _check_env_value(name, value)
         resolved[name] = value
     return resolved
 
@@ -110,11 +177,11 @@ def _parse_stored_secret_names(
     values: list[str], console: Console
 ) -> list[SecretSelection]:
     """Parse repeatable --stored-secret NAME[@TAG][=AS], never key values."""
-    import re
-
     selections: list[SecretSelection] = []
     try:
         for raw in values:
+            if _CONTROL_RE.search(raw):
+                raise ValueError("--stored-secret expects NAME[@TAG][=AS]")
             match = re.fullmatch(
                 r"([A-Z][A-Z0-9_]{0,63})(?:@([a-z0-9][a-z0-9_-]{0,63}))?(?:=([A-Z][A-Z0-9_]{0,63}))?",
                 raw.strip(),
@@ -130,7 +197,7 @@ def _parse_stored_secret_names(
                 selections, [SecretSelection.model_validate(item)]
             )
     except ValueError as exc:
-        console.print(f"Error: {exc}", style="red", markup=False)
+        _print_literal(console, f"Error: {exc}", style="red")
         raise SystemExit(1) from None
     return selections
 
@@ -150,22 +217,23 @@ def _parse_registry_credential_selections(
     for raw in values:
         host, sep, selector = raw.partition("=")
         host, selector = host.strip(), selector.strip()
-        if not sep or not host or not selector:
+        if not sep or not host or not selector or _CONTROL_RE.search(raw):
             console.print(
                 "[red]Error:[/red] --registry-secret entries look like "
                 "HOST=NAME_OR_ID (e.g. us-east1-docker.pkg.dev=my-puller)."
             )
             raise SystemExit(1)
-        if not GAR_HOST_RE.match(host):
+        if not GAR_HOST_RE.fullmatch(host):
             console.print(
-                f"[red]Error:[/red] --registry-secret host {host!r} must be "
+                f"[red]Error:[/red] --registry-secret host {escape(repr(host))} must be "
                 "a Google Artifact Registry docker host like "
-                "us-east1-docker.pkg.dev."
+                "us-east1-docker.pkg.dev.",
+                emoji=False,
             )
             raise SystemExit(1)
         if host in selections:
             console.print(
-                f"[red]Error:[/red] --registry-secret given twice for {host}."
+                f"[red]Error:[/red] --registry-secret given twice for {escape(host)}."
             )
             raise SystemExit(1)
         selections[host] = selector
@@ -191,6 +259,9 @@ def _route_sensitive_env_to_credentials(config) -> dict[str, str]:
     routed: dict[str, str] = {}
 
     def _drain(env: dict[str, str]) -> None:
+        for key, value in env.items():
+            _check_env_name(key)
+            _check_env_value(key, value)
         sensitive = {
             key: value
             for key, value in env.items()
@@ -201,6 +272,7 @@ def _route_sensitive_env_to_credentials(config) -> dict[str, str]:
         # Resolve ${VAR} templates now: a credential must carry a concrete
         # value, and load_dotenv has already populated the host env.
         for key, value in resolve_env_vars(sensitive).items():
+            _check_env_value(key, value)
             routed[key] = value
         for key in sensitive:
             del env[key]
@@ -239,7 +311,7 @@ async def _gather_preflight_warnings(
         try:
             registry_lines = await registry_credential_warnings(registry_credentials)
         except Exception as exc:
-            logger.debug("Skipping registry secret preflight: %s", exc)
+            logger.debug("Skipping registry secret preflight: %s", _literal(exc))
 
     declared = set(job_secrets or {})
     warnings: PreflightWarnings | None = None
@@ -247,7 +319,7 @@ async def _gather_preflight_warnings(
         report = await run_hosted_preflight(config, declared, organization=organization)
         warnings = format_preflight_warnings(report)
     except Exception as exc:
-        logger.debug("Skipping unavailable hosted launch preflight: %s", exc)
+        logger.debug("Skipping unavailable hosted launch preflight: %s", _literal(exc))
 
     if not registry_lines:
         return warnings
@@ -319,8 +391,8 @@ def _print_launch_summary(
 ) -> bool:
     """Print the pre-launch summary. Returns True when warnings were shown."""
     console.print("\n[bold]Hosted launch[/bold]")
-    console.print(f"  Job:         {config.job_name}")
-    console.print(f"  Owner:       {organization or 'personal organization'}")
+    _print_literal(console, f"  Job:         {config.job_name}")
+    _print_literal(console, f"  Owner:       {organization or 'personal organization'}")
     trials = (
         f"{len(regrade.source_trial_ids)} selected trial(s), verifier only"
         if regrade
@@ -350,9 +422,10 @@ def _print_launch_summary(
         console.print(f"  Credentials: {config.credential_mode.value} ({detail})")
     if job_secrets:
         origin = " and ".join(credential_sources or ["config env"])
-        console.print(
+        _print_literal(
+            console,
             f"  Job secrets: {', '.join(job_secrets)} (from {origin}; "
-            "encrypted, revoked when the job finishes)"
+            "encrypted, revoked when the job finishes)",
         )
     # A selection is per-agent, but the flag sets one for the whole job, so
     # collapse it when every agent agrees and list per agent when they differ.
@@ -368,19 +441,20 @@ def _print_launch_summary(
         distinct = set(selections.values())
         if len(distinct) == 1:
             names = ", ".join(next(iter(distinct)))
-            console.print(f"  Agent secrets: {names or 'none selected'}")
+            _print_literal(console, f"  Agent secrets: {names or 'none selected'}")
         else:
             console.print("  Agent secrets:")
             for agent_name, names in selections.items():
-                console.print(
-                    f"    {agent_name}: {', '.join(names) or 'none selected'}"
+                _print_literal(
+                    console,
+                    f"    {agent_name}: {', '.join(names) or 'none selected'}",
                 )
     if registry_credentials:
         pins = ", ".join(
             f"{host} → {selector}"
             for host, selector in sorted(registry_credentials.items())
         )
-        console.print(f"  Registry:    {pins} (pinned pull secrets)")
+        _print_literal(console, f"  Registry:    {pins} (pinned pull secrets)")
 
     if not warnings:
         return False
@@ -389,7 +463,7 @@ def _print_launch_summary(
         "configuration:"
     )
     for line in [*warnings.agent_lines, *warnings.task_lines, *warnings.registry_lines]:
-        console.print(line)
+        _print_literal(console, line)
     if warnings.agent_lines or warnings.task_lines:
         console.print(
             "Add account-wide keys with [bold]harbor hub secrets add[/bold], or "
@@ -459,9 +533,17 @@ def run_hosted_launch(
     organization = org if org is not None else config.organization
 
     try:
+        arguments = [organization or "", config.job_name]
+        arguments.extend(share_org or ())
+        arguments.extend(share_user or ())
+        for agent in hosted_agents:
+            arguments.extend((agent.name or "", agent.model_name or ""))
+        if any(_CONTROL_RE.search(value) for value in arguments):
+            raise ValueError("Launch names cannot contain control characters")
         configured_credentials = _resolve_config_job_secrets(config)
+        routed_credentials = _route_sensitive_env_to_credentials(config)
     except ValueError as exc:
-        console.print(f"Error: {exc}", style="red", markup=False)
+        _print_literal(console, f"Error: {exc}", style="red")
         raise SystemExit(1) from None
 
     chose_no_secrets = {
@@ -481,7 +563,7 @@ def run_hosted_launch(
             try:
                 agent.secrets = merge_secret_selections(agent.secrets, stored_secrets)
             except ValueError as exc:
-                console.print(f"Error: {exc}", style="red", markup=False)
+                _print_literal(console, f"Error: {exc}", style="red")
                 raise SystemExit(1) from None
 
     env_file_credentials = (
@@ -490,10 +572,6 @@ def run_hosted_launch(
     secret_credentials = (
         _parse_launch_secrets(one_off_secret, console) if one_off_secret else {}
     )
-    # Auto-route secret-sounding env vars (e.g. from --ae) into the
-    # encrypted credentials channel so they never persist in the config.
-    routed_credentials = _route_sensitive_env_to_credentials(config)
-
     # Gateway mode grants a credential only if its name is in the agent's
     # selection, and that filter covers job-scoped credentials too — so a
     # supplied name that joins no selection is uploaded and then never reaches
@@ -518,7 +596,7 @@ def run_hosted_launch(
                 ],
             )
         except ValueError as exc:
-            console.print(f"Error: {exc}", style="red", markup=False)
+            _print_literal(console, f"Error: {exc}", style="red")
             raise SystemExit(1) from None
 
     # Nothing derives a credential from the model provider any more, so an
@@ -552,13 +630,14 @@ def run_hosted_launch(
             sorted({agent.name or "<custom>" for agent in uncredentialed})
         )
         console.print(
-            f"[red]Error:[/red] no credentials selected for {names}. A hosted "
+            f"[red]Error:[/red] no credentials selected for {escape(names)}. A hosted "
             "launch injects only the secrets it names, so this job would run "
             "uncredentialed.\n"
             "  Name a secret stored in the owning org with --stored-secret NAME, "
             "supply one for this job with --one-off-secret NAME, or set `secrets` "
             "on the agent in your config.\n"
-            "  To launch with no credentials on purpose, pass --no-secrets."
+            "  To launch with no credentials on purpose, pass --no-secrets.",
+            emoji=False,
         )
         raise SystemExit(1)
 
@@ -765,34 +844,39 @@ def run_hosted_launch(
     try:
         result = run_async(_submit_hosted())
     except HostedQuotaExceededError as exc:
-        console.print(f"[red]Launch quota exceeded:[/red] {exc}")
+        console.print(
+            f"[red]Launch quota exceeded:[/red] {escape(_literal(exc))}", emoji=False
+        )
         raise SystemExit(2) from None
     except (AuthenticationError, RuntimeError, ValueError) as exc:
-        console.print(f"[red]{exc}[/red]")
+        _print_literal(console, exc, style="red")
         raise SystemExit(1) from None
 
     if dry_run:
         console.print(
-            f"[green]Dry run OK[/green] — [bold]{result.job_name}[/bold] "
-            "validated; nothing was queued."
+            f"[green]Dry run OK[/green] — [bold]{escape(_literal(result.job_name))}[/bold] "
+            "validated; nothing was queued.",
+            emoji=False,
         )
         if result.owner_org:
-            console.print(f"Owner org: {result.owner_org}")
+            _print_literal(console, f"Owner org: {result.owner_org}")
         if result.n_trials is not None:
             console.print(f"Would queue: {result.n_trials} trial(s)")
         console.print("Re-run without --dry-run to launch.")
         return
 
     console.print(
-        f"[green]Launched job[/green] [bold]{result.job_id}[/bold] ({result.job_name})"
+        f"[green]Launched job[/green] [bold]{result.job_id}[/bold] "
+        f"({escape(_literal(result.job_name))})",
+        emoji=False,
     )
     if result.n_trials is not None:
         console.print(f"Queued trials: {result.n_trials}")
-    console.print(f"View at {result.viewer_url}")
+    _print_literal(console, f"View at {result.viewer_url}")
     if not config.automatic_concurrency and (
         notice := result.concurrency_notice(config.n_concurrent_trials)
     ):
-        console.print(notice, style="yellow", markup=False)
+        _print_literal(console, notice, style="yellow")
     return
 
 
@@ -868,6 +952,12 @@ def run_hosted_regrade(
             if source.source_job_id is None:
                 if reason := check_task_regradable(task.path):
                     raise ValueError(reason)
+    for raw in verifier_env or []:
+        name, sep, value = raw.partition("=")
+        if not sep or _CONTROL_RE.search(name):
+            raise ValueError("Invalid verifier env var format; expected KEY=VALUE")
+        _check_env_name(name.strip())
+        _check_env_value(name.strip(), value)
     config = HostedJobConfig(
         tasks=tasks,
         agents=[HostedAgentConfig(name="nop", secrets=[])],
