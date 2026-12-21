@@ -1,5 +1,8 @@
 import json
+import os
 import shlex
+import stat
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -21,6 +24,9 @@ ACPX_CONFIG_FILENAME = ".acpxrc.json"
 ACP_TARGET_AGENT_KEY = "target"
 DEFAULT_ACPX_TURN_TIMEOUT_SEC = 3600
 RESERVED_ACPX_CONFIG_KEYS = frozenset({"agents", "defaultAgent"})
+MAX_BRIDGE_FILE_BYTES = 16 * 1024 * 1024
+MAX_USAGE_NODES = 100_000
+MAX_USAGE_DEPTH = 64
 
 DEFAULT_ACP_PROMPT = """\
 ## How to talk to the coding agent
@@ -73,9 +79,38 @@ def build_acpx_config(
     return config
 
 
-def extract_target_usage(session_export: dict[str, Any]) -> dict[str, Any] | None:
+def _read_bridge_file(path: Path, *, follow_symlinks: bool = True) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if not follow_symlinks:
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        if not nofollow and path.is_symlink():
+            raise ValueError(f"Symlink is not allowed: {path}")
+        flags |= nofollow
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        try:
+            mode = path.stat(follow_symlinks=follow_symlinks).st_mode
+        except OSError:
+            raise exc from None
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"Not a regular file: {path}") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Not a regular file: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            data = file.read(MAX_BRIDGE_FILE_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_BRIDGE_FILE_BYTES:
+        raise ValueError(f"File exceeds {MAX_BRIDGE_FILE_BYTES} bytes: {path}")
+    return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def extract_target_usage(session_export: Any) -> dict[str, Any] | None:
     """Return the last token-usage mapping found in an ACP session export."""
-    usage_keys = {
+    usage_keys = (
         "inputTokens",
         "outputTokens",
         "totalTokens",
@@ -84,22 +119,35 @@ def extract_target_usage(session_export: dict[str, Any]) -> dict[str, Any] | Non
         "total_tokens",
         "cachedTokens",
         "cached_tokens",
-    }
+    )
     last_usage: dict[str, Any] | None = None
 
-    def walk(node: Any) -> None:
-        """Depth-first traverse nested containers, retaining the last usage mapping."""
-        nonlocal last_usage
-        if isinstance(node, dict):
-            if usage_keys & node.keys():
-                last_usage = node
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
+    active: set[int] = set()
+    stack: list[tuple[int | None, Iterator[Any]]] = [(None, iter((session_export,)))]
+    visited = 0
+    while stack and visited < MAX_USAGE_NODES:
+        parent_id, children = stack[-1]
+        try:
+            node = next(children)
+        except StopIteration:
+            stack.pop()
+            if parent_id is not None:
+                active.remove(parent_id)
+            continue
+        visited += 1
+        if not isinstance(node, (dict, list)):
+            continue
+        node_id = id(node)
+        if node_id in active:
+            continue
+        if isinstance(node, dict) and any(key in node for key in usage_keys):
+            last_usage = node
+        if len(stack) - 1 < MAX_USAGE_DEPTH:
+            active.add(node_id)
+            stack.append(
+                (node_id, iter(node.values() if isinstance(node, dict) else node))
+            )
 
-    walk(session_export)
     return last_usage
 
 
@@ -153,7 +201,8 @@ async def install_acpx(environment: BaseEnvironment) -> None:
     if install_result.return_code != 0:
         raise RuntimeError(f"Failed to install ACPX: {install_result.stderr}")
 
-    binary_paths = (install_result.stdout or "").strip().splitlines()[-1]
+    lines = (install_result.stdout or "").strip().splitlines()
+    binary_paths = lines[-1] if lines else ""
     system_node, node_path, acpx_path = (
         binary_paths.split(":") if binary_paths.count(":") == 2 else ("", "", "")
     )
@@ -182,7 +231,7 @@ async def write_acpx_config(
     quoted_content = shlex.quote(content)
     result = await environment.exec(
         command=(
-            f"printf '%s' {quoted_content} > \"$(pwd)/{ACPX_CONFIG_FILENAME}\"; "
+            f"printf '%s' {quoted_content} > \"$(pwd)/{ACPX_CONFIG_FILENAME}\" && "
             f'echo "$(pwd)/{ACPX_CONFIG_FILENAME}"'
         )
     )
@@ -199,7 +248,7 @@ class ACPBridge(BaseBridge):
         self._acp_agent = cast(ACPAgentMixin, agent)
         self._kwargs = ACPBridgeKwargs.model_validate(config.kwargs)
         self._prompt = (
-            config.prompt_path.read_text()
+            _read_bridge_file(config.prompt_path)
             if config.prompt_path is not None
             else DEFAULT_ACP_PROMPT
         )
@@ -215,11 +264,14 @@ class ACPBridge(BaseBridge):
         path = self._kwargs.acpx_config_path
         if path is None:
             return {}
-        if not path.is_file():
+        try:
+            value = json.loads(_read_bridge_file(path))
+        except OSError as exc:
             raise FileNotFoundError(
                 f"ACPX config path given but file not found: {path}"
-            )
-        value = json.loads(path.read_text())
+            ) from exc
+        except RecursionError as exc:
+            raise ValueError(f"ACPX config nesting too deep: {path}") from exc
         if not isinstance(value, dict):
             raise ValueError(f"ACPX config must contain a JSON object: {path}")
         validate_acpx_config(value)
@@ -259,7 +311,7 @@ class ACPBridge(BaseBridge):
             self._agent.environment_logs_dir / output_path.name
         ).as_posix()
         result = await environment.exec(
-            f"acpx sessions export --output {container_path}"
+            f"acpx sessions export --output {shlex.quote(container_path)}"
         )
         if result.return_code != 0:
             raise RuntimeError(f"ACPX session export failed: {result.stderr}")
@@ -268,11 +320,12 @@ class ACPBridge(BaseBridge):
 
     @override
     def enrich_context(self, context: AgentContext, trajectory_path: Path) -> None:
-        if not trajectory_path.exists():
-            return
         try:
-            usage = extract_target_usage(json.loads(trajectory_path.read_text()))
-        except (OSError, json.JSONDecodeError):
+            value = json.loads(_read_bridge_file(trajectory_path, follow_symlinks=False))
+            if not isinstance(value, dict):
+                return
+            usage = extract_target_usage(value)
+        except (OSError, ValueError, RecursionError):
             return
         if usage is not None:
             metadata = context.metadata or {}
