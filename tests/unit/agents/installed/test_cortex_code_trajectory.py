@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from harbor.agents.installed.cortex_code import (
     CortexCode,
     _convert_conversation_to_trajectory,
@@ -9,6 +11,13 @@ from harbor.agents.installed.cortex_code import (
     _load_main_conversation,
     _parse_usage_from_output,
 )
+from harbor.models.agent.context import AgentContext
+
+
+def _over_nested_json() -> str:
+    # The C decoder's nesting limit is separate from Python's recursion limit.
+    depth = 100_000
+    return '{"content":' + "[" * depth + "0" + "]" * depth + "}"
 
 
 def _conversation() -> dict:
@@ -149,6 +158,96 @@ class TestTrajectoryConversion:
         assert trajectory.steps[0].timestamp is None
         assert trajectory.steps[0].message == "hi"
 
+    @pytest.mark.parametrize("history", ["not a list", {"role": "user"}, 42, None])
+    def test_non_list_history_returns_none(self, history):
+        assert (
+            _convert_conversation_to_trajectory({"history": history}, "m", "1") is None
+        )
+
+    @pytest.mark.parametrize("bad", [None, "", 7, ["model"], {"name": "model"}])
+    def test_skips_invalid_entries_and_normalizes_metadata(self, bad):
+        conversation = {
+            "session_id": bad,
+            "working_directory": bad,
+            "connection_name": bad,
+            "history": [
+                None,
+                7,
+                ["not an entry"],
+                {"role": "assistant", "model": bad, "content": "first"},
+                {"role": "assistant", "model": "from-log", "content": "second"},
+            ],
+        }
+        trajectory = _convert_conversation_to_trajectory(
+            conversation, "configured", "1"
+        )
+        assert trajectory is not None
+        assert trajectory.session_id == "unknown"
+        assert trajectory.agent.extra is None
+        assert [(s.message, s.model_name) for s in trajectory.steps] == [
+            ("first", "from-log"),
+            ("second", "from-log"),
+        ]
+
+    @pytest.mark.parametrize("id_key", ["id", "tool_use_id"])
+    @pytest.mark.parametrize("bad", [23, ["id"], {"id": "tool"}])
+    def test_invalid_tool_fields_do_not_consume_or_discard_valid_calls(
+        self, id_key, bad
+    ):
+        conversation = _conversation()
+        conversation["history"][1]["content"].extend(
+            [
+                {"type": "tool_use", "tool_use": ["not a call"]},
+                {"type": "tool_use", "tool_use": {id_key: bad, "name": bad}},
+            ]
+        )
+        results = conversation["history"][2]["content"]
+        results.insert(
+            0, {"type": "tool_result", "tool_use_id": bad, "content": "wrong"}
+        )
+        trajectory = _convert_conversation_to_trajectory(conversation, "m", "1")
+        assert trajectory is not None
+        matched, unmatched = [step for step in trajectory.steps if step.tool_calls]
+        assert matched.tool_calls[0].tool_call_id == "tool-1"
+        assert matched.observation.results[0].content == "file1\nfile2"
+        assert unmatched.tool_calls[0].tool_call_id == ""
+        assert unmatched.tool_calls[0].function_name == ""
+        assert unmatched.observation is None
+
+    def test_tool_result_stringifies_non_string_text(self):
+        conversation = _conversation()
+        conversation["history"][2]["content"][0]["content"] = [
+            {"text": {"count": 2}},
+            {"text": ["x"]},
+            {"text": "ok"},
+        ]
+        trajectory = _convert_conversation_to_trajectory(conversation, "m", "1")
+        assert trajectory is not None
+        assert (
+            trajectory.steps[2].observation.results[0].content
+            == '{"count": 2}\n["x"]\nok'
+        )
+
+    def test_tool_result_retains_unflattened_content_at_depth_limit(self):
+        conversation = _conversation()
+        result = "done"
+        for _ in range(48):
+            result = {"content": result}
+        conversation["history"][2]["content"][0]["content"] = result
+        trajectory = _convert_conversation_to_trajectory(conversation, "m", "1")
+        assert trajectory is not None
+        for _ in range(32):
+            result = result["content"]
+        assert json.loads(trajectory.steps[2].observation.results[0].content) == result
+
+    def test_tool_result_preserves_string_when_decoder_nesting_limit_is_hit(self):
+        conversation = _conversation()
+        content = _over_nested_json()
+        conversation["history"][2]["content"][0]["content"] = content
+        trajectory = _convert_conversation_to_trajectory(conversation, "m", "1")
+        assert trajectory is not None
+        assert trajectory.steps[2].observation.results[0].content == content
+
 
 class TestOutputStreamParsing:
     def test_parse_usage_accumulates_anthropic_and_openai_keys(self, temp_dir):
@@ -285,6 +384,82 @@ class TestOutputStreamParsing:
             "session_type": "main",
         }
 
+    @pytest.mark.parametrize("bad", [True, False, -9, 2.5, "12", {"n": 12}, [12], None])
+    def test_invalid_usage_counts_and_aliases(self, temp_dir, bad):
+        usage_records = [
+            {
+                "input_tokens": bad,
+                "cache_creation_input_tokens": bad,
+                "cache_read_input_tokens": bad,
+                "cached_input_tokens": 3,
+                "cached_tokens": 8,
+                "output_tokens": bad,
+                "completion_tokens": 4,
+            },
+            {
+                "prompt_tokens": bad,
+                "completion_tokens": bad,
+                "cached_input_tokens": bad,
+                "cached_tokens": 5,
+            },
+            {"cached_tokens": bad},
+        ]
+        (temp_dir / "cortex-code.txt").write_text(
+            "\n".join(json.dumps({"usage": usage}) for usage in usage_records)
+        )
+        assert _parse_usage_from_output(temp_dir) == (3, 4, 8)
+
+    def test_zero_counts_fall_through_to_positive_aliases(self, temp_dir):
+        (temp_dir / "cortex-code.txt").write_text(
+            json.dumps(
+                {
+                    "usage": {
+                        "input_tokens": 0,
+                        "prompt_tokens": 99,
+                        "cache_read_input_tokens": 0,
+                        "cached_input_tokens": 7,
+                        "output_tokens": 0,
+                        "completion_tokens": 4,
+                    }
+                }
+            )
+        )
+        assert _parse_usage_from_output(temp_dir) == (7, 4, 7)
+
+    def test_recovers_valid_stream_records_after_malformed_json(self, temp_dir):
+        event = {
+            "type": "system",
+            "subtype": "init",
+            "session_id": "s",
+            "usage": {"input_tokens": 5},
+        }
+        (temp_dir / "cortex-code.txt").write_text(
+            "\n".join(
+                [_over_nested_json(), "{bad", "null", "[]", "42", json.dumps(event)]
+            )
+        )
+        assert _get_session_id_from_output(temp_dir) == "s"
+        assert _parse_usage_from_output(temp_dir) == (5, 0, 0)
+
+    @pytest.mark.parametrize("inside", [True, False])
+    def test_output_symlink_is_read_only_within_logs(self, tmp_path, inside):
+        logs = tmp_path / "logs"
+        logs.mkdir()
+        stream = (logs if inside else tmp_path) / "stream"
+        stream.write_text(
+            json.dumps(
+                {
+                    "type": "system",
+                    "subtype": "init",
+                    "session_id": "s",
+                    "usage": {"input_tokens": 9},
+                }
+            )
+        )
+        (logs / "cortex-code.txt").symlink_to(stream)
+        assert _get_session_id_from_output(logs) == ("s" if inside else None)
+        assert _parse_usage_from_output(logs) == ((9, 0, 0) if inside else (0, 0, 0))
+
 
 class TestConversationLoading:
     def _write_conversation(self, temp_dir, name, data):
@@ -325,6 +500,69 @@ class TestConversationLoading:
 
     def test_missing_snapshot_returns_none(self, temp_dir):
         assert _load_main_conversation(temp_dir, session_id=None) is None
+
+    def test_conversations_directory_must_be_inside_logs(self, tmp_path):
+        external = self._write_conversation(tmp_path, "main.json", _conversation())
+        logs = tmp_path / "logs"
+        snapshot = logs / "cortex-code-snapshot"
+        snapshot.mkdir(parents=True)
+        (snapshot / "conversations").symlink_to(external, target_is_directory=True)
+        assert _load_main_conversation(logs, "sess-1") is None
+
+    def test_skips_external_conversation_even_when_session_matches(self, tmp_path):
+        logs = tmp_path / "logs"
+        valid = {"session_id": "local"}
+        conv_dir = self._write_conversation(logs, "local.json", valid)
+        external = tmp_path / "external.json"
+        external.write_text(json.dumps(_conversation()))
+        (conv_dir / "main.json").symlink_to(external)
+        assert _load_main_conversation(logs, "sess-1") == valid
+
+    def test_does_not_backfill_from_external_sidecar(self, tmp_path):
+        logs = tmp_path / "logs"
+        metadata = {"session_id": "s", "history": []}
+        conv_dir = self._write_conversation(logs, "s.json", metadata)
+        external = tmp_path / "history"
+        external.write_text(json.dumps({"role": "user", "content": "external"}))
+        (conv_dir / "s.history.jsonl").symlink_to(external)
+        assert _load_main_conversation(logs, "s") == metadata
+
+    def test_sidecar_preserves_only_decodable_objects_in_order(self, temp_dir):
+        data = {"session_id": "s"}
+        conv_dir = self._write_conversation(temp_dir, "s.json", data)
+        (conv_dir / "bad.json").write_text(_over_nested_json())
+        entries = _conversation()["history"]
+        (conv_dir / "s.history.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(entries[0]),
+                    "[]",
+                    "true",
+                    _over_nested_json(),
+                    "42",
+                    "{",
+                    json.dumps(entries[1]),
+                ]
+            )
+        )
+        assert _load_main_conversation(temp_dir, "s") == {
+            **data,
+            "history": entries[:2],
+        }
+
+    def test_mixed_last_updated_and_deterministic_tie(self, temp_dir):
+        for name, timestamp in [
+            ("z", "2026-02"),
+            ("x", 3),
+            ("a", "2026-02"),
+            ("b", {"t": 1}),
+        ]:
+            self._write_conversation(
+                temp_dir,
+                f"{name}.json",
+                {"session_id": name, "last_updated": timestamp},
+            )
+        assert _load_main_conversation(temp_dir, None)["session_id"] == "z"
 
 
 class TestPopulateContext:
@@ -378,3 +616,66 @@ class TestPopulateContext:
         assert context.n_input_tokens == 110  # 100 uncached + 10 cache
         assert context.n_cache_tokens == 10
         assert context.n_output_tokens == 20
+
+    def test_replaces_trajectory_symlink_without_writing_its_target(self, tmp_path):
+        logs = tmp_path / "logs"
+        conv_dir = logs / "cortex-code-snapshot" / "conversations"
+        conv_dir.mkdir(parents=True)
+        (conv_dir / "main.json").write_text(json.dumps(_conversation()))
+        external = tmp_path / "external"
+        external.write_text("untouched")
+        path = logs / "trajectory.json"
+        path.symlink_to(external)
+        CortexCode(logs_dir=logs).populate_context_post_run(AgentContext())
+        assert external.read_text() == "untouched"
+        assert not path.is_symlink()
+        assert json.loads(path.read_text())["session_id"] == "sess-1"
+
+    @pytest.mark.parametrize(
+        "outcome", ["no conversation", "no steps", "conversion error"]
+    )
+    def test_removes_stale_trajectory_even_without_replacement(
+        self, temp_dir, monkeypatch, outcome
+    ):
+        path = temp_dir / "trajectory.json"
+        path.write_text("previous run")
+        if outcome != "no conversation":
+            conv_dir = temp_dir / "cortex-code-snapshot" / "conversations"
+            conv_dir.mkdir(parents=True)
+            (conv_dir / "main.json").write_text(
+                json.dumps(
+                    _conversation()
+                    if outcome == "conversion error"
+                    else {"history": []}
+                )
+            )
+        if outcome == "conversion error":
+
+            def fail_conversion(*args, **kwargs):
+                raise ValueError("invalid conversation")
+
+            monkeypatch.setattr(
+                "harbor.agents.installed.cortex_code._convert_conversation_to_trajectory",
+                fail_conversion,
+            )
+        CortexCode(logs_dir=temp_dir).populate_context_post_run(AgentContext())
+        assert not path.exists()
+
+    def test_does_not_overwrite_trajectory_created_after_cleanup(
+        self, temp_dir, monkeypatch
+    ):
+        conv_dir = temp_dir / "cortex-code-snapshot" / "conversations"
+        conv_dir.mkdir(parents=True)
+        (conv_dir / "main.json").write_text(json.dumps(_conversation()))
+        path = temp_dir / "trajectory.json"
+
+        def convert(*args, **kwargs):
+            path.write_text("new owner")
+            return _convert_conversation_to_trajectory(*args, **kwargs)
+
+        monkeypatch.setattr(
+            "harbor.agents.installed.cortex_code._convert_conversation_to_trajectory",
+            convert,
+        )
+        CortexCode(logs_dir=temp_dir).populate_context_post_run(AgentContext())
+        assert path.read_text() == "new owner"
