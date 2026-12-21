@@ -1,10 +1,12 @@
 import asyncio
 import json
 import logging
+import os
 import shutil
+import stat
 import tempfile
 from collections.abc import Collection, Sequence
-from pathlib import Path, PurePath, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 from harbor.environments.base import BaseEnvironment, EnvironmentPath
 from harbor.environments.tar_transfer import copy_via_tar
@@ -21,9 +23,10 @@ from harbor.models.trial.artifact_manifest import (
     ArtifactManifestEntry,
 )
 from harbor.models.trial.config import ArtifactConfig
-from harbor.utils.path_safety import directory_move_plan
+from harbor.utils.path_safety import directory_move_plan, validate_output_path
 
 _MANIFEST_FILENAME = "manifest.json"
+_MAX_MANIFEST_BYTES = 10 * 1024 * 1024
 
 
 def artifact_host_path(artifacts_dir: Path, artifact: ArtifactConfig) -> Path:
@@ -34,16 +37,23 @@ def artifact_host_path(artifacts_dir: Path, artifact: ArtifactConfig) -> Path:
     source path directly under the shared ``artifacts/`` base dir
     (e.g. ``/var/log/x`` → ``artifacts/var/log/x``).
     """
-    if artifact.destination:
+    if artifact.destination is not None:
         return artifacts_dir / _relative_host_destination(artifact.destination)
 
     return source_host_path(artifacts_dir, artifact.source)
 
 
 def _relative_host_destination(destination: str) -> Path:
-    destination_path = PurePosixPath(destination)
-    parts = [part for part in destination_path.parts if part not in ("", "/", "..")]
-    return Path(*parts) if parts else Path(".")
+    parts = [
+        part
+        for part in destination.replace("\\", "/").split("/")
+        if part not in ("", ".", "..") and not PureWindowsPath(part).drive
+    ]
+    if not parts:
+        raise ValueError(
+            f"Artifact destination must name a file or directory: {destination!r}"
+        )
+    return Path(*parts)
 
 
 class ArtifactHandler:
@@ -206,7 +216,21 @@ class ArtifactHandler:
         try:
             artifacts = self._normalized_artifacts(artifacts, source_convention)
             for index, artifact in enumerate(artifacts):
-                host_path = self._host_path(artifacts_dir, artifact, source_convention)
+                try:
+                    host_path = self._host_path(
+                        artifacts_dir, artifact, source_convention
+                    )
+                    validate_output_path(host_path, artifacts_dir)
+                    if host_path == artifacts_dir or host_path.is_symlink():
+                        raise ValueError(f"Invalid artifact host path: {host_path}")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self.logger.warning(
+                        "Skipping unsafe artifact %r (destination %r): %s",
+                        artifact.source,
+                        artifact.destination,
+                        exc,
+                    )
+                    continue
                 if not host_path.exists():
                     continue
 
@@ -317,6 +341,7 @@ class ArtifactHandler:
         ):
             return self._record_mounted_artifacts_dir(
                 source=source,
+                artifacts_dir=artifacts_dir,
                 target=target,
                 manifest_destination=manifest_destination,
                 service=artifact.service,
@@ -390,17 +415,27 @@ class ArtifactHandler:
         self,
         *,
         source: str,
+        artifacts_dir: Path,
         target: Path,
         manifest_destination: str,
         service: str | None,
         exclude: Sequence[str],
     ) -> ArtifactManifestEntry:
-        has_contents = target.exists() and any(target.iterdir())
+        try:
+            validate_output_path(target, artifacts_dir)
+            if not stat.S_ISDIR(target.lstat().st_mode):
+                raise ValueError(f"Invalid mounted artifact directory: {target}")
+            status = "ok" if any(target.iterdir()) else "empty"
+        except FileNotFoundError:
+            status = "empty"
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.logger.warning("Skipping unsafe mounted artifact %s: %s", target, exc)
+            status = "skipped"
         return ArtifactManifestEntry(
             source=source,
             destination=manifest_destination,
             type="directory",
-            status="ok" if has_contents else "empty",
+            status=status,
             service=service,
             exclude=list(exclude),
         )
@@ -435,6 +470,47 @@ class ArtifactHandler:
             return "artifacts"
         return f"artifacts/{target.relative_to(artifacts_dir).as_posix()}"
 
+    def _read_manifest_entries(
+        self, manifest_path: Path, artifacts_dir: Path
+    ) -> list[ArtifactManifestEntry]:
+        try:
+            validate_output_path(manifest_path, artifacts_dir)
+            info = manifest_path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_MANIFEST_BYTES:
+                raise ValueError(
+                    "Existing artifacts manifest is not a bounded regular file"
+                )
+
+            flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with open(
+                manifest_path,
+                "rb",
+                opener=lambda path, mode: os.open(path, mode | flags),
+            ) as file:
+                opened = os.fstat(file.fileno())
+                if (
+                    not stat.S_ISREG(opened.st_mode)
+                    or opened.st_size > _MAX_MANIFEST_BYTES
+                    or not os.path.samestat(info, opened)
+                ):
+                    raise ValueError(
+                        "Existing artifacts manifest changed before opening"
+                    )
+                data = file.read(opened.st_size + 1)
+            if len(data) > opened.st_size:
+                raise ValueError("Existing artifacts manifest grew while reading")
+            entries = json.loads(data.decode("utf-8", errors="replace"))
+            if not isinstance(entries, list):
+                raise ValueError("Existing artifacts manifest must contain a list")
+            return [ArtifactManifestEntry.model_validate(entry) for entry in entries]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, RuntimeError):
+            self.logger.debug(
+                "Failed to read existing artifacts manifest", exc_info=True
+            )
+            return []
+
     def _write_manifest(
         self,
         artifacts_dir: Path,
@@ -443,24 +519,34 @@ class ArtifactHandler:
         """Write the manifest, appending to entries from earlier passes."""
         manifest_path = artifacts_dir / _MANIFEST_FILENAME
 
-        existing_entries: list[ArtifactManifestEntry] = []
-        if manifest_path.exists():
-            try:
-                existing_entries = [
-                    ArtifactManifestEntry.model_validate(entry)
-                    for entry in json.loads(manifest_path.read_text())
-                ]
-            except Exception:
-                self.logger.debug(
-                    "Failed to read existing artifacts manifest", exc_info=True
-                )
+        existing_entries = self._read_manifest_entries(manifest_path, artifacts_dir)
 
         manifest = ArtifactManifest(entries=[*existing_entries, *new_entries])
         if not manifest.entries:
             return manifest
 
+        temporary_path: Path | None = None
         try:
-            manifest_path.write_text(json.dumps(manifest.to_json_data(), indent=2))
-        except Exception:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=artifacts_dir,
+                prefix=".manifest-",
+                suffix=".tmp",
+                delete=False,
+            ) as file:
+                temporary_path = Path(file.name)
+                json.dump(manifest.to_json_data(), file, indent=2)
+            os.replace(temporary_path, manifest_path)
+            temporary_path = None
+        except (OSError, ValueError, TypeError, RecursionError):
             self.logger.debug("Failed to write artifacts manifest", exc_info=True)
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    self.logger.debug(
+                        "Failed to remove temporary manifest", exc_info=True
+                    )
         return manifest
