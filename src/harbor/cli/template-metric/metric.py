@@ -5,26 +5,42 @@
 
 import argparse
 import json
+import math
+import statistics
+from collections.abc import Iterator
 from pathlib import Path
 
 
-def main(input_path: Path, output_path: Path):
-    rewards = []
+def _rewards(input_path: Path) -> Iterator[int | float]:
+    with input_path.open("rb") as input_file:
+        for line_number, line in enumerate(input_file, start=1):
+            try:
+                reward = json.loads(line.decode("utf-8"))
+            except (ValueError, RecursionError) as e:
+                raise ValueError(f"Invalid JSON on line {line_number}: {e}") from e
 
-    for line in input_path.read_text().splitlines():
-        reward = json.loads(line)
-        if reward is None:
-            rewards.append(0)
-        elif len(reward) != 1:
-            raise ValueError(
-                f"Expected exactly one key in reward dictionary, got {len(reward)}"
-            )
-        else:
-            rewards.extend(reward.values())
+            if reward is None:
+                yield 0
+                continue
+            if not isinstance(reward, dict) or len(reward) != 1:
+                raise ValueError(
+                    f"Expected a single-key reward dictionary or null on line {line_number}"
+                )
+            value = next(iter(reward.values()))
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"Expected a numeric reward on line {line_number}")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"Expected finite reward value on line {line_number}")
+            yield value
 
-    mean = sum(rewards) / len(rewards) if rewards else 0
 
-    output_path.write_text(json.dumps({"mean": mean}))
+def main(input_path: Path, output_path: Path) -> None:
+    try:
+        mean = float(statistics.mean(_rewards(input_path)))
+    except statistics.StatisticsError:
+        mean = 0
+
+    output_path.write_text(json.dumps({"mean": mean}, allow_nan=False))
 
 
 if __name__ == "__main__":
