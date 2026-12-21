@@ -1,9 +1,11 @@
 """Tests for multimodal content models (ATIF-v1.6)."""
 
 import pytest
+from pydantic import ValidationError
 
 from harbor.models.trajectories import (
     Agent,
+    AudioSource,
     ContentPart,
     ImageSource,
     Observation,
@@ -295,3 +297,86 @@ class TestTrajectoryJsonSerialization:
         assert (
             json_dict["steps"][0]["message"][1]["source"]["path"] == "images/flower.png"
         )
+
+
+@pytest.fixture(params=["image/png", "audio/wav"])
+def media_source(request):
+    def make_source(path):
+        if request.param == "image/png":
+            return ImageSource(media_type="image/png", path=path)
+        return AudioSource(media_type="audio/wav", path=path)
+
+    return make_source
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "  ",
+        "images/shot\x00.png",
+        "images/shot\n.png",
+        "images/shot\x1f.png",
+        "images/shot\x7f.png",
+        "../shot.png",
+        "images/../shot.png",
+        r"images\..\shot.png",
+        r"C:..\shot.png",
+        "/tmp/../shot.png",
+        "https://host/images/../shot.png",
+        "https://host/images/%2e%2e/shot.png",
+        "https://host/images/shot%00.png",
+        "s3://bucket/images/%2E%2E%5Cshot.png",
+        "file:///tmp/%2e%2e/shot.png",
+        "file:///tmp/shot%00.png",
+        "https:///images/shot.png",
+        "http://",
+        "s3:///images/shot.png",
+        "gs:// /images/shot.png",
+        "x" * 32_769,
+    ],
+)
+def test_media_rejects_invalid_references(media_source, path):
+    with pytest.raises(ValidationError, match="path"):
+        media_source(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "./images/shot..png",
+        "images/shot with spaces.png",
+        "/home/user/images/shot.png",
+        r"C:\images\shot.png",
+        r"\\server\share\shot.png",
+        "images/%2e%2e/shot.png",
+        "file:///tmp/shot%20with%20spaces.png",
+        "https://例え.テスト/画像.png?signature=abc/../def#frag",
+        "https://host/shot.png?signature=%2E%2E%2F%00#%2e%2e",
+        "s3://bucket/images/shot.png",
+        "gs://bucket/images/shot.png",
+        "ftp://example.com/images/shot.png",
+    ],
+)
+def test_media_preserves_valid_references(media_source, path):
+    assert media_source(path).path == path
+
+
+def test_media_preserves_data_urls_larger_than_regular_paths(media_source):
+    path = f"data:application/octet-stream;base64,{'AAAA' * 9_000}"
+    assert media_source(path).path == path
+
+
+def test_text_parts_preserve_control_bearing_transcripts():
+    text = "line 1\r\n\x1b[31mline 2\t\x00\x7f\x1b[0m"
+    assert ContentPart(type="text", text=text).text == text
+
+
+def test_text_fields_reject_excessive_lengths():
+    text = "x" * (16 * 1024 * 1024 + 1)
+    with pytest.raises(ValidationError):
+        ContentPart(type="text", text=text)
+    with pytest.raises(ValidationError):
+        Step(step_id=1, source="agent", message=text)
+    with pytest.raises(ValidationError):
+        Step(step_id=1, source="agent", message="", reasoning_content=text)

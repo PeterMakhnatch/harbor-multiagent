@@ -5,9 +5,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from harbor.models.trajectories.content import ContentPart
+from harbor.models.trajectories.content import ContentPart, _BoundedText
 from harbor.models.trajectories.metrics import Metrics
 from harbor.models.trajectories.observation import Observation
+from harbor.models.trajectories.subagent_trajectory_ref import _has_control_characters
 from harbor.models.trajectories.tool_call import ToolCall
 
 
@@ -38,14 +39,14 @@ class Step(BaseModel):
         default=None,
         description="Qualitative or quantitative measure of effort",
     )
-    message: str | list[ContentPart] = Field(
+    message: _BoundedText | list[ContentPart] = Field(
         default=...,
         description=(
             "The dialogue message. String for text-only content, or array of "
             "ContentPart for multimodal content (added in ATIF-v1.6)."
         ),
     )
-    reasoning_content: str | None = Field(
+    reasoning_content: _BoundedText | None = Field(
         default=None,
         description="The agent's explicit internal reasoning",
     )
@@ -95,11 +96,25 @@ class Step(BaseModel):
     def validate_timestamp(cls, v: str | None) -> str | None:
         """Validate that timestamp is a valid ISO 8601 string."""
         if v is not None:
+            if _has_control_characters(v):
+                raise ValueError(
+                    "Invalid ISO 8601 timestamp: contains control characters"
+                )
             try:
                 datetime.fromisoformat(v.replace("Z", "+00:00"))
             except ValueError as e:
                 raise ValueError(f"Invalid ISO 8601 timestamp: {e}")
         return v
+
+    @field_validator("tool_calls")
+    @classmethod
+    def validate_tool_names(cls, calls: list[ToolCall] | None) -> list[ToolCall] | None:
+        for call in calls or ():
+            if _has_control_characters(call.function_name):
+                raise ValueError(
+                    "Tool function_name must not contain control characters"
+                )
+        return calls
 
     @model_validator(mode="after")
     def validate_agent_only_fields(self) -> "Step":

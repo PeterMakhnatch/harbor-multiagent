@@ -6,6 +6,8 @@ Covers:
 - Full round-trip through to_json_dict() / model_validate()
 """
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
@@ -423,3 +425,233 @@ class TestSubagentTrajectoryRefForms:
         assert ref.trajectory_id == "sub-embedded"
         assert ref.trajectory_path is None
         assert ref.session_id is None
+
+
+def _trajectory_data(trajectory_id="root", **fields):
+    return {
+        "trajectory_id": trajectory_id,
+        "agent": {"name": "test-agent", "version": "1.0"},
+        "steps": [{"step_id": 1, "source": "user", "message": "hi"}],
+        **fields,
+    }
+
+
+def _raw_chain(depth, container=list):
+    node = _trajectory_data(f"level-{depth}")
+    for level in reversed(range(depth)):
+        node = _trajectory_data(
+            f"level-{level}", subagent_trajectories=container([node])
+        )
+    return node
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_embedded_depth_boundary(container):
+    trajectory = Trajectory.model_validate(_raw_chain(16, container))
+    rebuilt = Trajectory.model_validate_json(trajectory.model_dump_json())
+    for _ in range(16):
+        assert rebuilt.subagent_trajectories is not None
+        rebuilt = rebuilt.subagent_trajectories[0]
+    assert rebuilt.trajectory_id == "level-16"
+    assert rebuilt.subagent_trajectories is None
+
+
+@pytest.mark.parametrize("depth", [17, 2000])
+def test_raw_embedded_depth_exceeds_limit(depth):
+    with pytest.raises(ValidationError, match="maximum depth 16"):
+        Trajectory.model_validate(_raw_chain(depth))
+
+
+def test_json_embedded_depth_exceeds_limit():
+    with pytest.raises(ValidationError, match="maximum depth 16"):
+        Trajectory.model_validate_json(json.dumps(_raw_chain(17)))
+
+
+@pytest.mark.parametrize("container", [list, iter])
+def test_prebuilt_embedded_child_exceeds_depth_limit(container):
+    child = Trajectory.model_validate(_raw_chain(16))
+    with pytest.raises(ValidationError, match="maximum depth 16"):
+        Trajectory.model_validate(
+            _trajectory_data(subagent_trajectories=container([child]))
+        )
+
+
+def test_shared_embedded_subtree_checked_at_deepest_location():
+    shared = Trajectory.model_validate(_raw_chain(15))
+    bridge = Trajectory.model_validate(
+        _trajectory_data("bridge", subagent_trajectories=[shared])
+    )
+    with pytest.raises(ValidationError, match="maximum depth 16"):
+        Trajectory.model_validate(
+            _trajectory_data(subagent_trajectories=[shared, bridge])
+        )
+
+
+def test_shared_embedded_subtree_on_distinct_branches_is_valid():
+    shared = Trajectory.model_validate(_raw_chain(14))
+    branches = [
+        Trajectory.model_validate(
+            _trajectory_data(name, subagent_trajectories=[shared])
+        )
+        for name in ("left", "right")
+    ]
+    root = Trajectory.model_validate(_trajectory_data(subagent_trajectories=branches))
+    assert root.subagent_trajectories == branches
+
+
+def test_cyclic_raw_embedded_input_rejected():
+    root = _trajectory_data()
+    root["subagent_trajectories"] = [root]
+    with pytest.raises(ValidationError, match="cycle"):
+        Trajectory.model_validate(root)
+
+
+def test_cyclic_prebuilt_embedded_input_rejected():
+    root = Trajectory.model_validate(_trajectory_data())
+    root.subagent_trajectories = [root]
+    with pytest.raises(ValidationError, match="cycle"):
+        Trajectory.model_validate(root)
+    with pytest.raises(ValidationError, match="cycle"):
+        Trajectory.model_validate(_trajectory_data(subagent_trajectories=[root]))
+
+
+@pytest.mark.parametrize(
+    ("model", "field"),
+    [
+        (Trajectory, "trajectory_id"),
+        (Trajectory, "session_id"),
+        (Trajectory, "continued_trajectory_ref"),
+        (SubagentTrajectoryRef, "trajectory_id"),
+        (SubagentTrajectoryRef, "session_id"),
+        (SubagentTrajectoryRef, "trajectory_path"),
+    ],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        " \u2003 ",
+        "run\x00id",
+        "run\nid",
+        "run\x1fid",
+        "run\x7fid",
+        "..",
+        "../run",
+        "run/../sub",
+        "run/..",
+        r"..\run",
+        r"run\..\sub",
+        r"run\..",
+        r"C:..\run",
+    ],
+)
+def test_invalid_trajectory_identifier_or_reference(model, field, value):
+    data = (
+        _trajectory_data()
+        if model is Trajectory
+        else {"trajectory_id": "root", "trajectory_path": "trajectory.json"}
+    )
+    data[field] = value
+    with pytest.raises(ValidationError) as exc_info:
+        model.model_validate(data)
+    assert exc_info.value.errors()[0]["loc"] == (field,)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "trajectory.cont-1.json",
+        "./sub/trajectory..json",
+        r"sub\trajectory.json",
+        "/tmp/trajectory.json",
+        "s3://trajectories/sub.json",
+        "https://example.com/sub.json?signature=a/../b",
+        "https://example.com/sub.json?signature=%2E%2E%2F%00#%2e%2e",
+        "file:///tmp/space%20name.json",
+        "local/%2e%2e/sub.json",
+        "db://trajectories/run-id",
+        "db:run-id:r1",
+    ],
+)
+def test_valid_trajectory_references_preserved(path):
+    trajectory = Trajectory.model_validate(
+        _trajectory_data(continued_trajectory_ref=path)
+    )
+    ref = SubagentTrajectoryRef(trajectory_path=path)
+    assert trajectory.continued_trajectory_ref == path
+    assert ref.trajectory_path == path
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        r"C:..\trajectory.json",
+        "s3://trajectories/../sub.json",
+        "https://example.com/sub/..?version=1",
+        "https://example.com/%2e%2e/sub.json",
+        "s3://trajectories/%2E%2E%5Csub.json",
+        "file:///tmp/%2e%2e/sub.json",
+    ],
+)
+def test_reference_path_traversal_rejected(path):
+    with pytest.raises(ValidationError, match="parent traversal"):
+        Trajectory.model_validate(_trajectory_data(continued_trajectory_ref=path))
+    with pytest.raises(ValidationError, match="parent traversal"):
+        SubagentTrajectoryRef(trajectory_path=path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["https://example.com/sub%00.json", "file:///tmp/sub%7f.json"],
+)
+def test_reference_url_paths_reject_encoded_control_characters(path):
+    with pytest.raises(ValidationError, match="control characters"):
+        Trajectory.model_validate(_trajectory_data(continued_trajectory_ref=path))
+    with pytest.raises(ValidationError, match="control characters"):
+        SubagentTrajectoryRef(trajectory_path=path)
+
+
+@pytest.mark.parametrize("path", ["https:///sub.json", "s3://", "gs:// /sub.json"])
+def test_reference_remote_urls_require_hostname(path):
+    with pytest.raises(ValidationError, match="hostname"):
+        Trajectory.model_validate(_trajectory_data(continued_trajectory_ref=path))
+    with pytest.raises(ValidationError, match="hostname"):
+        SubagentTrajectoryRef(trajectory_path=path)
+
+
+def test_opaque_trajectory_ids_are_not_url_decoded():
+    identifier = "run/%2e%2e/sub%00"
+    trajectory = Trajectory.model_validate(
+        _trajectory_data(trajectory_id=identifier, session_id=identifier)
+    )
+    ref = SubagentTrajectoryRef(trajectory_id=identifier, session_id=identifier)
+    assert trajectory.trajectory_id == trajectory.session_id == identifier
+    assert ref.trajectory_id == ref.session_id == identifier
+
+
+@pytest.mark.parametrize("version", [f"ATIF-v1.{n}" for n in range(9)])
+def test_schema_versions_preserve_display_identifiers_and_optional_ids(version):
+    display_id = "  run/worker..name: résumé;  "
+    data = _trajectory_data(
+        schema_version=version,
+        trajectory_id=display_id,
+        session_id=display_id,
+    )
+    trajectory = Trajectory.model_validate(data)
+    trajectory = Trajectory.model_validate_json(trajectory.model_dump_json())
+    assert trajectory.schema_version == version
+    assert trajectory.trajectory_id == trajectory.session_id == display_id
+    ref = SubagentTrajectoryRef(trajectory_id=display_id, session_id=display_id)
+    assert ref.trajectory_id == ref.session_id == display_id
+    assert ref.trajectory_path is None
+    data.pop("trajectory_id")
+    data.pop("session_id")
+    trajectory = Trajectory.model_validate(data)
+    assert trajectory.trajectory_id is None
+    assert trajectory.session_id is None
+    assert trajectory.continued_trajectory_ref is None
+
+
+def test_unknown_schema_version_rejected():
+    with pytest.raises(ValidationError, match="schema_version"):
+        Trajectory.model_validate(_trajectory_data(schema_version="ATIF-v1.9"))
