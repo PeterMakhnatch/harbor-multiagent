@@ -9,7 +9,11 @@ from harbor.models.registry import (
     RegistryTaskId,
 )
 from harbor.models.task.id import GitTaskId, LocalTaskId, PackageTaskId
-from harbor.registry.client.base import BaseRegistryClient, resolve_version
+from harbor.registry.client.base import (
+    BaseRegistryClient,
+    _parse_dataset_reference,
+    resolve_version,
+)
 from harbor.registry.client.json import JsonRegistryClient
 from harbor.utils.logger import logger
 
@@ -92,10 +96,8 @@ class HarborRegistryClient(BaseRegistryClient):
 
     @override
     async def _get_dataset_metadata(self, name: str) -> DatasetMetadata:
-        if "@" in name:
-            dataset_name, version = name.split("@", 1)
-        else:
-            dataset_name = name
+        dataset_name, version = _parse_dataset_reference(name)
+        if version is None:
             versions = await self._get_dataset_versions(dataset_name)
             version = resolve_version(versions)
 
