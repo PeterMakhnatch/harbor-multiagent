@@ -196,6 +196,7 @@ class Trial(ABC):
 
         self._are_agent_logs_downloaded = False
         self._is_agent_environment_stopped = False
+        self._agent_environment_stop_task: asyncio.Task[None] | None = None
         self.bridge: BaseBridge | None = None
         self._bridge_setup_started = False
         self._bridge_ready = False
@@ -2145,28 +2146,41 @@ class Trial(ABC):
         if cancellation is not None:
             raise cancellation
 
-    async def _stop_agent_environment(self) -> None:
+    async def _stop_agent_environment_once(self) -> None:
+        stopped = await self.agent_environment.stop(
+            delete=self.config.environment.delete
+        )
+        self._is_agent_environment_stopped = stopped is True or stopped is None
+
+    async def _stop_agent_environment(
+        self, *, before_verification: bool = False
+    ) -> None:
         if self._is_agent_environment_stopped:
             return
 
+        if self._agent_environment_stop_task is None:
+            self._agent_environment_stop_task = asyncio.create_task(
+                self._stop_agent_environment_once()
+            )
         try:
-            await asyncio.shield(
-                self.agent_environment.stop(delete=self.config.environment.delete)
-            )
-            self._is_agent_environment_stopped = True
+            await asyncio.shield(self._agent_environment_stop_task)
         except asyncio.CancelledError:
-            self._is_agent_environment_stopped = True
-            self.logger.debug(
-                f"Cleanup interrupted for {self.config.trial_name}, "
-                "but agent environment stop is shielded and will complete"
-            )
+            if before_verification:
+                raise
+            self.logger.debug(f"Cleanup interrupted for {self.config.trial_name}")
         except Exception as exc:
-            self._is_agent_environment_stopped = True
+            if before_verification:
+                raise
             self.logger.debug(
                 "Warning: Agent environment cleanup failed for "
                 f"{self.config.trial_name}: {exc}"
             )
             self._record_exception(exc)
+        else:
+            if before_verification and not self._is_agent_environment_stopped:
+                raise RuntimeError(
+                    "Agent environment did not stop before separate verification"
+                )
 
     @property
     def _agent_env_mounts(self) -> list[ServiceVolumeConfig]:

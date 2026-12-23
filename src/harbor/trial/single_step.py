@@ -47,7 +47,9 @@ class SingleStepTrial(Trial):
         )
 
         if mode == VerifierEnvironmentMode.SEPARATE:
-            await self._stop_agent_environment()
+            await self._stop_agent_environment(
+                before_verification=not self.config.verifier.disable
+            )
 
         await self._run_verifier()
 

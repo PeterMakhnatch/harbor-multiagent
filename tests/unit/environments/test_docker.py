@@ -1264,6 +1264,26 @@ class TestStopChownBindMounts:
 
         docker_env._run_docker_compose_command.assert_called_once_with(["down"])
 
+    @pytest.mark.parametrize(
+        "keep,delete", [(True, True), (False, True), (False, False)]
+    )
+    async def test_stop_reports_compose_failure(self, docker_env, keep, delete):
+        docker_env._keep_containers = keep
+        docker_env.prepare_logs_for_host = AsyncMock()
+        docker_env._run_docker_compose_command = AsyncMock(
+            side_effect=RuntimeError("compose failed")
+        )
+        assert await docker_env.stop(delete=delete) is False
+        docker_env._run_docker_compose_command.assert_awaited_once()
+
+    async def test_retained_stream_is_not_a_confirmed_stop(self, docker_env):
+        docker_env._stream_handle = object()
+        docker_env._keep_containers = False
+        docker_env.prepare_logs_for_host = AsyncMock()
+        docker_env._run_docker_compose_command = AsyncMock()
+        assert await docker_env.stop(delete=False) is False
+        docker_env._run_docker_compose_command.assert_not_awaited()
+
     async def test_stop_delete_removes_only_local_compose_images(self, docker_env):
         """delete=True should not remove explicitly tagged shared sidecar images."""
         docker_env.prepare_logs_for_host = AsyncMock()
@@ -1271,7 +1291,7 @@ class TestStopChownBindMounts:
             return_value=ExecResult(return_code=0)
         )
 
-        await docker_env.stop(delete=True)
+        assert await docker_env.stop(delete=True) is True
 
         docker_env._run_docker_compose_command.assert_called_once_with(
             ["down", "--rmi", "local", "--volumes", "--remove-orphans"]

@@ -1177,8 +1177,12 @@ class BaseEnvironment(ABC):
         """Starts the environment and optionally forces a build."""
 
     @abstractmethod
-    async def stop(self, delete: bool):
-        """Stops the environment and optionally deletes it."""
+    async def stop(self, delete: bool) -> bool | None:
+        """Stop the environment, optionally deleting it.
+
+        Return False if shutdown failed or the environment was deliberately
+        retained live. A normal return of None preserves the original contract.
+        """
 
     async def prepare_logs_for_host(self) -> None:
         """Fix log file permissions so the host process can read them.
