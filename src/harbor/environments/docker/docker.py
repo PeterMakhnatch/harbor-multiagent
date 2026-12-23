@@ -1233,7 +1233,7 @@ class DockerEnvironment(BaseEnvironment):
             self.logger.warning(f"Failed to chown logs directory: {e}")
 
     @override
-    async def stop(self, delete: bool):
+    async def stop(self, delete: bool) -> bool:
         retain_stream = (
             self._stream_handle is not None and not delete and not self._keep_containers
         )
@@ -1243,7 +1243,7 @@ class DockerEnvironment(BaseEnvironment):
             await self.prepare_logs_for_host()
 
             if retain_stream:
-                return
+                return False
 
             if self._keep_containers and delete:
                 self.logger.debug(
@@ -1251,22 +1251,17 @@ class DockerEnvironment(BaseEnvironment):
                     "keep_containers takes precedence."
                 )
             if self._keep_containers:
-                try:
-                    await self._run_docker_compose_command(["stop"])
-                except Exception as e:
-                    self.logger.warning(f"Docker compose stop failed: {e}")
+                command = ["stop"]
             elif delete:
-                try:
-                    await self._run_docker_compose_command(
-                        ["down", "--rmi", "local", "--volumes", "--remove-orphans"]
-                    )
-                except Exception as e:
-                    self.logger.warning(f"Docker compose down failed: {e}")
+                command = ["down", "--rmi", "local", "--volumes", "--remove-orphans"]
             else:
-                try:
-                    await self._run_docker_compose_command(["down"])
-                except Exception as e:
-                    self.logger.warning(f"Docker compose down failed: {e}")
+                command = ["down"]
+            try:
+                await self._run_docker_compose_command(command)
+            except Exception as exc:
+                self.logger.warning(f"Docker compose {command[0]} failed: {exc}")
+                return False
+            return True
         finally:
             self._cleanup_mounts_compose_file()
             self._cleanup_resources_compose_file()

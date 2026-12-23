@@ -173,7 +173,8 @@ async def test_run_step_stops_final_separate_step_before_verifier() -> None:
         stop_main_flags.append(stop_main_before_sidecars)
         return Path("/tmp/artifacts")
 
-    async def stop_agent_environment() -> None:
+    async def stop_agent_environment(*, before_verification: bool) -> None:
+        assert before_verification is True
         events.append("stop")
 
     async def run_step_verifier(*args, **kwargs) -> None:
@@ -252,7 +253,8 @@ async def test_run_step_stops_final_separate_step_when_verifier_disabled() -> No
         stop_main_flags.append(stop_main_before_sidecars)
         return Path("/tmp/artifacts")
 
-    async def stop_agent_environment() -> None:
+    async def stop_agent_environment(*, before_verification: bool) -> None:
+        assert before_verification is False
         events.append("stop")
 
     async def run_step_verifier(*args, **kwargs) -> None:

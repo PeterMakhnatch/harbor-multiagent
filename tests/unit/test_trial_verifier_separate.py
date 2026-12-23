@@ -152,6 +152,7 @@ def _make_factory_recorder(
 def _stock_mock_env() -> AsyncMock:
     """A mock env that won't fight the trial flow."""
     env = AsyncMock()
+    env.stream_handle = None
     env.default_user = None
     env.auto_mounting = True
     env.is_path_mounted = MagicMock(return_value=True)
@@ -475,6 +476,60 @@ def _multi_step_task_with_step_tests(tmp: Path) -> Path:
     return task_dir
 
 
+@pytest.mark.parametrize(
+    "build",
+    [_single_step_task_with_separate_verifier, _multi_step_task_with_step_tests],
+)
+@pytest.mark.parametrize("fault", ["failed", "unconfirmed", "cancelled", "success"])
+async def test_shutdown_before_grading(tmp_path, build, fault):
+    task_dir = build(tmp_path)
+    agent, verifier = _stock_mock_env(), _stock_mock_env()
+    factory, calls = _make_factory_recorder(agent, [verifier])
+    started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def stop(delete):
+        started.set()
+        await release.wait()
+        finished.set()
+        if fault == "failed":
+            raise RuntimeError("shutdown failed")
+        return False if fault == "unconfirmed" else None
+
+    async def start(force_build):
+        assert finished.is_set()
+
+    agent.stop.side_effect = stop
+    verifier.start.side_effect = start
+    async with asyncio.timeout(10):
+        work = asyncio.create_task(_run_trial(task_dir, tmp_path / "trials", factory))
+        try:
+            await started.wait()
+            verifier.start.assert_not_awaited()
+            if fault == "cancelled":
+                work.cancel("cancel during shutdown")
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        if fault == "cancelled":
+            with pytest.raises(asyncio.CancelledError, match="cancel during shutdown"):
+                await work
+        else:
+            trial = await work
+            if fault == "success":
+                assert trial._is_agent_environment_stopped
+                assert trial.result.verifier_result.rewards == {"reward": 1.0}
+                verifier.start.assert_awaited_once()
+            else:
+                assert trial.result.exception_info is not None
+                assert trial.result.verifier_result is None
+                assert not trial._is_agent_environment_stopped
+        await finished.wait()
+    agent.stop.assert_awaited_once()
+    if fault != "success":
+        verifier.start.assert_not_awaited()
+        assert len(calls) == 1
+
+
 def _multi_step_task_inheriting_separate_with_step_tests(tmp: Path) -> Path:
     """Task-level separate mode where the step owns its verifier package."""
     task_dir = tmp / "task"
@@ -572,7 +627,7 @@ async def test_non_final_separate_verifier_ignores_agent_reward(tmp_path):
             shutil.copytree(source, target_dir, dirs_exist_ok=True)
 
         env.start = AsyncMock()
-        env.stop = AsyncMock()
+        env.stop = AsyncMock(return_value=None)
         env.exec = AsyncMock(side_effect=exec_command)
         env.upload_dir = AsyncMock()
         env.upload_file = AsyncMock()

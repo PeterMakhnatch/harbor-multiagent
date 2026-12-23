@@ -135,7 +135,9 @@ class MultiStepTrial(Trial):
         )
 
         if mode == VerifierEnvironmentMode.SEPARATE and index == total:
-            await self._stop_agent_environment()
+            await self._stop_agent_environment(
+                before_verification=not self.config.verifier.disable
+            )
 
         await self._run_step_verifier(
             step,
